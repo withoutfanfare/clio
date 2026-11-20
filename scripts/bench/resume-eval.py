@@ -187,14 +187,18 @@ def hide_own_session(work, session):
             # shortcut: no note can be rebuilt here, so a hidden note's fragments all come back;
             # the paired comparison leaves such prompts out
             for memory_id in meta.get("fragments", []):
-                from_notes += conn.execute(restore, (memory_id, session)).rowcount
+                restored += conn.execute(restore, (memory_id, session)).rowcount
+                # Counted whether or not it had been archived: a long fragment stays active
+                # beside its note, and the prompt still loses the note that stood for it.
+                from_notes += conn.execute(f"select count(*) from memories where id = ?1 and {not_own}",
+                                           (memory_id, session)).fetchone()[0]
             # A faithful prune without the survivor keeps only the newest of the rest.
             for (memory_id,) in conn.execute(
                     f"select memories.id from memories, json_each(?1) where memories.id = json_each.value and {not_own} "
                     "order by created_at desc limit 1", (json.dumps(meta.get("pruned", [])), session)).fetchall():
                 restored += conn.execute(restore, (memory_id, session)).rowcount
     conn.close()
-    return hidden, restored + from_notes, from_notes
+    return hidden, restored, from_notes
 
 
 def child_env(work):
@@ -831,9 +835,12 @@ def report(private, directory, dup_cosine):
         out.append("better / same / worse counts prompts; diff is the mean difference with a 95% interval from")
         out.append("resampling the prompts. An interval that includes 0 means the change has not been shown.")
         # A hidden note replaced by its original fragments scores `current`, not notes, so its pair says nothing.
-        fallback = {pid for runs in results.values() for pid, row in runs[0].items() if row.get("restored_from_notes")}
-        if fallback:
-            out.append(f"Left out: {len(fallback)} prompts where hiding the own session put a note's fragments back.")
+        # Per arm: one arm's fallback must not thin out another arm's comparison.
+        fell = {arm: {pid for pid, row in runs[0].items() if row.get("restored_from_notes")} for arm, runs in results.items()}
+        for arm in list(results)[1:]:
+            if fell[arm] | fell[reference]:
+                out.append(f"Left out of {arm}: {len(fell[arm] | fell[reference])} prompts where hiding the own session "
+                           "hid a note that also stood for other sessions' fragments.")
         if any("restored_from_notes" not in row for runs in results.values() for row in runs[0].values()):
             out.append("WARNING: rows from an older run lack restored_from_notes; prompts that fell back are not left out.")
         rows = []
@@ -841,7 +848,8 @@ def report(private, directory, dup_cosine):
             cells = [arm]
             for key in ("ndcg", "rel7"):
                 pairs = [(scored[arm][0][pid][key], scored[reference][0][pid][key]) for pid in scored[reference][0]
-                         if pid in scored[arm][0] and pid not in fallback and scored[reference][0][pid][key] is not None
+                         if pid in scored[arm][0] and pid not in fell[arm] | fell[reference]
+                         and scored[reference][0][pid][key] is not None
                          and (key == "ndcg" or not by_id[pid].get("expect_nothing"))]
                 cells.append(f"{sum(a > b for a, b in pairs)} / {sum(a == b for a, b in pairs)} / {sum(a < b for a, b in pairs)}")
                 if pairs:
@@ -1246,6 +1254,20 @@ def cmd_selftest(_args):
                 assert refusal in str(stop), stop
             else:
                 raise AssertionError(f"expected a refusal: {refusal}")
+
+        # A hidden note marks the prompt even when its other-session fragment was never archived.
+        conn = sqlite3.connect(os.path.join(scratch, "memory.db"))
+        conn.execute("create table memories (id, source, source_ref, metadata_json, archived_at, created_at)")
+        conn.executemany("insert into memories values (?, ?, ?, ?, ?, '2026-01-01')", [
+            ("own", "hook", "s1-0", "{}", "then"), ("long", "hook", "s2-0", "{}", None), ("short", "hook", "s3-0", "{}", "then"),
+            ("note", "clio-topic", "n1", json.dumps({"fragments": ["own", "long"], "fragment_refs": ["s1-0", "s2-0"]}), None)])
+        conn.commit()
+        assert hide_own_session(scratch, "s1") == (1, 0, 1)
+        conn.execute("update memories set archived_at = null, metadata_json = ? where id = 'note'",
+                     (json.dumps({"fragments": ["own", "short"], "fragment_refs": ["s1-0", "s3-0"]}),))
+        conn.commit()
+        assert hide_own_session(scratch, "s1") == (1, 1, 1)
+        conn.close()
     print("selftest ok")
 
 
