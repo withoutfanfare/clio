@@ -55,6 +55,7 @@ GAIN = {"relevant": 2, "partly": 1, "stale": 0, "irrelevant": 0}
 SLOTS = 7  # task-matched slots a model gets today; rel@7 and nDCG@7 are cut here
 MATCHED_HEADING = "Relevant knowledge"  # the one resume section matched to the prompt
 MAX_FOLLOWUPS = 15  # later prompts of a session kept for the whole-session replay
+FALLBACK_COUNT_VERSION = 2  # bump when the meaning of restored_from_notes changes; older runs are flagged
 # Transcript user entries that never reach the UserPromptSubmit hook.
 NOT_PROMPTS = ("Stop hook feedback", "This session is being continued", "Another Claude session sent a message",
                "[Request interrupted")
@@ -841,8 +842,10 @@ def report(private, directory, dup_cosine):
             if fell[arm] | fell[reference]:
                 out.append(f"Left out of {arm}: {len(fell[arm] | fell[reference])} prompts where hiding the own session "
                            "hid a note that also stood for other sessions' fragments.")
-        if any("restored_from_notes" not in row for runs in results.values() for row in runs[0].values()):
-            out.append("WARNING: rows from an older run lack restored_from_notes; prompts that fell back are not left out.")
+        # Runs before 276cd81 saved 0 for a hidden note whose fragment stayed active, so their counts can't be trusted.
+        if meta.get("fallback_count_version") != FALLBACK_COUNT_VERSION:
+            out.append("WARNING: this run predates the current restored_from_notes count, so prompts that fell back "
+                       "may not be left out. Treat the paired results as unverified until you run again.")
         rows = []
         for arm in list(results)[1:]:
             cells = [arm]
@@ -921,7 +924,7 @@ def cmd_run(args):
         "snapshot_sha256": sha256(os.path.join(snap, "memory.db")),
         "arm_snapshots": {s: sha256(os.path.join(s, "memory.db")) for s in arm_snapshots(private, arms)},
         "binaries": {b: sha256(b) for b in sorted({arm.get("clio") or arm.get("mcp") for arm in arms})},
-        "prompts": len(prompts),
+        "prompts": len(prompts), "fallback_count_version": FALLBACK_COUNT_VERSION,
     }
     for run in range(1, args.runs + 1):
         for arm in arms:
