@@ -227,6 +227,7 @@ Do NOT capture as knowledge:
 - Lists of changed files, diff stats, or commit mechanics
 - Anything trivially re-derivable by reading the current code or git history
 - In-progress work, speculation, or things that only mattered inside this one session
+- A recommendation or proposal (from a review, a delegated agent or the assistant) that the user has not accepted in this session. It is not a decision until the user agrees to it in the digest; if it matters, record it as an "observation" that says it is only a proposal
 - Point-in-time status: a PR passed, something was merged or deployed, which revision an environment is on. The receipt already records what was done. Capture a status item on its own only when someone resuming this work in the next few weeks would go wrong without it, and then mark it "lifetime": "status" (see below)
 
 Each captured memory must be SELF-CONTAINED: a reader with no access to this session must understand it. Prefer fewer, higher-value memories. Most routine sessions contain no knowledge at all; emitting none is the correct and expected outcome for them.
