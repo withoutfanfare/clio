@@ -318,9 +318,12 @@ pub fn update(
         }
 
         let input = RememberInput {
+            // Canonical, as `remember` stores it, so an update cannot move a
+            // memory to a bare name that recall will not look under.
             namespace: patch
                 .namespace
-                .clone()
+                .as_deref()
+                .map(crate::context::canonical_namespace)
                 .unwrap_or_else(|| existing.namespace.clone()),
             kind: patch.kind.clone().unwrap_or_else(|| existing.kind.clone()),
             title: patch.title.clone().unwrap_or(existing.title),
@@ -376,8 +379,8 @@ pub fn update(
 /// Return the id of a non-archived memory in `namespace` with byte-identical
 /// content, if one exists. Used to suppress duplicate writes on the capture and
 /// review-approval paths. Archived memories are excluded here; the capture path
-/// handles an archived twin separately via [`find_archived_duplicate`], reviving
-/// it rather than creating a fresh live row.
+/// handles an archived twin via [`find_archived_duplicate`], proposing revival
+/// for review while keeping the original hidden.
 pub fn find_content_duplicate(
     conn: &Connection,
     namespace: &str,
@@ -400,7 +403,7 @@ pub fn find_content_duplicate(
 
 /// Return the id of an **archived** memory in `namespace` with byte-identical
 /// content, if one exists (and no live twin does). The capture path uses this to
-/// revive an archived duplicate rather than creating a fresh live row.
+/// propose revival for review while leaving the archived duplicate hidden.
 pub fn find_archived_duplicate(
     conn: &Connection,
     namespace: &str,
@@ -578,6 +581,30 @@ fn row_to_memory(raw: MemoryRow) -> Result<Memory> {
 // Recall (FTS + recent + filters)
 // ---------------------------------------------------------------------------
 
+/// Ordinary recall retries an empty multi-word search with any-word matching.
+/// A scoped retry considers the combined project and global result first.
+/// The boolean reports widening without changing the serialised result contract.
+pub fn recall_ordinary(
+    conn: &Connection,
+    query: &RecallQuery,
+    scope: Option<&str>,
+) -> Result<(RecallResult, bool)> {
+    let run = |q: &RecallQuery| match scope {
+        Some(namespace) => recall_scoped(conn, q, namespace),
+        None => recall(conn, q),
+    };
+    let result = run(query)?;
+    let widened = result.total == 0 && !query.match_any_term
+        && query.query.as_deref().is_some_and(|q| q.split_whitespace().nth(1).is_some() && sanitise_fts_query_any(q) != sanitise_fts_query(q));
+    if widened {
+        // Loose any-word matches are not evidence of use; counting them
+        // would feed junk into the access signal that ranking reads.
+        Ok((run(&RecallQuery { match_any_term: true, skip_access_tracking: true, ..query.clone() })?, true))
+    } else {
+        Ok((result, false))
+    }
+}
+
 /// Search or list memories according to the query parameters.
 ///
 /// When `include_links` is true, linked memories are appended to the results
@@ -607,7 +634,7 @@ pub fn recall(conn: &Connection, query: &RecallQuery) -> Result<RecallResult> {
 
     // Fire-and-forget access tracking for all returned items. Automatic
     // surfacing (resume briefs) opts out so it cannot train its own ranking.
-    if !query.skip_access_tracking {
+    if !query.skip_access_tracking && query.query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
         let ids: Vec<&str> = result.items.iter().map(|i| i.memory.id.as_str()).collect();
         if let Err(e) = touch_accessed(conn, &ids) {
             tracing::warn!("access tracking failed in recall: {e}");
@@ -902,11 +929,19 @@ const FTS_STOPWORDS: &[&str] = &[
 /// is capped to keep the query cheap. Falls back to the all-terms form when
 /// nothing survives filtering, so short technical queries keep working.
 fn sanitise_fts_query_any(raw: &str) -> String {
+    let terms = any_terms(raw);
+    if terms.is_empty() {
+        return sanitise_fts_query(raw);
+    }
+    terms.join(" OR ")
+}
+
+/// The quoted terms an any-term query matches on.
+fn any_terms(raw: &str) -> Vec<String> {
     const MAX_TERMS: usize = 12;
 
     let mut seen = std::collections::HashSet::new();
-    let terms: Vec<String> = raw
-        .split_whitespace()
+    raw.split_whitespace()
         .map(|t| {
             t.trim_matches(|c: char| !c.is_alphanumeric())
                 .replace('"', " ")
@@ -917,21 +952,195 @@ fn sanitise_fts_query_any(raw: &str) -> String {
         .filter(|t| seen.insert(t.clone()))
         .take(MAX_TERMS)
         .map(|t| format!("\"{t}\""))
-        .collect();
+        .collect()
+}
 
-    if terms.is_empty() {
-        return sanitise_fts_query(raw);
+/// Ticket and code identifiers, such as `SCO-123`, `touch_accessed` or
+/// `fusion::search`. Dates and plain hyphenated words are not.
+pub(crate) fn is_identifier(term: &str) -> bool {
+    let term = term.trim_matches('"');
+    term.chars().next().is_some_and(|c| c.is_alphabetic())
+        && (term.contains('_')
+            || term.contains("::")
+            || (term.contains('-') && term.chars().any(|c| c.is_ascii_digit())))
+}
+
+/// Append "kind is none of these" to a query over `memories m`.
+pub(crate) fn append_kind_exclusion(
+    sql: &mut String,
+    params: &mut Vec<Box<dyn rusqlite::types::ToSql>>,
+    kinds: &[String],
+) {
+    if kinds.is_empty() {
+        return;
     }
-    terms.join(" OR ")
+    let placeholders: Vec<String> = (0..kinds.len())
+        .map(|i| format!("?{}", params.len() + 1 + i))
+        .collect();
+    sql.push_str(&format!(" AND m.kind NOT IN ({})", placeholders.join(", ")));
+    for kind in kinds {
+        params.push(Box::new(kind.clone()));
+    }
+}
+
+/// Any-word recall that also returns the quoted terms it matched on, so a
+/// caller can weigh the matches without choosing the terms a second time.
+/// `exclude_kinds` are left out before the limit is applied. Untracked, and
+/// `q.namespace` must already be canonical.
+pub(crate) fn recall_any_terms(
+    conn: &Connection,
+    q: &RecallQuery,
+    exclude_kinds: &[String],
+) -> Result<(Vec<RecallItem>, Vec<String>)> {
+    let raw = q.query.as_deref().unwrap_or_default();
+    let scoped = q.scoring.as_ref().is_none_or(|s| s.scoped_terms);
+    let terms = any_terms(&informative_query(conn, raw, scoped.then_some(q))?);
+    let safe_query = if terms.is_empty() {
+        sanitise_fts_query(raw)
+    } else {
+        terms.join(" OR ")
+    };
+    let matches = recall_fts_matching(conn, safe_query, q, exclude_kinds)?;
+    Ok((matches.items, terms))
+}
+
+/// For each of `ids` that matches any of `terms`: how many of them it
+/// matches, and whether one of those is an identifier. The count says how far
+/// a query's words agree on one memory, as opposed to each turning up
+/// somewhere.
+pub(crate) fn term_evidence(
+    conn: &Connection,
+    q: &RecallQuery,
+    terms: &[String],
+    ids: &[&str],
+) -> Result<std::collections::HashMap<String, (usize, bool)>> {
+    let mut matched = std::collections::HashMap::new();
+    if terms.is_empty() || ids.is_empty() {
+        return Ok(matched);
+    }
+    let mut sql = String::from(
+        "SELECT m.id FROM memory_fts CROSS JOIN memories m ON m.rowid = memory_fts.rowid \
+         WHERE memory_fts MATCH ?1",
+    );
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(String::new())];
+    append_filters(&mut sql, &mut params, q);
+    // Only the candidates' rows are joined and read. Reading every match of a
+    // common word took 61 ms for twelve terms in a namespace of 7,700
+    // memories; this takes 14 ms.
+    let first = params.len() + 1;
+    let marks: Vec<String> = (first..first + ids.len())
+        .map(|i| format!("?{i}"))
+        .collect();
+    sql.push_str(&format!(
+        " AND memory_fts.rowid IN (SELECT rowid FROM memories WHERE id IN ({}))",
+        marks.join(", ")
+    ));
+    for id in ids {
+        params.push(Box::new(id.to_string()));
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    for term in terms {
+        let identifier = is_identifier(term);
+        params[0] = Box::new(term.clone());
+        let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt.query_map(refs.as_slice(), |row| row.get::<_, String>(0))?;
+        for id in rows {
+            let entry: &mut (usize, bool) = matched.entry(id?).or_default();
+            entry.0 += 1;
+            entry.1 |= identifier;
+        }
+    }
+    Ok(matched)
+}
+
+/// Select across a bounded prompt, retaining identifiers and rare corpus terms.
+/// Rarity is counted across the whole index: it measures how distinctive a
+/// word is. With `scope`, a word that matches none of the memories that query
+/// covers is dropped first, so filler that is rare everywhere but absent from
+/// the project cannot push out the project's own vocabulary.
+fn informative_query(conn: &Connection, raw: &str, scope: Option<&RecallQuery>) -> Result<String> {
+    let bounded: String = raw.chars().take(1000).collect();
+    let bounded = bounded
+        .split_whitespace()
+        .filter(|t| !t.contains('/'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut seen = std::collections::HashSet::new();
+    let mut terms: Vec<String> = bounded
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| !c.is_alphanumeric())
+                .replace('"', " ")
+                .trim()
+                .to_lowercase()
+        })
+        .filter(|t| t.chars().count() >= 3 && !FTS_STOPWORDS.contains(&t.as_str()))
+        .filter(|t| seen.insert(t.clone()))
+        .collect();
+    if terms.len() <= 12 {
+        return Ok(bounded);
+    }
+    let mut counts =
+        conn.prepare_cached("SELECT count(*) FROM memory_fts WHERE memory_fts MATCH ?1")?;
+    // CROSS JOIN pins the full-text index as the outer loop.
+    let mut in_scope = String::from(
+        "SELECT 1 FROM memory_fts CROSS JOIN memories m ON m.rowid = memory_fts.rowid \
+         WHERE memory_fts MATCH ?1",
+    );
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(String::new())];
+    if let Some(q) = scope {
+        append_filters(&mut in_scope, &mut params, q);
+    }
+    in_scope.push_str(" LIMIT 1");
+    let mut in_scope = conn.prepare_cached(&in_scope)?;
+    let mut ranked = Vec::new();
+    for (position, term) in terms.drain(..).enumerate() {
+        let safe = sanitise_fts_query(&term);
+        let count: i64 = counts.query_row([&safe], |r| r.get(0))?;
+        if scope.is_some() {
+            params[0] = Box::new(safe);
+            let refs: Vec<&dyn rusqlite::types::ToSql> =
+                params.iter().map(|p| p.as_ref()).collect();
+            if count == 0 || !in_scope.exists(refs.as_slice())? {
+                continue;
+            }
+        }
+        let identifier = is_identifier(&term);
+        // A term that occurs nowhere matches nothing, identifier or not, so
+        // it goes last; among the rest, identifiers lead, then rarer terms.
+        ranked.push((count == 0, !identifier, count, position, term));
+    }
+    ranked.sort_by(|a, b| (&a.0, &a.1, &a.2, &a.3).cmp(&(&b.0, &b.1, &b.2, &b.3)));
+    Ok(ranked
+        .into_iter()
+        .take(12)
+        .map(|r| r.4)
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 fn recall_fts(conn: &Connection, fts_query: &str, q: &RecallQuery) -> Result<RecallResult> {
     let safe_query = if q.match_any_term {
-        sanitise_fts_query_any(fts_query)
+        let scoped = q.scoring.as_ref().is_none_or(|s| s.scoped_terms);
+        sanitise_fts_query_any(&informative_query(conn, fts_query, scoped.then_some(q))?)
     } else {
         sanitise_fts_query(fts_query)
     };
+    recall_fts_matching(conn, safe_query, q, &[])
+}
 
+/// Run an already sanitised full-text expression with `q`'s filters, scoring
+/// and paging, leaving out `exclude_kinds`.
+fn recall_fts_matching(
+    conn: &Connection,
+    safe_query: String,
+    q: &RecallQuery,
+    exclude_kinds: &[String],
+) -> Result<RecallResult> {
+    // CROSS JOIN pins the full-text index as the outer loop. Left to choose,
+    // the planner walks the namespace's rows for the count query below and
+    // restarts the match for each one: 1.4 s of a 1.45 s resume in a
+    // namespace of 7,500 memories.
     let mut sql = String::from(
         "SELECT m.id, m.namespace, m.kind, m.title, m.summary, m.content, m.tags_text,
                 m.source, m.source_ref, m.confidence, m.importance, m.metadata_json,
@@ -939,7 +1148,7 @@ fn recall_fts(conn: &Connection, fts_query: &str, q: &RecallQuery) -> Result<Rec
                 m.last_accessed_at, m.access_count,
                 bm25(memory_fts, 4.0, 2.0, 1.0, 0.5) AS rank
          FROM memory_fts
-         JOIN memories m ON m.rowid = memory_fts.rowid
+         CROSS JOIN memories m ON m.rowid = memory_fts.rowid
          WHERE memory_fts MATCH ?1",
     );
 
@@ -947,6 +1156,7 @@ fn recall_fts(conn: &Connection, fts_query: &str, q: &RecallQuery) -> Result<Rec
     param_values.push(Box::new(safe_query));
 
     append_filters(&mut sql, &mut param_values, q);
+    append_kind_exclusion(&mut sql, &mut param_values, exclude_kinds);
 
     // Count query (without LIMIT/OFFSET) — kept separate for FTS because
     // bm25() is incompatible with window functions like COUNT(*) OVER().
@@ -958,12 +1168,13 @@ fn recall_fts(conn: &Connection, fts_query: &str, q: &RecallQuery) -> Result<Rec
     if let Some(scoring) = scoring_opt {
         let decay_idx = param_values.len() + 1;
         let boost_idx = param_values.len() + 2;
+        let importance = crate::scoring::importance_sql(scoring);
         sql.push_str(&format!(
             " ORDER BY \
              ((-bm25(memory_fts, 4.0, 2.0, 1.0, 0.5)) \
               * exp(-?{decay_idx} * (julianday('now') - julianday(COALESCE(m.last_accessed_at, m.updated_at)))) \
               * (1.0 + min(0.5, ?{boost_idx} * ln(1.0 + CAST(m.access_count AS REAL)))) \
-              * (CAST(m.importance AS REAL) / 3.0) \
+              * {importance} \
              ) DESC"
         ));
         param_values.push(Box::new(scoring.decay_lambda));
@@ -1046,11 +1257,12 @@ fn recall_recent(conn: &Connection, q: &RecallQuery) -> Result<RecallResult> {
     } else if let Some(scoring) = q.scoring.as_ref().filter(|s| s.decay_lambda > 0.0) {
         let decay_idx = param_values.len() + 1;
         let boost_idx = param_values.len() + 2;
+        let importance = crate::scoring::importance_sql(scoring);
         sql.push_str(&format!(
             " ORDER BY \
              (exp(-?{decay_idx} * (julianday('now') - julianday(COALESCE(m.last_accessed_at, m.updated_at)))) \
               * (1.0 + min(0.5, ?{boost_idx} * ln(1.0 + CAST(m.access_count AS REAL)))) \
-              * (CAST(m.importance AS REAL) / 3.0) \
+              * {importance} \
              ) DESC"
         ));
         param_values.push(Box::new(scoring.decay_lambda));
@@ -1223,12 +1435,16 @@ pub fn recall_scoped(
     // to line up with the merged ordering.
     let window = query.offset.saturating_add(query.limit);
 
+    // Access is tracked once below, for the page actually returned: tracking
+    // inside each window counted memories the caller never saw, and access
+    // count feeds ranking.
     let scoped = recall(
         conn,
         &RecallQuery {
             namespace: Some(detected_namespace.to_string()),
             limit: window,
             offset: 0,
+            skip_access_tracking: true,
             ..query.clone()
         },
     )?;
@@ -1238,6 +1454,7 @@ pub fn recall_scoped(
             namespace: Some("global".to_string()),
             limit: window,
             offset: 0,
+            skip_access_tracking: true,
             ..query.clone()
         },
     )?;
@@ -1260,6 +1477,13 @@ pub fn recall_scoped(
         .skip(query.offset as usize)
         .take(query.limit as usize)
         .collect();
+
+    if !query.skip_access_tracking && query.query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
+        let ids: Vec<&str> = paged.iter().map(|i| i.memory.id.as_str()).collect();
+        if let Err(e) = touch_accessed(conn, &ids) {
+            tracing::warn!("access tracking failed in scoped recall: {e}");
+        }
+    }
 
     Ok(RecallResult {
         archived_only: query.archived_only,
@@ -1360,6 +1584,7 @@ pub fn unarchive(conn: &Connection, id: &str) -> Result<Memory> {
 
 /// Move a single memory to a different namespace. Returns the updated memory.
 pub fn move_namespace(conn: &Connection, id: &str, namespace: &str) -> Result<Memory> {
+    let namespace = &crate::context::canonical_namespace(namespace);
     if namespace.is_empty() || namespace.len() > 120 {
         return Err(ClioError::Validation(
             "namespace must be between 1 and 120 characters.".into(),
@@ -1380,6 +1605,7 @@ pub fn move_namespace(conn: &Connection, id: &str, namespace: &str) -> Result<Me
 /// Move all memories in one namespace to another. Returns the number of
 /// memories moved.
 pub fn move_namespace_bulk(conn: &Connection, from: &str, to: &str) -> Result<usize> {
+    let to = &crate::context::canonical_namespace(to);
     if to.is_empty() || to.len() > 120 {
         return Err(ClioError::Validation(
             "namespace must be between 1 and 120 characters.".into(),
@@ -1837,6 +2063,121 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validity_dates_are_validated_on_remember_and_update() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let settings = crate::settings::Settings::default();
+        for field in ["valid_from", "valid_until"] {
+            for value in ["never", "next Friday", "2999/01/01", "2026-02-30",
+                "2999-01-01t12:00:00z", "2999-01-01T12:00:00+23:00", "2999-01-01T12:00:60Z"] {
+                let mut input = serde_json::json!({"content": "date validation"});
+                input[field] = value.into();
+                let error = remember(&conn, &serde_json::from_value(input).unwrap(), &settings)
+                    .unwrap_err();
+                assert!(error.to_string().contains("2026-11-15"));
+            }
+            for value in [
+                "2999-01-01",
+                "2999-01-01T12:30:00",
+                "2999-01-01T12:30:00.123",
+                "2999-01-01T12:30:00Z",
+                "2999-01-01T12:30:00+01:00",
+            ] {
+                let mut input = serde_json::json!({"content": "valid date"});
+                input[field] = value.into();
+                let memory =
+                    remember(&conn, &serde_json::from_value(input).unwrap(), &settings).unwrap();
+                let mut patch = serde_json::json!({});
+                patch[field] = "never".into();
+                assert!(
+                    update(
+                        &conn,
+                        &memory.id,
+                        &serde_json::from_value(patch).unwrap(),
+                        &settings
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expired_retrieval_preserves_history_and_export() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let input = serde_json::from_value::<RememberInput>(serde_json::json!({
+            "content": "expired release procedure", "valid_until": "2000-01-01T00:00:00Z"
+        })).unwrap();
+        let memory = remember(&conn, &input, &crate::settings::Settings::default()).unwrap();
+        let query = RecallQuery { query: Some("release".into()), exclude_expired: true, ..Default::default() };
+        assert_eq!(recall_ordinary(&conn, &query, None).unwrap().0.total, 0);
+        assert_eq!(recall_ordinary(&conn, &RecallQuery { exclude_expired: false, ..query }, None).unwrap().0.total, 1);
+        crate::embeddings::store_embedding(&conn, &memory.id, "test", 2, &[1.0, 0.0]).unwrap();
+        assert!(crate::embeddings::semantic_recall(&conn, "release", &[1.0, 0.0], "test", None, false, true, None, 10).unwrap().is_empty());
+        let mut exported = Vec::new();
+        assert_eq!(crate::export::export_jsonl(&conn, &mut exported, None, false).unwrap(), 1);
+        assert!(String::from_utf8(exported).unwrap().contains(&memory.id));
+        assert_eq!(get(&conn, &memory.id).unwrap().id, memory.id);
+    }
+
+    #[test]
+    fn ordinary_recall_widens_only_empty_totals() {
+        let conn = crate::db::open_in_memory().unwrap();
+        remember(&conn, &serde_json::from_value::<RememberInput>(serde_json::json!({
+            "namespace": "global", "content": "release procedure"
+        })).unwrap(), &crate::settings::Settings::default()).unwrap();
+        let query = RecallQuery { query: Some("release missing".into()), ..Default::default() };
+        let (result, widened) = recall_ordinary(&conn, &query, Some("demo")).unwrap();
+        assert!(widened);
+        assert_eq!(result.total, 1);
+        let query = RecallQuery {
+            query: Some("release procedure".into()),
+            offset: 10,
+            ..query
+        };
+        let (result, widened) = recall_ordinary(&conn, &query, Some("demo")).unwrap();
+        assert!(!widened);
+        assert_eq!(result.total, 1);
+        assert!(result.items.is_empty());
+        let query = RecallQuery { query: Some("is it on".into()), ..Default::default() };
+        assert!(!recall_ordinary(&conn, &query, None).unwrap().1);
+    }
+
+    #[test]
+    fn importance_clamp_reaches_the_recall_ordering() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let store = |content: &str, importance: i32| {
+            let input = serde_json::from_value::<RememberInput>(serde_json::json!({
+                "content": content, "importance": importance
+            }))
+            .unwrap();
+            remember(&conn, &input, &crate::settings::Settings::default()).unwrap()
+        };
+        // The better text match is rated low, the weaker one high.
+        let better = store("lease expiry", 1);
+        let weaker = store("lease expiry and a good deal of other words besides", 5);
+        let first = |clamp: f64, decay_lambda: f64| {
+            let query = RecallQuery {
+                query: Some("lease expiry".into()),
+                scoring: Some(crate::settings::ScoringConfig {
+                    decay_lambda,
+                    importance_clamp: clamp,
+                    ..Default::default()
+                }),
+                skip_access_tracking: true,
+                ..Default::default()
+            };
+            recall(&conn, &query).unwrap().items[0].memory.id.clone()
+        };
+        assert_eq!(first(3.0, 0.01), weaker.id, "full weight: importance wins");
+        assert_eq!(first(1.0, 0.01), better.id, "off: the text match wins");
+        assert_eq!(
+            first(3.0, 0.0),
+            better.id,
+            "decay off keeps plain BM25 order"
+        );
+    }
+
+    #[test]
     fn any_term_query_drops_stopwords_and_joins_with_or() {
         let q = sanitise_fts_query_any("why does the sidebar resize drag feel laggy");
         assert_eq!(
@@ -1857,6 +2198,124 @@ mod tests {
             sanitise_fts_query_any("the it"),
             sanitise_fts_query("the it"),
             "short or stopword-only queries keep the all-terms form"
+        );
+    }
+}
+
+#[cfg(test)]
+mod delivery_query_tests {
+    #[test]
+    fn term_counts_use_stemming_and_accents_on_read_only_connections() {
+        let conn = crate::db::open_in_memory().unwrap();
+        for i in 0..4 {
+            let input = serde_json::from_value(serde_json::json!({"content":format!("common ordinary generic frequent repeated broad general context request implementation memory system {i}")})).unwrap();
+            super::remember(&conn, &input, &crate::settings::Settings::default()).unwrap();
+        }
+        let input =
+            serde_json::from_value(serde_json::json!({"content":"verifications cafe CLIO-123"})).unwrap();
+        super::remember(&conn, &input, &crate::settings::Settings::default()).unwrap();
+        conn.execute_batch("PRAGMA query_only = ON").unwrap();
+        let query = super::informative_query(&conn, "common ordinary generic frequent repeated broad general context request implementation memory system verification café /tmp/fix-123/code.rs 2026-11-14 CLIO-123", None).unwrap();
+        assert!(query.contains("verification"));
+        assert!(query.contains("café"));
+        assert!(query.contains("clio-123"));
+        assert!(!query.contains("system"));
+        assert!(!query.contains("/"));
+        assert!(!query.contains("2026-11-14"));
+        assert_eq!(
+            super::informative_query(&conn, "/tmp/code.rs atomic", None).unwrap(),
+            "atomic"
+        );
+    }
+
+    #[test]
+    fn scoped_term_selection_ignores_filler_absent_from_the_project() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let store = |namespace: &str, content: &str| {
+            let input = serde_json::from_value(
+                serde_json::json!({"namespace": namespace, "content": content}),
+            )
+            .unwrap();
+            super::remember(&conn, &input, &crate::settings::Settings::default()).unwrap()
+        };
+        // The project's own words are common in the project; the filler is
+        // rare across the store and absent from the project.
+        let lease = store("project:ledger", "leases never expire for agents");
+        store("project:ledger", "leases and expiry for agents");
+        let filler = "perhaps increasingly tightly certainly properly really seemingly \
+                      somewhat thought finding stuck allowed";
+        store("project:other", filler);
+        let prompt = format!("{filler} leases expire agents");
+        let prompt = prompt.as_str();
+        let scoped = crate::models::RecallQuery {
+            query: Some(prompt.into()),
+            namespace: Some("project:ledger".into()),
+            match_any_term: true,
+            scoring: Some(crate::settings::ScoringConfig::default()),
+            ..Default::default()
+        };
+        let mut kept: Vec<String> = super::informative_query(&conn, prompt, Some(&scoped))
+            .unwrap()
+            .split(' ')
+            .map(String::from)
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["agents", "expire", "leases"]);
+        let found = super::recall(&conn, &scoped).unwrap();
+        assert!(found.items.iter().any(|i| i.memory.id == lease.id));
+
+        // Counting across the whole store keeps the filler and loses the topic.
+        let unscoped = crate::models::RecallQuery {
+            scoring: Some(crate::settings::ScoringConfig {
+                scoped_terms: false,
+                ..Default::default()
+            }),
+            ..scoped
+        };
+        assert_eq!(super::recall(&conn, &unscoped).unwrap().total, 0);
+    }
+
+    #[test]
+    fn queryless_recall_and_scoped_recall_do_not_track_access() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let input = serde_json::from_value(serde_json::json!({"namespace":"project:read", "kind":"fact", "content":"Browsing fixture"})).unwrap();
+        let m = super::remember(&conn, &input, &crate::settings::Settings::default()).unwrap();
+        let q = crate::models::RecallQuery {
+            kind: Some("fact".into()),
+            ..Default::default()
+        };
+        super::recall(&conn, &q).unwrap();
+        super::recall_scoped(&conn, &q, "project:read").unwrap();
+        let after = super::get_raw(&conn, &m.id).unwrap();
+        assert_eq!(after.access_count, 0);
+        assert!(after.last_accessed_at.is_none());
+    }
+
+    #[test]
+    fn long_queries_keep_identifiers_and_rare_terms() {
+        let conn = crate::db::open_in_memory().unwrap();
+        for i in 0..3 {
+            let input = serde_json::from_value(serde_json::json!({"content":format!("common ordinary generic frequent repeated broad general context request implementation memory system {i}")})).unwrap();
+            super::remember(&conn, &input, &crate::settings::Settings::default()).unwrap();
+        }
+        let input = serde_json::from_value(
+            serde_json::json!({"content":"rareword CLIO-123 touch_accessed"}),
+        )
+        .unwrap();
+        super::remember(&conn, &input, &crate::settings::Settings::default()).unwrap();
+        let query = super::informative_query(&conn, "common ordinary generic frequent repeated broad general context request implementation memory system rareword CLIO-123 touch_accessed", None).unwrap();
+        assert!(query.contains("rareword"));
+        assert!(query.contains("clio-123"));
+        assert!(query.contains("touch_accessed"));
+        // A pasted log full of identifiers that occur nowhere must not push
+        // out the one prose term that does.
+        let pasted = "request_id trace_id span_id build_id job_id run_id user_id org_id \
+                      node_id pod_id shard_id lease_id batch_id rareword";
+        let query = super::informative_query(&conn, pasted, None).unwrap();
+        assert!(query.contains("rareword"), "{query}");
+        assert_eq!(
+            super::informative_query(&conn, "spool atomic rename", None).unwrap(),
+            "spool atomic rename"
         );
     }
 }

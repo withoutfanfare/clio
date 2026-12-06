@@ -24,6 +24,9 @@ clio init --namespace project:my-project
 
 ## Remote MCP Bridge
 
+`clio remote-mcp` validates and forwards `CLIO_MCP_TOOLS`: `core`, `full` or empty (full). Unset preserves remote defaults. Desktop connections remove the inherited filter.
+
+
 Forward MCP traffic to a private Clio server over SSH while detecting project
 namespaces on the client computer:
 
@@ -122,11 +125,20 @@ clio remember \
 
 ## Retrieving Memories
 
+Recall JSON adds `widened` to the CLI envelope, preserving existing fields.
+
+| Commands | Flag | Default | Meaning |
+|---|---|---|---|
+| `recall`, `recent`, `search` | `--include-expired` | false | Include expired memories for history |
+Effectiveness task-match figures cover sessions whose first surfaced event is on or after the first recorded `Relevant knowledge` event.
+Bulk namespace moves match the source name literally so legacy names can be repaired; destinations are canonicalised.
+
+
 ```sh
 # Full-text search (keyword matching)
 clio recall --query "redis caching"
 
-# Semantic search (meaning-based)
+# Semantic search (meaning-based, with any-word keyword matches merged in)
 clio search --query "database performance optimisation"
 
 # Recent memories (supports all filters)
@@ -147,6 +159,7 @@ clio show <id>
 --importance-max 5       # maximum importance (1–5)
 --sort importance-desc   # sort order (see below)
 --include-archived
+--include-expired        # include expired history
 --limit 20
 --offset 40
 
@@ -155,6 +168,15 @@ clio recall --query "redis" --json
 ```
 
 **Sort orders:** `updated-desc` (default) `updated-asc` `importance-desc` `importance-asc` `created-desc` `created-asc`
+
+Ordinary keyword recall retries an empty multi-word query using any-word matching.
+Scoped recall widens only when both project and global strict results are empty.
+Pagination beyond an existing result set does not widen. A filler-only query whose retry would be identical does not report widening. CLI recall JSON reports `widened`; MCP JSON retains its core envelope.
+
+Ordinary recall, recent lists, semantic search and context briefs exclude expired
+memories (including linked expansion). CLI recall/search/recent accept
+`--include-expired`; MCP equivalents accept `include_expired: true` for history.
+Direct ID reads, audit/history and export/import preserve expired records.
 
 ### Brief (context assembly)
 
@@ -222,6 +244,14 @@ when confidence is below the configured threshold.
 
 ### Distil (transcript → durable memories)
 
+Distillation `--dry-run --metrics --json` reports pre-cap `knowledge_items_returned`, `explicit_items_returned` and `non_explicit_items_returned`. The benchmark checks the non-explicit ceiling of three and reports explicit-labelled calls and four/five-item calls. Cap drops are logged as warnings.
+
+Distillation keeps at most three knowledge items. Explicit commitments take
+priority and may extend this to five non-receipt items, plus one receipt.
+Receipts and point-in-time status notes are not stored: the record of work done
+lives in the project and issue-pack logs. The one exception is an item that marks
+an open follow-up resolved, which is kept as evidence (`DistilledMemory::is_work_record`).
+
 `distill` sends a long body of text — typically a whole session transcript — to
 the LLM and extracts **zero or more** self-contained, durable memories
 (decisions, facts, constraints, insights). Routine input yields nothing, so
@@ -282,20 +312,79 @@ replays its stored result rather than creating duplicates.
 
 ## Resume (pick up where you left off)
 
-`clio resume` builds a deterministic brief of what deserves attention now:
-eligible open work first (each with the reason it surfaced — overdue, reminder
-due, project-session trigger, dormant), then blocked items, active constraints
-(project plus a modest global prior), recent decisions, prompt-relevant
-knowledge (only with `--query`) and recent activity. All reads are untracked —
-an automatic resume never changes recall ranking. With `--session`, items
-surface once per session and are suppressed on repeats until their state
-changes.
+`clio resume` builds an untracked brief. Prompt requests prioritise task-matched
+knowledge, reserving one slot each for constraints, due follow-ups and blockers
+when present and the item budget permits. Session start (no query) shows
+attention, constraints and decisions; recent work comes from the project log. Follow-ups
+are capped at three: dated items first, then explicit next-session reminders,
+then dormant backlog. Items include `created_at` and `updated_at` when different.
+
+Constraints and decisions use their top candidates only; suppression never
+refills those sections. Only prompt requests suppress them, and only following
+an acknowledged delivery of the current memory revision in that session.
+Selection-time events do not qualify. Session starts always reconsider them,
+including restarts and compaction. The knowledge section refills after filtering
+receipts and stale consolidation, within one bounded window of 50 candidates.
+Fused knowledge leaves receipts out before either side's candidates are cut,
+and reads once more at 100 candidates (60 from each side) when filtering and
+near-copy skipping leave slots empty after a full 50. Nothing beyond the 100th
+merged candidate is considered.
+
+On a prompt request the slots Relevant knowledge does not fill may go to due
+follow-ups and blockers only. Constraints, decisions and activity get what they
+would have had beside a full knowledge section, so a brief with nothing matched
+stays short. Session start is unaffected.
+
+Relevant knowledge is fused retrieval: any-word keyword search and semantic
+search over the project namespace, merged by rank position. `clio search` uses
+the same merge. Each one-shot call loads the embedding model to embed the query;
+if there is no backend, it fails, or it takes longer than
+`scoring.fusion_budget_ms` (1,000 ms), the keyword result is returned alone and
+the command still succeeds. `scoring.fusion` switches the merge off. When the
+most similar memory in the namespace is below `scoring.quiet_similarity` (0.45)
+and no keyword match either shares three of the query's chosen terms (all of
+them, when it has fewer) or contains an identifier the query names, the section
+is left empty: nothing stored is about the task. The rule needs the semantic
+side, so a keyword-only fallback is never quietened. A candidate that repeats
+one already chosen (same title, or stored embeddings from the same model at
+least `scoring.dedup_similarity` similar, 0.85) is skipped and the slot
+refilled; `clio search` results are not de-duplicated.
 
 ```sh
-clio resume                                  # project-level, auto-detected namespace
-clio resume --query "checkpoint retries"     # task-aware, adds relevant knowledge
-clio resume --session <session-id>           # once-per-session surfacing
+clio resume                                  # session-start context
+clio resume --query "checkpoint retries"     # task-aware context
+clio resume --session SESSION --no-record --json > brief.json
+# After injection, acknowledge only the full IDs actually injected:
+clio resume --acknowledge --shown-id FULL-ID --shown-id FULL-ID --json < brief.json
 ```
+
+`--no-record` requires `--session` and returns additive `pending_delivery`
+receipts. `--acknowledge` reads that JSON from stdin; repeat `--shown-id` for each
+injected item. Acknowledgement is atomic and retry-safe; deleted memories are
+skipped, and other valid IDs still succeed. It records every applicable attention
+reason. The input JSON is trusted local caller data, including its session ID;
+it is not a signed delivery proof. Keep the brief unchanged between selection
+and acknowledgement. Ordinary resume still records at selection time. Today's
+hooks remain compatible; core constraint suppression activates only after they
+adopt acknowledgement. Both CLI bridge ends must support the new flags; flags
+and stdin pass through unchanged.
+
+Any-term search considers 1,000 Unicode characters and at most 12 terms. Tokens
+containing `/` are excluded, including paths and URLs. Ticket/code identifiers
+take priority; dates and times are not identifiers. Remaining terms use document
+counts through FTS MATCH, including the index's stemming and accent folding.
+Counts cover the whole index, including archived memories. A word that matches
+none of the memories the search itself covers (its namespace, archive and
+expiry filters) is dropped before the 12 are chosen; with
+`scoring.scoped_terms` off nothing is dropped. Short queries retain their
+matching behaviour apart from path exclusion.
+
+Administrative exports and query-less recall (including kind/tag-only filters
+and scoped browsing) do not update access counts or last-accessed dates.
+Non-empty query recall remains tracked; existing access history is preserved.
+Effectiveness attributes events to the memory's current namespace, falling back
+to the event namespace only when the memory is absent. A global constraint shown
+in a project brief counts under `global`, not the consuming project.
 
 ---
 
@@ -327,6 +416,13 @@ clio action history <id>
 
 ### Effectiveness (event-backed usefulness report)
 
+Effectiveness reports sessions with no task-matched item and mean distinct
+task-matched memories per session, using surfaced events labelled `Relevant
+knowledge`. Only sessions beginning on or after the first task-match label are measured. It also reports
+the fraction of unarchived memories carrying `valid_until` (including expired
+rows). Historical raw distillation cap-hit and empty-response rates are not available from effectiveness reports:
+checkpoint envelopes record stored/review IDs, not raw model output counts.
+
 `clio effectiveness` reports whether the memory system is actually working:
 confirmed checkpoints, attention lifecycle counts, stale open items, unique
 automatic surfacings versus deliberate reads, unresolved contradictions,
@@ -353,6 +449,10 @@ clio delete <id>        # permanent delete of a single memory
 ---
 
 ## Namespace Management
+
+Core semantic retrieval, namespace moves, statistics and activity filters accept
+bare project names. The reserved `global` namespace is case-insensitive; names
+with a colon retain their spelling. Migration 018 also normalises global casing.
 
 ```sh
 # Check detected namespace
@@ -530,6 +630,11 @@ clio export --output memories.jsonl --namespace project:clio
 
 # Import
 clio import --input memories.jsonl
+
+# With shared storage (Atlas) the command runs there, so a file path is
+# refused; stream through this computer instead, or add --local.
+clio export --output - > memories.jsonl
+clio import --input - < memories.jsonl
 
 # Migrate from AI assistants
 clio migrate --source claude --file conversations.json

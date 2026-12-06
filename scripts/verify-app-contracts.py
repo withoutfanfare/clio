@@ -172,6 +172,53 @@ def run(cli_binary, mcp_binary):
             def recall(**arguments):
                 return mcp.tool("memory_recall", response_format="json", **arguments)
 
+            for case in json.loads((ROOT / "scripts/fixtures/sentence-recall.json").read_text()):
+                for result in (cli("recall", "--namespace", alpha, "--query", case["query"]),
+                               recall(namespace=alpha, query=case["query"])):
+                    check(sorted(item["title"] for item in result["items"]) == case["titles"],
+                          f"Sentence parity: {case['query']}: {result}")
+                passed_check("CLI/MCP sentence agreement: " + case["query"])
+
+            # Search with no embedding backend (this script disables them)
+            # answers with the keyword matches, the same in both adapters.
+            # The cases that need a vector run in the adapters' own tests.
+            fused = json.loads((ROOT / "scripts/fixtures/fused-search.json").read_text())
+            for memory in fused["memories"]:
+                cli("remember", "--namespace", fused["namespace"], "--title", memory["title"],
+                    "--content", memory["content"])
+            for case in fused["cases"]:
+                if case["vector"] is not None:
+                    continue
+                for result in (cli("search", case["query"], "--namespace", fused["namespace"]),
+                               mcp.tool("memory_search", query=case["query"],
+                                        namespace=fused["namespace"], response_format="json")):
+                    check(sorted(item["title"] for item in result["items"]) == case["titles"],
+                          f"Fused search parity: {case['name']}: {result}")
+                passed_check("CLI/MCP search agreement: " + case["name"])
+
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE memories SET valid_until = '2000-01-01T00:00:00Z' WHERE id = ?", (second,))
+            check(cli("recall", "--namespace", alpha, "--query", "first evidence")["widened"] is False,
+                  "Strict matches do not widen")
+            check(cli("recall", "--namespace", alpha, "--query", "first missing")["widened"] is True,
+                  "CLI reports widened matches")
+            for result in (cli("recall", "--namespace", alpha), recall(namespace=alpha),
+                           cli("recall", "--namespace", alpha, "--query", "orchard"),
+                           recall(namespace=alpha, query="orchard"),
+                           cli("recent", "--namespace", alpha),
+                           mcp.tool("memory_recent", namespace=alpha, response_format="json")):
+                check(ids(result) == [first], "Expired memory absent from ordinary recall")
+            for result in (cli("recall", "--namespace", alpha, "--include-expired"),
+                           recall(namespace=alpha, include_expired=True)):
+                check(set(ids(result)) == {first, second}, "Historical recall retains expired memory")
+            resource = mcp.request("resources/read", {"uri": f"memory://recent/{alpha}"})
+            resource_text = "\n".join(item["text"] for item in resource["contents"])
+            check("Second evidence" not in resource_text and "First evidence" in resource_text,
+                  "Recent resource excludes expired memories")
+            passed_check("CLI/MCP expiry and explicit history")
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE memories SET valid_until = NULL WHERE id = ?", (second,))
+
             for result in (cli("recall", "--namespace", alpha), recall(namespace=alpha)):
                 check(set(ids(result)) == {first, second} and result["total"] == 2,
                       "Default recall must exclude archived records")

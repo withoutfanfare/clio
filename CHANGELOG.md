@@ -7,6 +7,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+**Memory quality and delivery (2026-11-15)**
+- Prompt briefs prioritise task-matched knowledge; session starts include one
+  recent receipt. Follow-ups are bounded and explicit reminders take priority.
+  Confirmed delivery can be acknowledged separately; constraints and decisions
+  are suppressed only after acknowledgement, until edited, and only on prompts.
+- Sentence recall now retries empty strict results with any-word matching across
+  MCP, CLI and desktop local mode. Informative term selection handles stemming
+  and avoids promoting paths and dates. Administrative reads do not train ranking.
+- Ordinary retrieval hides expired status notes; historical recall/search can
+  explicitly include them. Export and ID reads retain expired records.
+- Capture keeps three knowledge items, allowing explicit commitments up to five
+  items plus a receipt. Checkpoints include prior titles but preserve corrections.
+  Archived duplicates stay hidden pending review; finished follow-ups archive
+  their task memories. Status knowledge expires after 30 days.
+- MCP offers an optional core tool profile, forwarded through the SSH bridge.
+  Markdown and compact replies are concise; JSON retains complete records for
+  existing desktop clients. Validation rejects unsupported values explicitly.
+- Bare project names resolve consistently in retrieval and reports. Migration 018
+  repairs supported bare attention namespaces and normalises global casing.
+- Effectiveness reports task-matching and expiry coverage; capture and resume
+  benchmarks exercise selectivity and retrieval relevance.
+
+**Retrieval, round two (2026-11-15)**
+- Long any-word queries drop words that match none of the memories the search
+  covers before choosing their 12 rarest terms, so a chatty prompt no longer
+  loses its topic to filler (`scoring.scoped_terms`, default on).
+- A resume brief's Relevant knowledge and semantic search (`memory_search`,
+  `clio search`) are one fused retrieval: any-word keyword results and semantic
+  results merged by rank position (`scoring.fusion`, default on). It replaces
+  the exact-phrase boost in semantic search, which never matched a sentence.
+  With no embedding backend, a failed embedding or more than
+  `scoring.fusion_budget_ms` (1,000 ms) spent, the keyword result is returned
+  alone; `memory_search` no longer errors without a backend. Its `rank` is now
+  a fused rank score, not a similarity. A keyword match that contains an
+  identifier the query names ranks first (`scoring.identifiers_first`), and
+  `scoring.fusion_k` sets the fusion constant.
+- Fused retrieval stays quiet when nothing it searched is close in meaning to
+  the query (`scoring.quiet_similarity`, default 0.45) and no keyword match
+  shares three of its chosen terms (all of them, when it has fewer), instead
+  of returning whatever shares a word with it. A memory that contains an
+  identifier the query names is never quietened, and `0` switches the rule
+  off. A prompt brief with little or nothing matched no longer hands the
+  unused slots to constraints, decisions and receipts; only follow-ups may
+  take them.
+- A resume brief no longer spends two Relevant knowledge slots on one fact: a
+  near-copy of an item already chosen is skipped and the next candidate takes
+  the slot (`scoring.dedup_similarity`, default 0.85). Vectors are compared
+  only within one embedding model. Receipts are left out before candidates
+  are cut, and one wider fetch (100 candidates) follows when filtering leaves
+  slots empty.
+- The desktop app's local search uses the same fused search as `memory_search`
+  and `clio search`, including keyword matches while the embedding backend is
+  absent or still loading.
+- `scoring.importance_clamp` bounds how far importance moves a ranking score,
+  so its weight can be measured. The default (3.0) leaves ranking as it was.
+- Keyword search in a large namespace no longer spends over a second counting
+  its matches: the full-text index is pinned as the outer loop of the join.
+  A prompt-time `clio resume` in a 7,500-memory namespace went from about 1.5 s
+  to about 0.1 s, embedding the query included.
+
+**Deployment notes:** deploy compatible server and CLI binaries before using new
+flags or tool profiles. Existing hooks and desktop JSON envelopes are preserved.
+Delivery acknowledgement needs caller adoption; current hooks remain supported.
+Migration 018 changes attention namespace labels, not memory content. Back up
+before deployment. Review expired-note visibility and namespace repairs on a copy.
+Raw model cap-hit and empty-response rates are unavailable in stored accounting.
+
+### Fixed
+
+**Review fixes (2026-11-14)**
+- Storing a memory without a title no longer crashes when a multi-byte
+  character (a dash, a curly quote, a pound sign) sits at the 80-byte cut.
+- Old open follow-ups stay eligible for resume however many resolved or
+  cancelled items a namespace has accumulated since.
+- Default (project plus global) recall counts an access only for the memories
+  it returns, not for every row in its internal window.
+- Calls to the capture, title and embedding providers time out (10 s to
+  connect, 180 s in total; 60 s for embeddings) instead of waiting forever.
+- With shared storage, `clio export` and `clio import` refuse a file path
+  rather than silently using the shared host's disk; `-` streams locally.
+- `memory_remember` now says plainly that updating in place needs
+  `upsert: true` as well as `source` and `source_ref`.
+
 ### Added
 
 - Direct concurrent work reports through CLI and MCP, with immutable receipts,

@@ -209,7 +209,13 @@ impl OpenAiBackend {
             _ => 1536, // Reasonable default
         };
 
-        let client = reqwest::Client::new();
+        // reqwest has no timeout by default; a stalled connection would
+        // otherwise hold an embedding call (and whatever awaits it) forever.
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .map_err(|e| ClioError::Storage(format!("HTTP client setup failed: {e}")))?;
 
         Ok(Self {
             api_key,
@@ -347,6 +353,13 @@ pub fn create_backend(config: &EmbeddingConfig) -> Result<Box<dyn EmbeddingBacke
             "OpenAI embeddings not available: compile with the 'openai-embeddings' feature".into(),
         )),
     }
+}
+
+/// Embed one text with a backend created for the call: the vector and the
+/// model that produced it. For one-shot callers with no backend loaded.
+pub fn embed_with_config(config: &EmbeddingConfig, text: &str) -> Result<(Vec<f32>, String)> {
+    let backend = create_backend(config)?;
+    Ok((backend.embed_one(text)?, backend.model_name().to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +538,34 @@ pub fn semantic_search(
     exclude_expired: bool,
     limit: u32,
 ) -> Result<Vec<SemanticResult>> {
+    semantic_search_until(
+        conn,
+        query_embedding,
+        model_name,
+        namespace,
+        include_archived,
+        exclude_expired,
+        &[],
+        limit,
+        None,
+    )
+}
+
+/// [`semantic_search`] that leaves out `exclude_kinds` before the nearest
+/// `limit` are chosen, and stops with an error once `deadline` passes so a
+/// caller with a time budget can fall back to another result.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn semantic_search_until(
+    conn: &Connection,
+    query_embedding: &[f32],
+    model_name: &str,
+    namespace: Option<&str>,
+    include_archived: bool,
+    exclude_expired: bool,
+    exclude_kinds: &[String],
+    limit: u32,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<SemanticResult>> {
     let filter = namespace.map_or(NamespaceFilter::All, NamespaceFilter::Exact);
     semantic_search_filtered(
         conn,
@@ -533,10 +574,13 @@ pub fn semantic_search(
         filter,
         include_archived,
         exclude_expired,
+        exclude_kinds,
         limit,
+        deadline,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn semantic_search_filtered(
     conn: &Connection,
     query_embedding: &[f32],
@@ -544,7 +588,9 @@ fn semantic_search_filtered(
     namespace: NamespaceFilter<'_>,
     include_archived: bool,
     exclude_expired: bool,
+    exclude_kinds: &[String],
     limit: u32,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Vec<SemanticResult>> {
     let mut sql = String::from(
         "SELECT e.memory_id, e.embedding
@@ -574,6 +620,7 @@ fn semantic_search_filtered(
             param_values.push(Box::new(ns.to_string()));
         }
     }
+    crate::repository::append_kind_exclusion(&mut sql, &mut param_values, exclude_kinds);
 
     let param_refs: Vec<&dyn rusqlite::types::ToSql> =
         param_values.iter().map(|p| p.as_ref()).collect();
@@ -590,6 +637,11 @@ fn semantic_search_filtered(
         std::collections::BinaryHeap::with_capacity(capacity + 1);
 
     for row_result in rows {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(ClioError::Storage(
+                "semantic search overran its time budget".into(),
+            ));
+        }
         let (memory_id, blob) = row_result?;
         let embedding = decode_embedding(&blob)?;
         let similarity = cosine_similarity(query_embedding, &embedding)?;
@@ -634,6 +686,8 @@ pub fn semantic_recall(
     scoring: Option<&crate::settings::ScoringConfig>,
     limit: u32,
 ) -> Result<Vec<RecallItem>> {
+    let canonical = namespace.map(crate::context::canonical_namespace);
+    let namespace = canonical.as_deref();
     // Over-fetch semantically so the keyword boost can re-rank within a wider pool.
     let fetch_limit = limit.saturating_mul(2).max(20);
     let mut results = semantic_search(
@@ -749,6 +803,8 @@ pub fn semantic_recall_scoped(
     scoring: Option<&crate::settings::ScoringConfig>,
     limit: u32,
 ) -> Result<Vec<RecallItem>> {
+    let canonical = crate::context::canonical_namespace(detected_namespace);
+    let detected_namespace = canonical.as_str();
     if detected_namespace == "global" {
         return semantic_recall(
             conn,
@@ -847,6 +903,80 @@ fn fts_match_strengths(conn: &Connection, query: &str) -> std::collections::Hash
             (id, 0.2 + 0.8 * strength)
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Near-copies among chosen items
+// ---------------------------------------------------------------------------
+
+/// Remembers the items chosen so far and recognises a near-copy of one: a
+/// stored embedding at least `threshold` similar, or, where the two have no
+/// vectors to compare, the same title. Uses the vectors already stored, so
+/// nothing is embedded. Vectors are compared only within one model and size:
+/// two models' spaces are unrelated even when their sizes agree, as all three
+/// local models' do. A shared title alone does not make a copy when the
+/// vectors say otherwise: on the live store 84 of 96 same-title pairs were
+/// below the threshold, different facts under one heading.
+pub(crate) struct NearCopies {
+    threshold: f64,
+    kept: Vec<Kept>,
+}
+
+/// A kept item's title, and its vector with the model that produced it.
+type Kept = (Option<String>, Option<(String, Vec<f32>)>);
+
+impl NearCopies {
+    pub(crate) fn new(threshold: f64) -> Self {
+        Self {
+            threshold,
+            kept: Vec::new(),
+        }
+    }
+
+    /// True when `memory` repeats an item already admitted. Otherwise it is
+    /// admitted and later candidates are compared with it.
+    pub(crate) fn repeats(&mut self, conn: &Connection, memory: &Memory) -> Result<bool> {
+        if self.threshold <= 0.0 {
+            return Ok(false);
+        }
+        let title = memory
+            .title
+            .as_deref()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty());
+        let stored: Option<(String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT model, embedding FROM memory_embeddings WHERE memory_id = ?1",
+                params![memory.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        // One unreadable vector must not fail the whole brief.
+        let stored = stored.and_then(|(model, blob)| match decode_embedding(&blob) {
+            Ok(vector) => Some((model, vector)),
+            Err(e) => {
+                tracing::warn!("ignoring the embedding of {}: {e}", memory.id);
+                None
+            }
+        });
+        let repeats =
+            self.kept
+                .iter()
+                .any(|(kept_title, kept_vector)| match (kept_vector, &stored) {
+                    (Some((kept_model, kept)), Some((model, vector)))
+                        if kept_model == model && kept.len() == vector.len() =>
+                    {
+                        cosine_similarity(kept, vector)
+                            .is_ok_and(|similarity| similarity >= self.threshold)
+                    }
+                    _ => title.is_some() && *kept_title == title,
+                });
+        if repeats {
+            return Ok(true);
+        }
+        self.kept.push((title, stored));
+        Ok(false)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1637,5 +1767,62 @@ mod tests {
         assert!(passage.contains("A summary."));
         assert!(passage.contains("rust, memory"));
         assert!(passage.contains("Full content here."));
+    }
+
+    #[test]
+    fn a_shared_title_is_not_a_copy_when_the_vectors_disagree() {
+        let conn = crate::db::open_in_memory().unwrap();
+        // `insert_memory` gives every memory the same title.
+        let ios = insert_memory(&conn, "iOS release checklist: bump the build number");
+        let android = insert_memory(&conn, "Android release checklist: sign the bundle");
+        let untitled_twin = insert_memory(&conn, "A third note filed under the same heading");
+        store_embedding(&conn, &ios.id, "test", 2, &[1.0, 0.0]).unwrap();
+        store_embedding(&conn, &android.id, "test", 2, &[0.0, 1.0]).unwrap();
+
+        let mut copies = NearCopies::new(0.85);
+        assert!(!copies.repeats(&conn, &ios).unwrap());
+        assert!(
+            !copies.repeats(&conn, &android).unwrap(),
+            "same title, unrelated content"
+        );
+        assert!(
+            copies.repeats(&conn, &untitled_twin).unwrap(),
+            "with no vector to compare, the title decides"
+        );
+    }
+
+    #[test]
+    fn different_vector_sizes_fall_back_to_title_comparison() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let first = insert_memory(&conn, "first");
+        let second = insert_memory(&conn, "second");
+        store_embedding(&conn, &first.id, "test", 2, &[1.0, 0.0]).unwrap();
+        store_embedding(&conn, &second.id, "test", 1, &[1.0]).unwrap();
+
+        let mut copies = NearCopies::new(0.85);
+        assert!(!copies.repeats(&conn, &first).unwrap());
+        assert!(copies.repeats(&conn, &second).unwrap());
+
+        let mut different_title = second.clone();
+        different_title.title = Some("Another heading".into());
+        assert!(!copies.repeats(&conn, &different_title).unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_embedding_is_compared_by_title_instead_of_failing() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let first = insert_memory(&conn, "first");
+        let broken = insert_memory(&conn, "second");
+        store_embedding(&conn, &first.id, "test", 2, &[1.0, 0.0]).unwrap();
+        store_embedding(&conn, &broken.id, "test", 2, &[0.0, 1.0]).unwrap();
+        conn.execute(
+            "UPDATE memory_embeddings SET embedding = x'010203' WHERE memory_id = ?1",
+            params![broken.id],
+        )
+        .unwrap();
+
+        let mut copies = NearCopies::new(0.85);
+        assert!(!copies.repeats(&conn, &first).unwrap());
+        assert!(copies.repeats(&conn, &broken).unwrap());
     }
 }

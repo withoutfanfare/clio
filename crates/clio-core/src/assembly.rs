@@ -552,6 +552,12 @@ pub struct ResumeRequest {
     #[serde(skip)]
     pub scoring: Option<ScoringConfig>,
 
+    /// The query's vector, from `fusion::query_embedding`. With it, relevant
+    /// knowledge is fused keyword and semantic retrieval; without it,
+    /// keywords alone.
+    #[serde(skip)]
+    pub query_embedding: Option<crate::fusion::QueryEmbedding>,
+
     /// Dormancy policy from `AttentionConfig`.
     #[serde(default)]
     pub dormant_days: u32,
@@ -576,6 +582,7 @@ impl Default for ResumeRequest {
             max_items: default_max_items(),
             char_budget: None,
             scoring: None,
+            query_embedding: None,
             dormant_days: 0,
             max_age_days: 0,
             now: None,
@@ -594,6 +601,8 @@ pub struct ResumeItem {
     pub content: String,
     pub source: Option<String>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     /// Attention status (`open`/`snoozed`) or `knowledge`/`activity`.
     pub state: String,
     /// Why this item appears now.
@@ -610,10 +619,105 @@ pub struct ResumeSection {
 /// The assembled resume brief.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeBrief {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_delivery: Vec<ResumeDelivery>,
     pub namespace: String,
     pub sections: Vec<ResumeSection>,
     pub total_items: u32,
     pub generated_at: String,
+}
+
+/// Receipt retained by the caller until it has injected the selected memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResumeDelivery {
+    pub memory_id: String,
+    pub session_id: String,
+    pub reason: String,
+    pub attention_updated_at: Option<String>,
+    #[serde(default)]
+    pub memory_updated_at: Option<String>,
+}
+
+fn delivery_event(
+    conn: &Connection,
+    delivery: &ResumeDelivery,
+) -> Result<crate::events::EventInput> {
+    let memory = repository::get_raw(conn, &delivery.memory_id)?;
+    let mut key = format!(
+        "surfaced:{}:{}:{}",
+        memory.id, delivery.session_id, delivery.reason
+    );
+    if let Some(updated) = &delivery.attention_updated_at {
+        let mut attention = crate::attention::resolve_attention(conn, &memory.id)?;
+        attention.updated_at = updated.clone();
+        key = crate::attention::surfaced_key(&attention, &delivery.session_id, &delivery.reason);
+    } else if let Some(updated) = &delivery.memory_updated_at {
+        key.push(':');
+        key.push_str(updated);
+    }
+    Ok(crate::events::EventInput {
+        idempotency_key: Some(key),
+        memory_id: Some(memory.id),
+        namespace: Some(memory.namespace),
+        session_id: Some(delivery.session_id.clone()),
+        actor: Some("resume".into()),
+        event_type: crate::events::EVENT_SURFACED.into(),
+        reason: Some(delivery.reason.clone()),
+        metadata: serde_json::json!({"memory_updated_at": delivery.memory_updated_at}),
+        ..Default::default()
+    })
+}
+
+/// Acknowledge only injected IDs from a deferred brief. Atomic and retry-safe.
+pub fn acknowledge_resume(conn: &Connection, brief: &ResumeBrief, ids: &[String]) -> Result<()> {
+    let mut events = Vec::new();
+    for id in ids {
+        if !brief
+            .sections
+            .iter()
+            .any(|s| s.items.iter().any(|i| &i.memory_id == id))
+        {
+            return Err(ClioError::Validation(format!(
+                "memory {id} is not in this brief"
+            )));
+        }
+        let deliveries: Vec<_> = brief
+            .pending_delivery
+            .iter()
+            .filter(|d| &d.memory_id == id)
+            .collect();
+        if deliveries.is_empty() {
+            return Err(ClioError::Validation(format!(
+                "memory {id} has no pending delivery"
+            )));
+        }
+        for delivery in deliveries {
+            // A receipt for a follow-up that has changed since is stale: the
+            // new state was never shown, so it must not count as a delivery.
+            if delivery.attention_updated_at.as_ref().is_some_and(|shown| {
+                crate::attention::resolve_attention(conn, &delivery.memory_id)
+                    .is_ok_and(|current| &current.updated_at != shown)
+            }) {
+                continue;
+            }
+            let mut event = match delivery_event(conn, delivery) {
+                Ok(event) => event,
+                Err(ClioError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            event.actor = Some("resume:ack".into());
+            if delivery.attention_updated_at.is_none() {
+                event.idempotency_key.as_mut().unwrap().push_str(":ack");
+            }
+            events.push(event);
+        }
+    }
+    let tx = conn.unchecked_transaction()?;
+    for event in events {
+        crate::events::record_event(&tx, &event)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// An undated task shown in this many sessions without anyone touching it
@@ -649,6 +753,7 @@ fn resume_item_from_memory(memory: &Memory, state: &str, reason: String) -> Resu
         content: resume_excerpt(memory),
         source: memory.source.clone(),
         created_at: memory.created_at.clone(),
+        updated_at: (memory.updated_at != memory.created_at).then(|| memory.updated_at.clone()),
         state: state.to_string(),
         reason,
     }
@@ -675,15 +780,32 @@ fn human_reason(item: &crate::attention::AttentionItem, reason: &str) -> String 
     }
 }
 
-/// Build a deterministic resume brief: eligible open work first, then blocked
-/// items, constraints (with a modest global prior), recent decisions,
-/// prompt-relevant knowledge and recent substantive activity.
-///
-/// Every item carries a `reason`. All reads are untracked — automatic
-/// delivery never changes `access_count` or ranking age. When `session_id` is
-/// set, included attention items record an idempotent `surfaced` event and are
-/// suppressed on repeat requests in the same scope unless their state changes.
+/// Build an untracked brief, prioritising task knowledge on prompts and one
+/// recent receipt at session start. Attention and constraints reserve slots.
+/// Static sections suppress acknowledged, unedited memories only on prompts;
+/// selection-time records never suppress constraints or decisions.
 pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<ResumeBrief> {
+    build_resume(conn, request, true)
+}
+
+/// Select a brief without recording delivery. A session is required for acknowledgement.
+pub fn build_resume_brief_unrecorded(
+    conn: &Connection,
+    request: &ResumeRequest,
+) -> Result<ResumeBrief> {
+    if request
+        .session_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(ClioError::Validation(
+            "deferred resume requires a session".into(),
+        ));
+    }
+    build_resume(conn, request, false)
+}
+
+fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Result<ResumeBrief> {
     use crate::attention;
 
     let now = request.now.clone().unwrap_or_else(now_utc);
@@ -694,10 +816,11 @@ pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<
         .namespace
         .clone()
         .filter(|ns| !ns.trim().is_empty())
+        .map(|ns| crate::context::canonical_namespace(&ns))
         .unwrap_or_else(|| "global".to_string());
 
     // 1. Eligible open work (already once-per-scope suppressed by core).
-    let eligible = attention::eligible(
+    let mut eligible = attention::eligible(
         conn,
         &attention::EligibilityContext {
             namespace: Some(namespace.clone()),
@@ -708,6 +831,16 @@ pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<
         },
     )?;
 
+    eligible.sort_by_key(|e| {
+        (
+            e.reason.as_str() == "dormant",
+            e.item
+                .due_at
+                .clone()
+                .or(e.item.remind_at.clone())
+                .unwrap_or_else(|| "9999".into()),
+        )
+    });
     let mut surfaced: Vec<(crate::attention::AttentionItem, String)> = Vec::new();
     let mut needs_attention = Vec::new();
     for entry in eligible {
@@ -720,6 +853,14 @@ pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<
         let reason = human_reason(&entry.item, entry.reason.as_str());
         needs_attention.push(resume_item_from_memory(&memory, &entry.item.status, reason));
         surfaced.push((entry.item, entry.reason.as_str().to_string()));
+    }
+
+    // Without a session nothing rotates the list, so a cap would hide the
+    // rest for good. `surfaced` is cut with it: an item dropped here must not
+    // be recorded as shown if it reappears as task knowledge.
+    if request.session_id.is_some() {
+        needs_attention.truncate(3);
+        surfaced.truncate(3);
     }
 
     // 2. Blocked / waiting items (open, waiting_on set, not already included).
@@ -760,6 +901,12 @@ pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<
         surfaced.push((item, "waiting".into()));
     }
 
+    let has_query = request
+        .query
+        .as_deref()
+        .is_some_and(|q| !q.trim().is_empty());
+    let suppression_scope = request.session_id.as_deref().filter(|_| has_query);
+
     // 3. Constraints: project first, plus a modest global prior.
     let mut constraints = resume_recall(
         conn,
@@ -771,6 +918,8 @@ pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<
             &request.scoring,
         ),
         "active constraint in this project",
+        suppression_scope,
+        None,
     )?;
     if request
         .namespace
@@ -787,6 +936,8 @@ pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<
                 &request.scoring,
             ),
             "global constraint",
+            suppression_scope,
+            None,
         )?);
     }
 
@@ -805,10 +956,12 @@ pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<
             )
         },
         "recent decision in this project",
+        suppression_scope,
+        None,
     )?;
 
     // 5. Prompt-relevant knowledge — abstains without a query.
-    let knowledge = match request
+    let mut knowledge = match request
         .query
         .as_deref()
         .map(str::trim)
@@ -817,77 +970,103 @@ pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<
         Some(query) => {
             // The query is usually a whole prompt, so match on any of its
             // meaningful terms; requiring every word would match nothing.
-            let mut items = resume_recall(
+            // With a query vector, semantic results are fused in.
+            resume_recall(
                 conn,
                 RecallQuery {
                     match_any_term: true,
-                    ..resume_query(Some(&namespace), None, Some(query), 10, &request.scoring)
+                    ..resume_query(
+                        Some(&namespace),
+                        None,
+                        Some(query),
+                        KNOWLEDGE_SLOTS,
+                        &request.scoring,
+                    )
                 },
-                &format!("matches the current task ({query})"),
-            )?;
-            items.retain(|i| i.kind != "receipt");
-            // Never lead with stale derived truth: drop the consolidated
-            // singleton when its namespace has moved past its watermark.
-            let has_consolidated = items
-                .iter()
-                .any(|i| i.source.as_deref() == Some(crate::consolidate::CONSOLIDATED_SOURCE));
-            if has_consolidated {
-                let stale =
-                    crate::consolidate::consolidation_is_stale(conn, &namespace)?.unwrap_or(true);
-                if stale {
-                    items.retain(|i| {
-                        i.source.as_deref() != Some(crate::consolidate::CONSOLIDATED_SOURCE)
-                    });
-                }
-            }
-            items
+                "matches task terms",
+                suppression_scope,
+                request.query_embedding.as_ref(),
+            )?
         }
         None => Vec::new(),
     };
 
-    // 6. Recent substantive activity (receipts).
-    let activity = resume_recall(
-        conn,
-        resume_query(Some(&namespace), Some("receipt"), None, 3, &request.scoring),
-        "recent session receipt",
-    )?
-    .into_iter()
-    .map(|mut item| {
-        item.state = "activity".into();
-        item
-    })
-    .collect::<Vec<_>>();
+    // Work done lives in the project and issue-pack logs, which the session-start
+    // hook already shows, so the brief carries no receipts (17 Nov 2026: 0% used).
 
-    let ordered = vec![
-        ("Needs attention", needs_attention),
-        ("Waiting on", waiting),
-        ("Active constraints", constraints),
-        ("Recent decisions", decisions),
-        ("Relevant knowledge", knowledge),
-        ("Recent activity", activity),
-    ];
-
-    let sections = allocate_resume_budget(ordered, request.max_items, request.char_budget);
-
-    // Record surfaced events only for attention items that made the cut.
-    if let Some(scope) = &request.session_id {
-        let included: std::collections::HashSet<&str> = sections
+    // A constraint that matches the task leads its section, so the section's
+    // reserved slot funds it and not whichever constraint ranks first.
+    constraints.sort_by_key(|c| !knowledge.iter().any(|k| k.memory_id == c.memory_id));
+    // Keep attention reasons when the same memory also matches the task, and
+    // keep a matching constraint in its own section, which has a reserved slot.
+    knowledge.retain(|k| {
+        !needs_attention
             .iter()
-            .flat_map(|s| s.items.iter().map(|i| i.memory_id.as_str()))
-            .collect();
-        for (item, reason) in &surfaced {
-            if included.contains(item.memory_id.as_str()) {
-                attention::record_surfaced(conn, item, scope, reason, Some("resume"));
-            }
-        }
-        // Record the other shown memories too, so usefulness can be measured
-        // against everything an agent was given, not just open work.
-        let attention_ids: std::collections::HashSet<&str> =
-            surfaced.iter().map(|(i, _)| i.memory_id.as_str()).collect();
+            .chain(waiting.iter())
+            .chain(constraints.iter())
+            .any(|a| a.memory_id == k.memory_id)
+    });
+    let ordered = if has_query {
+        vec![
+            ("Relevant knowledge", knowledge),
+            ("Needs attention", needs_attention),
+            ("Waiting on", waiting),
+            ("Active constraints", constraints),
+            ("Recent decisions", decisions),
+        ]
+    } else {
+        vec![
+            ("Needs attention", needs_attention),
+            ("Waiting on", waiting),
+            ("Active constraints", constraints),
+            ("Recent decisions", decisions),
+        ]
+    };
+
+    let sections =
+        allocate_resume_budget(ordered, request.max_items, request.char_budget, !has_query);
+
+    let mut pending_delivery = Vec::new();
+    if let Some(scope) = &request.session_id {
         for section in &sections {
             for item in &section.items {
-                if !attention_ids.contains(item.memory_id.as_str()) {
-                    record_shown(conn, item, &section.heading, scope);
+                let attention: Vec<_> = surfaced
+                    .iter()
+                    .filter(|(a, _)| a.memory_id == item.memory_id)
+                    .collect();
+                // The revision selected for the brief, not a fresh read: an
+                // edit made since must not be acknowledged as shown.
+                let memory_updated_at =
+                    Some(item.updated_at.clone().unwrap_or_else(|| item.created_at.clone()));
+                let deliveries: Vec<_> = if attention.is_empty() {
+                    vec![ResumeDelivery {
+                        memory_id: item.memory_id.clone(),
+                        session_id: scope.clone(),
+                        reason: section.heading.clone(),
+                        attention_updated_at: None,
+                        memory_updated_at,
+                    }]
+                } else {
+                    attention
+                        .into_iter()
+                        .map(|(a, reason)| ResumeDelivery {
+                            memory_id: item.memory_id.clone(),
+                            session_id: scope.clone(),
+                            reason: reason.clone(),
+                            attention_updated_at: Some(a.updated_at.clone()),
+                            memory_updated_at: memory_updated_at.clone(),
+                        })
+                        .collect()
+                };
+                for delivery in deliveries {
+                    if record {
+                        match delivery_event(conn, &delivery) {
+                            Ok(event) => crate::events::log_event(conn, &event),
+                            Err(e) => tracing::warn!("resume event tracking failed: {e}"),
+                        }
+                    } else {
+                        pending_delivery.push(delivery);
+                    }
                 }
             }
         }
@@ -895,6 +1074,7 @@ pub fn build_resume_brief(conn: &Connection, request: &ResumeRequest) -> Result<
 
     let total_items: u32 = sections.iter().map(|s| s.items.len() as u32).sum();
     Ok(ResumeBrief {
+        pending_delivery,
         namespace,
         sections,
         total_items,
@@ -915,23 +1095,6 @@ fn ignored_too_long(conn: &Connection, item: &crate::attention::AttentionItem) -
         |row| row.get(0),
     )?;
     Ok(sessions >= IGNORED_SESSION_LIMIT as i64)
-}
-
-/// Log that a non-attention memory was shown in a resume brief. Idempotent
-/// per session and section; fire-and-forget.
-fn record_shown(conn: &Connection, item: &ResumeItem, section: &str, scope: &str) {
-    crate::events::log_event(
-        conn,
-        &crate::events::EventInput {
-            idempotency_key: Some(format!("surfaced:{}:{scope}:{section}", item.memory_id)),
-            memory_id: Some(item.memory_id.clone()),
-            actor: Some("resume".into()),
-            session_id: Some(scope.to_string()),
-            event_type: crate::events::EVENT_SURFACED.into(),
-            reason: Some(section.to_string()),
-            ..crate::events::EventInput::default()
-        },
-    );
 }
 
 /// Load a memory for resume inclusion, applying archive/expiry eligibility.
@@ -974,30 +1137,152 @@ fn resume_query(
     }
 }
 
-/// Untracked recall wrapped into resume items with a shared reason.
+/// Slots Relevant knowledge may fill on a prompt call.
+const KNOWLEDGE_SLOTS: u32 = 10;
+
+/// Candidate windows for fused relevant knowledge, as (merged candidates,
+/// candidates per leg). Receipts are left out before either leg is cut. The
+/// second window is fetched only when eligibility and near-copy filtering
+/// leave slots empty after a full first one, and it is the hard cap: nothing
+/// past the 100th merged candidate is considered.
+const KNOWLEDGE_WINDOWS: [(u32, u32); 2] = [(50, 30), (100, 60)];
+
+/// Untracked recall wrapped into resume items with a shared reason. With an
+/// `embedding`, the recall is fused and an item only the semantic leg found
+/// says so. Keyword-only knowledge reads one window of 50 candidates.
 fn resume_recall(
     conn: &Connection,
-    recall_query: RecallQuery,
+    mut recall_query: RecallQuery,
     reason: &str,
+    session: Option<&str>,
+    embedding: Option<&crate::fusion::QueryEmbedding>,
 ) -> Result<Vec<ResumeItem>> {
-    let result = repository::recall(conn, &recall_query)?;
-    Ok(result
-        .items
-        .into_iter()
-        .map(|ri| resume_item_from_memory(&ri.memory, "knowledge", reason.to_string()))
-        .collect())
+    let limit = recall_query.limit as usize;
+    let knowledge = recall_query.query.is_some();
+    if knowledge {
+        recall_query.limit = 50;
+    }
+    let (Some(text), Some(_)) = (recall_query.query.clone(), embedding) else {
+        let found = repository::recall(conn, &recall_query)?
+            .items
+            .into_iter()
+            .map(|ri| (ri.memory, reason))
+            .collect();
+        return resume_eligible(conn, found, &recall_query, session, limit);
+    };
+    let mut items = Vec::new();
+    let mut fused_already = false;
+    for (window, pool) in KNOWLEDGE_WINDOWS {
+        let (found, searched_meaning) = crate::fusion::fused_recall_reporting(
+            conn,
+            &crate::fusion::FusedQuery {
+                query: text.clone(),
+                namespace: recall_query.namespace.clone(),
+                include_archived: recall_query.include_archived,
+                exclude_expired: recall_query.exclude_expired,
+                exclude_kinds: vec!["receipt".into()],
+                limit: window,
+                pool,
+                scoring: recall_query.scoring.clone(),
+                skip_access_tracking: true,
+            },
+            embedding,
+        )?;
+        // A wider window that lost its semantic leg to the deadline is
+        // any-word matches with the quiet rule off: keep the fused answer.
+        if fused_already && !searched_meaning {
+            break;
+        }
+        fused_already = searched_meaning;
+        let found = found
+            .into_iter()
+            .map(|f| {
+                let why = if f.keyword {
+                    reason
+                } else {
+                    "similar in meaning to the task"
+                };
+                (f.item.memory, why)
+            })
+            .collect();
+        items = resume_eligible(conn, found, &recall_query, session, limit)?;
+        // A short first window does not prove there is nothing more: the
+        // semantic side is cut below the window, so always try the wider one.
+        if items.len() >= limit {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+/// The first `limit` of `found` a resume section may show. Knowledge leaves
+/// out receipts, a stale consolidation and near-copies of an item already
+/// kept; every section leaves out a constraint or decision acknowledged in
+/// this session since its last edit.
+fn resume_eligible(
+    conn: &Connection,
+    found: Vec<(Memory, &str)>,
+    recall_query: &RecallQuery,
+    session: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ResumeItem>> {
+    let knowledge = recall_query.query.is_some();
+    // Two slots are not spent on one fact: a near-copy is skipped and the
+    // next candidate takes its place.
+    let mut copies = crate::embeddings::NearCopies::new(
+        recall_query
+            .scoring
+            .as_ref()
+            .filter(|_| knowledge)
+            .map_or(0.0, |s| s.dedup_similarity),
+    );
+    let mut items = Vec::new();
+    for (m, reason) in found {
+        if knowledge
+            && (m.kind == "receipt"
+                || (m.source.as_deref() == Some(crate::consolidate::CONSOLIDATED_SOURCE)
+                    && crate::consolidate::consolidation_is_stale(conn, &m.namespace)?
+                        .unwrap_or(true)))
+        {
+            continue;
+        }
+        if let Some(scope) = session {
+            if ["constraint", "decision"].contains(&m.kind.as_str()) && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_events WHERE memory_id = ?1 AND session_id = ?2 AND event_type = 'surfaced' AND actor = 'resume:ack' AND created_at >= ?3 AND json_extract(metadata_json, '$.memory_updated_at') = ?3)",
+                rusqlite::params![m.id, scope, m.updated_at], |r| r.get::<_, bool>(0))? { continue; }
+        }
+        if copies.repeats(conn, &m)? {
+            continue;
+        }
+        items.push(resume_item_from_memory(&m, "knowledge", reason.to_string()));
+        if items.len() >= limit {
+            break;
+        }
+    }
+    Ok(items)
 }
 
 /// Deduplicate by memory ID (section priority order), guarantee one slot for
 /// each non-empty critical section, fill remaining capacity in section order,
 /// then apply the character budget over the serialised representation. Empty
-/// sections are dropped so they release capacity rather than reserving it.
+/// sections are dropped so they release capacity rather than reserving it,
+/// except that on a prompt call the capacity Relevant knowledge does not use
+/// is released to follow-ups alone.
 fn allocate_resume_budget(
     ordered: Vec<(&str, Vec<ResumeItem>)>,
     max_items: u32,
     char_budget: Option<u32>,
+    session_start: bool,
 ) -> Vec<ResumeSection> {
-    const CRITICAL: usize = 3; // needs attention, waiting, constraints
+    let critical: Vec<usize> = ordered
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (h, _))| {
+            ["Needs attention", "Waiting on", "Active constraints"]
+                .contains(h)
+                .then_some(i)
+        })
+        .collect();
 
     // Cross-section dedup, priority order.
     let mut seen = std::collections::HashSet::new();
@@ -1017,16 +1302,43 @@ fn allocate_resume_budget(
     let max_items = max_items.max(1) as usize;
     let mut take: Vec<usize> = vec![0; pools.len()];
     let mut used = 0;
-    for (index, (_, items)) in pools.iter().enumerate().take(CRITICAL) {
+    for (index, (_, items)) in pools
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| critical.contains(i))
+    {
         if !items.is_empty() && used < max_items {
             take[index] = 1;
             used += 1;
         }
     }
-    for (index, (_, items)) in pools.iter().enumerate() {
-        while take[index] < items.len() && used < max_items {
+    // On a prompt call Relevant knowledge is allocated as if it were full.
+    // The slots it leaves empty may go to follow-ups only: when little or
+    // nothing matches the task the brief stays quiet, rather than padding
+    // itself with constraints, decisions and receipts the task did not ask
+    // for. Those sections get what they would have had beside a full one.
+    let mut spare = 0;
+    for (index, (heading, items)) in pools.iter().enumerate() {
+        let wanted = if !session_start && heading == "Relevant knowledge" {
+            items.len().max(KNOWLEDGE_SLOTS as usize)
+        } else {
+            items.len()
+        };
+        while take[index] < wanted && used < max_items {
             take[index] += 1;
             used += 1;
+        }
+        if take[index] > items.len() {
+            spare += take[index] - items.len();
+            take[index] = items.len();
+        }
+    }
+    for (index, (heading, items)) in pools.iter().enumerate() {
+        if ["Needs attention", "Waiting on"].contains(&heading.as_str()) {
+            while take[index] < items.len() && spare > 0 {
+                take[index] += 1;
+                spare -= 1;
+            }
         }
     }
 
@@ -1054,7 +1366,11 @@ fn allocate_resume_budget(
         first_kept = true;
         funded.insert(item.memory_id.clone());
     };
-    for (index, (_, items)) in pools.iter().enumerate().take(CRITICAL) {
+    for (index, (_, items)) in pools
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| critical.contains(i))
+    {
         if take[index] > 0 {
             if let Some(item) = items.first() {
                 fund(item);
@@ -1063,7 +1379,7 @@ fn allocate_resume_budget(
     }
     for (index, (_, items)) in pools.iter().enumerate() {
         for (position, item) in items.iter().enumerate().take(take[index]) {
-            let is_reserved_critical = index < CRITICAL && position == 0;
+            let is_reserved_critical = critical.contains(&index) && position == 0;
             if is_reserved_critical {
                 continue; // already funded in the first pass
             }
@@ -1115,6 +1431,7 @@ fn recall_section(
         namespace: namespace.clone(),
         kind: kind.map(String::from),
         include_links,
+        exclude_expired: true,
         limit,
         scoring: scoring.clone(),
         ..Default::default()
@@ -1771,6 +2088,337 @@ mod tests {
     }
 
     #[test]
+    fn resume_caps_followups_orders_due_dates_and_carries_dates() {
+        let conn = test_db();
+        let ns = "project:resume";
+        for day in [4, 2, 3, 1] {
+            open_action(
+                &conn,
+                ns,
+                &format!("Task {day}"),
+                Some(&format!("2026-07-0{day}T00:00:00Z")),
+            );
+        }
+        let decision = make_memory(&conn, ns, "decision", "Chose the spool");
+        conn.execute(
+            "UPDATE memories SET created_at = '2025-01-01T00:00:00Z' WHERE id = ?1",
+            [&decision.id],
+        )
+        .unwrap();
+        let mut request = resume_request(ns);
+        // Without a session nothing rotates the list, so nothing is cut.
+        let brief = build_resume_brief(&conn, &request).unwrap();
+        assert_eq!(section(&brief, "Needs attention").unwrap().items.len(), 4);
+        request.session_id = Some("cap-session".into());
+        let brief = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        let tasks = &section(&brief, "Needs attention").unwrap().items;
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks[0].reason.contains("2026-07-01"));
+        request.session_id = None;
+        let brief = build_resume_brief(&conn, &request).unwrap();
+        let item = &section(&brief, "Recent decisions").unwrap().items[0];
+        assert_eq!(item.memory_id, decision.id);
+        assert_eq!(item.created_at, "2025-01-01T00:00:00Z");
+        assert!(item.updated_at.is_some());
+    }
+
+    #[test]
+    fn followup_cut_by_the_cap_is_not_recorded_as_shown() {
+        let conn = test_db();
+        let ns = "project:resume";
+        for day in [1, 2, 3, 4] {
+            open_action(
+                &conn,
+                ns,
+                &format!("Renewal task {day}"),
+                Some(&format!("2026-07-0{day}T00:00:00Z")),
+            );
+        }
+        let mut request = resume_request(ns);
+        request.session_id = Some("cap-session".into());
+        request.query = Some("renewal task".into());
+        let first = build_resume_brief(&conn, &request).unwrap();
+        assert_eq!(section(&first, "Needs attention").unwrap().items.len(), 3);
+        // The fourth was cut and shown only as task knowledge, so it is still
+        // due in this session's next brief.
+        let second = build_resume_brief(&conn, &request).unwrap();
+        let due = &section(&second, "Needs attention").unwrap().items;
+        assert!(due.iter().any(|i| i.reason.contains("2026-07-04")), "{due:?}");
+    }
+
+    #[test]
+    fn matching_constraint_keeps_its_reserved_slot() {
+        let conn = test_db();
+        let ns = "project:resume";
+        make_memory(&conn, ns, "fact", "The spool is durable across restarts");
+        let constraint = make_memory(&conn, ns, "constraint", "Keep the spool on local disk");
+        let mut request = resume_request(ns);
+        request.query = Some("spool".into());
+        request.max_items = 1;
+        let brief = build_resume_brief(&conn, &request).unwrap();
+        let kept = &section(&brief, "Active constraints").unwrap().items;
+        assert_eq!(kept[0].memory_id, constraint.id);
+    }
+
+    #[test]
+    fn stale_followup_receipt_is_not_recorded() {
+        let conn = test_db();
+        let ns = "project:resume";
+        let task = open_action(&conn, ns, "Dated task", Some("2026-07-01T00:00:00Z"));
+        let mut request = resume_request(ns);
+        request.session_id = Some("late-session".into());
+        let brief = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        // The receipt names the revision that was selected.
+        assert_eq!(
+            brief.pending_delivery[0].memory_updated_at.as_deref(),
+            Some(task.updated_at.as_str())
+        );
+        conn.execute(
+            "UPDATE attention_items SET updated_at = '2030-01-01T00:00:00Z' WHERE memory_id = ?1",
+            [&task.id],
+        )
+        .unwrap();
+        acknowledge_resume(&conn, &brief, std::slice::from_ref(&task.id)).unwrap();
+        assert_eq!(surfaced_count(&conn, &task.id), 0);
+    }
+
+    #[test]
+    fn constraints_survive_restart_lost_delivery_and_edits() {
+        let conn = test_db();
+        let ns = "project:resume";
+        let m = make_memory(&conn, ns, "constraint", "Keep storage safe");
+        conn.execute(
+            "UPDATE memories SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            [&m.id],
+        )
+        .unwrap();
+        let mut request = resume_request(ns);
+        request.session_id = Some("safe-session".into());
+        build_resume_brief(&conn, &request).unwrap(); // Lost selection-time output.
+        request.query = Some("unmatched".into());
+        assert!(
+            section(
+                &build_resume_brief(&conn, &request).unwrap(),
+                "Active constraints"
+            )
+            .is_some()
+        );
+        let brief = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        acknowledge_resume(&conn, &brief, std::slice::from_ref(&m.id)).unwrap();
+        assert!(
+            section(
+                &build_resume_brief_unrecorded(&conn, &request).unwrap(),
+                "Active constraints"
+            )
+            .is_none()
+        );
+        request.query = None;
+        assert!(
+            section(
+                &build_resume_brief_unrecorded(&conn, &request).unwrap(),
+                "Active constraints"
+            )
+            .is_some()
+        );
+        request.query = Some("unmatched".into());
+        conn.execute(
+            "UPDATE memories SET updated_at = '2021-01-01T00:00:00Z' WHERE id = ?1",
+            [&m.id],
+        )
+        .unwrap();
+        acknowledge_resume(&conn, &brief, std::slice::from_ref(&m.id)).unwrap(); // Late retry of old revision.
+        let edited = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        assert!(section(&edited, "Active constraints").is_some());
+        acknowledge_resume(&conn, &edited, std::slice::from_ref(&m.id)).unwrap();
+        assert!(
+            section(
+                &build_resume_brief_unrecorded(&conn, &request).unwrap(),
+                "Active constraints"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn acknowledgement_skips_deleted_memories_and_records_all_attention_reasons() {
+        let conn = test_db();
+        let ns = "project:resume";
+        let gone = make_memory(&conn, ns, "constraint", "Removed fixture");
+        let due = open_action(
+            &conn,
+            ns,
+            "Overdue and waiting",
+            Some("2026-07-01T00:00:00Z"),
+        );
+        conn.execute(
+            "UPDATE attention_items SET waiting_on = 'review' WHERE memory_id = ?1",
+            [&due.id],
+        )
+        .unwrap();
+        let mut request = resume_request(ns);
+        request.session_id = Some("ack-reasons".into());
+        let brief = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        conn.execute("DELETE FROM memories WHERE id = ?1", [&gone.id])
+            .unwrap();
+        acknowledge_resume(&conn, &brief, &[gone.id, due.id.clone()]).unwrap();
+        let events = crate::events::list_events(&conn, &due.id, 20).unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e.event_type == "surfaced").count(),
+            2
+        );
+        assert!(
+            build_resume_brief_unrecorded(&conn, &request)
+                .unwrap()
+                .sections
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn knowledge_refill_is_bounded_to_fifty_candidates() {
+        let conn = test_db();
+        let ns = "project:resume";
+        let oldest = make_memory(&conn, ns, "fact", "Atomic receipt oldest");
+        conn.execute("UPDATE memories SET created_at = '2020-01-01T00:00:00Z', updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1", [&oldest.id]).unwrap();
+        for i in 0..50 {
+            make_memory(&conn, ns, "receipt", &format!("Atomic receipt {i}"));
+        }
+        let items = resume_recall(
+            &conn,
+            RecallQuery {
+                sort_by: Some(SortOrder::CreatedDesc),
+                ..resume_query(Some(ns), None, Some("atomic"), 10, &None)
+            },
+            "test",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            items.is_empty(),
+            "do not scan beyond the fifty-candidate window"
+        );
+    }
+
+    #[test]
+    fn prompt_budget_reserves_a_constraint_slot() {
+        let conn = test_db();
+        let ns = "project:resume";
+        make_memory(&conn, ns, "constraint", "Keep data safe");
+        make_memory(&conn, ns, "fact", "Atomic durability");
+        let mut request = resume_request(ns);
+        request.query = Some("atomic".into());
+        request.max_items = 2;
+        let brief = build_resume_brief(&conn, &request).unwrap();
+        assert_eq!(
+            section(&brief, "Active constraints").unwrap().items.len(),
+            1
+        );
+        assert_eq!(
+            section(&brief, "Relevant knowledge").unwrap().items.len(),
+            1
+        );
+    }
+
+    #[test]
+    fn explicit_reminders_precede_dormant_backlog() {
+        let conn = test_db();
+        let ns = "project:resume";
+        for i in 0..4 {
+            open_action(&conn, ns, &format!("Dormant {i}"), None);
+        }
+        conn.execute(
+            "UPDATE attention_items SET updated_at = '2020-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+        let memory = make_memory(&conn, ns, "task", "Explicit reminder");
+        crate::attention::create_attention(
+            &conn,
+            &crate::attention::AttentionInput {
+                memory_id: memory.id.clone(),
+                trigger: Some("project-session".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut request = resume_request(ns);
+        request.dormant_days = 1;
+        let brief = build_resume_brief(&conn, &request).unwrap();
+        assert_eq!(
+            section(&brief, "Needs attention").unwrap().items[0].memory_id,
+            memory.id
+        );
+    }
+
+    #[test]
+    fn deferred_delivery_only_suppresses_acknowledged_items() {
+        let conn = test_db();
+        let ns = "project:resume";
+        make_memory(&conn, ns, "constraint", "Keep data safe");
+        open_action(&conn, ns, "Due task", Some("2026-07-01T00:00:00Z"));
+        let mut request = resume_request(ns);
+        request.session_id = Some("delivery-test".into());
+        let brief = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        let again = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        assert_eq!(brief.total_items, again.total_items);
+        let id = section(&brief, "Active constraints").unwrap().items[0]
+            .memory_id
+            .clone();
+        acknowledge_resume(&conn, &brief, std::slice::from_ref(&id)).unwrap();
+        acknowledge_resume(&conn, &brief, std::slice::from_ref(&id)).unwrap();
+        assert_eq!(crate::events::list_events(&conn, &id, 10).unwrap().len(), 1);
+        request.query = Some("unmatched".into());
+        let after = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        assert!(section(&after, "Active constraints").is_none());
+        assert!(section(&after, "Needs attention").is_some());
+        let due = section(&brief, "Needs attention").unwrap().items[0]
+            .memory_id
+            .clone();
+        acknowledge_resume(&conn, &brief, &[due]).unwrap();
+        assert!(
+            section(
+                &build_resume_brief_unrecorded(&conn, &request).unwrap(),
+                "Needs attention"
+            )
+            .is_none()
+        );
+        assert!(acknowledge_resume(&conn, &brief, &["unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn resume_prioritises_task_without_refilling_static_sections() {
+        let conn = test_db();
+        let ns = "project:resume";
+        for i in 0..12 {
+            make_memory(&conn, ns, "decision", &format!("Decision {i}"));
+        }
+        for i in 0..15 {
+            make_memory(&conn, ns, "receipt", &format!("Atomic receipt {i}"));
+        }
+        make_memory(&conn, ns, "fact", "Atomic durability");
+        let mut request = resume_request(ns);
+        request.session_id = Some("refill".into());
+        request.max_items = 20;
+        request.query = Some("unmatched".into());
+        let first = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        let ids: Vec<_> = first
+            .sections
+            .iter()
+            .flat_map(|s| s.items.iter().map(|i| i.memory_id.clone()))
+            .collect();
+        acknowledge_resume(&conn, &first, &ids).unwrap();
+        let second = build_resume_brief_unrecorded(&conn, &request).unwrap();
+        assert!(section(&second, "Recent decisions").is_none());
+        request.query = Some("Atomic".into());
+        request.max_items = 1;
+        let task = build_resume_brief(&conn, &request).unwrap();
+        assert_eq!(task.sections[0].heading, "Relevant knowledge");
+        assert_eq!(task.sections[0].items[0].kind, "fact");
+        assert_eq!(task.sections[0].items[0].reason, "matches task terms");
+    }
+
+    #[test]
     fn resume_knowledge_matches_any_term_of_a_natural_language_query() {
         let conn = test_db();
         let ns = "project:resume";
@@ -1801,6 +2449,249 @@ mod tests {
                 .any(|i| i.content.contains("bananas")),
             "memories sharing no term are still omitted"
         );
+    }
+
+    #[test]
+    fn resume_knowledge_fuses_in_what_only_meaning_finds() {
+        let conn = test_db();
+        let ns = "project:resume";
+        let named = make_memory(&conn, ns, "fact", "The spool uses atomic renames");
+        let meant = make_memory(&conn, ns, "fact", "Writes survive a power cut");
+        let far = make_memory(&conn, ns, "fact", "Bananas are yellow");
+        for (memory, vector) in [
+            (&named, [0.0, 1.0]),
+            (&meant, [1.0, 0.0]),
+            (&far, [-1.0, 0.0]),
+        ] {
+            crate::embeddings::store_embedding(&conn, &memory.id, "test", 2, &vector).unwrap();
+        }
+
+        let mut request = resume_request(ns);
+        request.query = Some("is the spool durable".into());
+        request.scoring = Some(ScoringConfig::default());
+        let reasons = |request: &ResumeRequest| -> Vec<(String, String)> {
+            let brief = build_resume_brief(&conn, request).unwrap();
+            section(&brief, "Relevant knowledge")
+                .map(|s| {
+                    s.items
+                        .iter()
+                        .map(|i| (i.memory_id.clone(), i.reason.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // Keywords alone: only the memory that shares a word.
+        assert_eq!(
+            reasons(&request),
+            vec![(named.id.clone(), "matches task terms".to_string())]
+        );
+
+        request.query_embedding = Some(crate::fusion::QueryEmbedding {
+            vector: vec![1.0, 0.0],
+            model: "test".into(),
+            deadline: None,
+        });
+        let fused = reasons(&request);
+        assert_eq!(fused.len(), 2, "the unrelated memory stays out: {fused:?}");
+        assert!(fused.contains(&(named.id, "matches task terms".to_string())));
+        assert!(fused.contains(&(meant.id, "similar in meaning to the task".to_string())));
+    }
+
+    #[test]
+    fn resume_knowledge_skips_near_copies_and_refills() {
+        let conn = test_db();
+        let ns = "project:resume";
+        let first = make_memory(&conn, ns, "fact", "Deploys run the ship script");
+        let copy = make_memory(&conn, ns, "fact", "Deploys always run the ship script");
+        let other = make_memory(
+            &conn,
+            ns,
+            "fact",
+            "Deploys need a clean tree and a green build before anything else happens",
+        );
+        for (memory, vector) in [
+            (&first, [1.0, 0.0]),
+            (&copy, [0.99, 0.141]),
+            (&other, [0.0, 1.0]),
+        ] {
+            crate::embeddings::store_embedding(&conn, &memory.id, "test", 2, &vector).unwrap();
+        }
+        let mut request = resume_request(ns);
+        request.query = Some("deploys".into());
+        request.max_items = 2;
+        let shown = |request: &ResumeRequest| -> Vec<String> {
+            let brief = build_resume_brief(&conn, request).unwrap();
+            let knowledge = section(&brief, "Relevant knowledge").unwrap();
+            knowledge
+                .items
+                .iter()
+                .map(|i| i.memory_id.clone())
+                .collect()
+        };
+
+        request.scoring = Some(ScoringConfig::default());
+        let deduped = shown(&request);
+        assert_eq!(deduped.len(), 2);
+        assert!(deduped.contains(&other.id), "the freed slot is refilled");
+        assert!(
+            deduped.contains(&first.id) != deduped.contains(&copy.id),
+            "one of the two copies, not both: {deduped:?}"
+        );
+
+        request.scoring = Some(ScoringConfig {
+            dedup_similarity: 0.0,
+            ..Default::default()
+        });
+        let kept = shown(&request);
+        assert!(
+            kept.contains(&first.id) && kept.contains(&copy.id),
+            "{kept:?}"
+        );
+    }
+
+    #[test]
+    fn near_copy_detection_does_not_compare_across_embedding_models() {
+        let conn = test_db();
+        let ns = "project:resume";
+        // Identical numbers from two different models say nothing about each
+        // other, although the vectors are the same size.
+        for (content, model) in [
+            ("lease expiry alpha", "model-a"),
+            ("lease expiry beta", "model-b"),
+        ] {
+            let memory = make_memory(&conn, ns, "fact", content);
+            crate::embeddings::store_embedding(&conn, &memory.id, model, 2, &[1.0, 0.0]).unwrap();
+        }
+        let same = make_memory(&conn, ns, "fact", "lease expiry gamma");
+        crate::embeddings::store_embedding(&conn, &same.id, "model-a", 2, &[1.0, 0.0]).unwrap();
+
+        let mut request = resume_request(ns);
+        request.query = Some("lease expiry".into());
+        request.scoring = Some(ScoringConfig::default());
+        let brief = build_resume_brief(&conn, &request).unwrap();
+        let knowledge = section(&brief, "Relevant knowledge").unwrap();
+        assert_eq!(
+            knowledge.items.len(),
+            2,
+            "one per model; the second model-a memory is the only copy"
+        );
+    }
+
+    #[test]
+    fn fused_knowledge_fetches_a_wider_window_when_copies_exhaust_the_first() {
+        let conn = test_db();
+        let ns = "project:resume";
+        let near = [1.0_f32, 0.0];
+        // A full first window of near-copies of one fact...
+        for i in 0..KNOWLEDGE_WINDOWS[0].0 {
+            let copy = make_memory(
+                &conn,
+                ns,
+                "fact",
+                &format!("Deploys run the ship script {i}"),
+            );
+            crate::embeddings::store_embedding(&conn, &copy.id, "test", 2, &near).unwrap();
+        }
+        // ...and three distinct facts that rank below every one of them.
+        for (i, vector) in [[0.0_f32, 1.0], [-1.0, 0.0], [0.0, -1.0]]
+            .iter()
+            .enumerate()
+        {
+            let other = make_memory(
+                &conn,
+                ns,
+                "fact",
+                &format!(
+                    "Rule {i}: deploys need a clean tree and a green build before anything else"
+                ),
+            );
+            crate::embeddings::store_embedding(&conn, &other.id, "test", 2, vector).unwrap();
+        }
+        let mut request = resume_request(ns);
+        request.query = Some("deploys".into());
+        request.scoring = Some(ScoringConfig::default());
+        request.query_embedding = Some(crate::fusion::QueryEmbedding {
+            vector: near.to_vec(),
+            model: "test".into(),
+            deadline: None,
+        });
+        let brief = build_resume_brief(&conn, &request).unwrap();
+        let knowledge = section(&brief, "Relevant knowledge").unwrap();
+        assert_eq!(
+            knowledge.items.len(),
+            4,
+            "one of the copies and the three facts behind them"
+        );
+    }
+
+    #[test]
+    fn a_prompt_brief_does_not_pad_an_empty_knowledge_section() {
+        let conn = test_db();
+        let ns = "project:resume";
+        for i in 0..12 {
+            make_memory(
+                &conn,
+                ns,
+                "fact",
+                &format!("The spool keeps entry {i} durable"),
+            );
+        }
+        for i in 0..6 {
+            make_memory(
+                &conn,
+                ns,
+                "constraint",
+                &format!("Never do forbidden thing {i}"),
+            );
+            make_memory(&conn, ns, "decision", &format!("We chose option {i}"));
+            make_memory(&conn, ns, "receipt", &format!("Session write-up {i}"));
+        }
+        let sizes = |query: &str, max_items: u32| -> Vec<usize> {
+            let mut request = resume_request(ns);
+            request.query = Some(query.into());
+            request.max_items = max_items;
+            let brief = build_resume_brief(&conn, &request).unwrap();
+            [
+                "Relevant knowledge",
+                "Needs attention",
+                "Active constraints",
+                "Recent decisions",
+                "Recent activity",
+            ]
+            .iter()
+            .map(|heading| section(&brief, heading).map_or(0, |s| s.items.len()))
+            .collect()
+        };
+        let full = sizes("spool", 20);
+        let empty = sizes("zebra", 20);
+        assert_eq!(full[0], 10);
+        assert_eq!(empty[0], 0);
+        assert_eq!(
+            empty[2..],
+            full[2..],
+            "nothing matched, so the static sections get what they had beside a full one"
+        );
+
+        // The slots knowledge leaves empty do go to follow-ups.
+        for i in 0..3 {
+            open_action(
+                &conn,
+                ns,
+                &format!("Verify release {i}"),
+                Some("2026-07-01T00:00:00Z"),
+            );
+        }
+        assert_eq!(
+            sizes("spool", 12)[1],
+            1,
+            "beside full knowledge: the reserved slot"
+        );
+        assert_eq!(
+            sizes("zebra", 12)[1],
+            3,
+            "beside empty knowledge: all three"
+        );
+        assert_eq!(sizes("zebra", 12)[2..], sizes("spool", 12)[2..]);
     }
 
     #[test]
@@ -1951,6 +2842,7 @@ mod tests {
             &conn,
             &RecallQuery {
                 namespace: Some(ns.into()),
+                query: Some("Untracked".into()),
                 ..Default::default()
             },
         )
