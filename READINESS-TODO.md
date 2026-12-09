@@ -22,7 +22,7 @@
 |---|---|---|---|
 | 1 | No secrets / PII in git history | ✅ | clean (§7) |
 | 2 | No secrets / PII in working tree | ✅ | OpenAI key from settings/env, never hardcoded (§7) |
-| 3 | LICENSE present | ❌ | none (§6.1) |
+| 3 | LICENSE present | ✅ | MIT (§6.1) |
 | 4 | Builds from clean clone | ❌ | `ui/.npmrc` → Verdaccio (§6.2) |
 | 5 | CSP not null | ✅ | sound (§7) |
 | 6 | Least-privilege capabilities | ✅ | minimal (§7) |
@@ -36,9 +36,9 @@
 _None for Clio_ (history and working tree clean).
 
 ## P1 — Blockers before publicising (gating)
-- [ ] **Add LICENSE** to repo root — decision §8.1 (default MIT). Set `license`/`author` in `package.json`. (report §6.1, §9 P1.1)
+- [x] **Add LICENSE** to repo root — decision §8.1 (default MIT). Set `license`/`author` in `package.json`. (report §6.1, §9 P1.1)
 - [ ] **Solve `@stuntrocket/ui` distribution** — `ui/.npmrc` → Verdaccio; pending §8.2 decision (default: publish to public npm). (report §6.2, §9 P1.2)
-- [ ] **Fix stale URL** — `CHANGELOG.md` links `github.com/dannyharding/clio` (should be `withoutfanfare/clio`). (report §7 clio)
+- [x] **Fix stale URL** — `CHANGELOG.md` links `github.com/dannyharding/clio` (should be `withoutfanfare/clio`). (report §7 clio)
 
 ## P2 — Security hardening
 - [ ] **Secret-scanning CI** — `gitleaks` pre-commit + GitHub Actions (report Appendix C). (report §6.7, §9 P2.4)
@@ -47,7 +47,7 @@ _None for Clio_ (history and working tree clean).
 
 ## P3 — Polish & privacy presentation
 - [ ] **Bundle-ID decision** — `com.clio.desktop` → unified scheme (default `co.stuntrocket.clio`). ⚠️ decide **before** notarisation. (report §6.5, §8.3, §9 P3.1)
-- [ ] **Scrub `/Users/dannyharding/.clio/shared.db`** from example JSON in docs. (report §6.6, §7 clio)
+- [x] **Scrub the real home-folder path** (`~/.clio/shared.db` under the author's user) from example JSON in docs; now `/Users/you`. (report §6.6, §7 clio)
 - [ ] **Add privacy statement** to README (report Appendix F). (report §9 P3.5)
 - [ ] **Add `SECURITY.md`** (report Appendix G). (report §9 P3.6)
 
@@ -60,7 +60,7 @@ Maps **every Clio mention in the main report** to a row above (all copied ✅).
 | §6.1 | no LICENSE | P1 | ✅ |
 | §6.2 | `ui/.npmrc` → Verdaccio (no token) — unbuildable for cloners | P1 | ✅ |
 | §6.5 | bundle id `com.clio.desktop` | P3 | ✅ |
-| §6.6 | `/Users/dannyharding/.clio/shared.db` in docs example | P3 | ✅ |
+| §6.6 | real home-folder path to `.clio/shared.db` in docs example | P3 | ✅ |
 | §6.7 | no secret-scanning CI | P2 | ✅ |
 | §7 Clio | history/tree clean; stale CHANGELOG URL; osascript/pbcopy safe; npm audit 0 | scorecard + P1/P2 | ✅ |
 | §8.1/§8.2/§8.3 | licence / UI / bundle-id decisions | P1/P3 | ✅ |
