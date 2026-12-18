@@ -154,7 +154,7 @@ pub fn build_context(conn: &Connection, request: &ContextRequest) -> Result<Cont
 
     let scoring = request.scoring.clone();
 
-    let sections = match request.preset {
+    let mut sections = match request.preset {
         ContextPreset::ProjectBrief => build_project_brief(
             conn,
             &ns,
@@ -207,6 +207,12 @@ pub fn build_context(conn: &Connection, request: &ContextRequest) -> Result<Cont
             &scoring,
         )?,
     };
+
+    // This also covers the singleton loaded directly by its source reference.
+    for section in &mut sections {
+        section.items.retain(|m| m.source.as_deref() != Some(crate::consolidate::CONSOLIDATED_SOURCE)
+            || m.knowledge_state == crate::knowledge::KnowledgeState::Current);
+    }
 
     // De-duplicate across sections (a decision tagged as a constraint can appear
     // in two presets' sections) and apply the optional character budget.
@@ -318,15 +324,18 @@ fn build_project_brief(
     // Lead with the AI-curated consolidated memory for this namespace, if one
     // exists — it is the highest-signal summary of the whole project.
     if let Some(ns_str) = ns {
-        if let Ok(Some(consolidated)) = crate::repository::get_by_source_ref(
+        if let Some(id) = repository::find_by_source_ref(
             conn,
             crate::consolidate::CONSOLIDATED_SOURCE,
             ns_str,
-        ) {
-            sections.push(ContextSection {
-                heading: "Consolidated Memory".to_string(),
-                items: vec![consolidated],
-            });
+        )? {
+            let consolidated = repository::get_raw(conn, &id)?;
+            if consolidated.namespace == *ns_str {
+                sections.push(ContextSection {
+                    heading: "Consolidated Memory".to_string(),
+                    items: vec![consolidated],
+                });
+            }
         }
     }
 
@@ -755,7 +764,10 @@ fn resume_item_from_memory(memory: &Memory, state: &str, reason: String) -> Resu
         created_at: memory.created_at.clone(),
         updated_at: (memory.updated_at != memory.created_at).then(|| memory.updated_at.clone()),
         state: state.to_string(),
-        reason,
+        reason: match memory.knowledge_state.warning() {
+            Some(warning) => format!("{warning} {reason}"),
+            None => reason,
+        },
     }
 }
 
@@ -1104,7 +1116,7 @@ fn eligible_memory(conn: &Connection, memory_id: &str, now: &str) -> Result<Opti
         Err(ClioError::NotFound(_)) => return Ok(None),
         Err(e) => return Err(e),
     };
-    if memory.archived_at.is_some() {
+    if memory.archived_at.is_some() || memory.superseded_by.is_some() {
         return Ok(None);
     }
     if memory
@@ -1236,6 +1248,25 @@ fn resume_eligible(
             .filter(|_| knowledge)
             .map_or(0.0, |s| s.dedup_similarity),
     );
+    let mut found = found;
+    let mut named = std::collections::HashSet::new();
+    if let Some(text) = &recall_query.query {
+        // Never let general praise outrank a named ticket or code symbol.
+        if recall_query.scoring.as_ref().is_none_or(|s| s.identifiers_first) {
+            let terms: Vec<_> = text.split_whitespace()
+                .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()))
+                .filter(|s| repository::is_identifier(s) && !s.contains('"'))
+                .take(12).map(|s| format!("\"{s}\"")).collect();
+            let ids: Vec<_> = found.iter().map(|(m, _)| m.id.as_str()).collect();
+            named.extend(repository::term_evidence(conn, recall_query, &terms, &ids)?.into_keys());
+        }
+        // Stable order within each band preserves the existing retrieval score.
+        found.sort_by_key(|(m, _)| (
+            !named.contains(&m.id),
+            m.knowledge_state.warning().is_some(),
+            !m.useful,
+        ));
+    }
     let mut items = Vec::new();
     for (m, reason) in found {
         if knowledge
@@ -1251,10 +1282,30 @@ fn resume_eligible(
                 "SELECT EXISTS(SELECT 1 FROM memory_events WHERE memory_id = ?1 AND session_id = ?2 AND event_type = 'surfaced' AND actor = 'resume:ack' AND created_at >= ?3 AND json_extract(metadata_json, '$.memory_updated_at') = ?3)",
                 rusqlite::params![m.id, scope, m.updated_at], |r| r.get::<_, bool>(0))? { continue; }
         }
+        // Repeated background can take a break. Task matches, important
+        // constraints, warnings and explicitly useful items always remain eligible.
+        if !knowledge && m.importance < 4 && !m.useful && m.knowledge_state.warning().is_none()
+            && conn.query_row(
+                "SELECT COUNT(DISTINCT session_id) >= 3 FROM memory_events
+                 WHERE memory_id = ?1 AND event_type = 'surfaced' AND actor = 'resume:ack'
+                   AND reason IN ('Recent decisions','Active constraints')
+                   AND json_extract(metadata_json, '$.memory_updated_at') = ?2
+                   AND datetime(created_at) >= datetime('now', '-7 days')",
+                rusqlite::params![m.id, m.updated_at], |r| r.get::<_, bool>(0))?
+        {
+            continue;
+        }
         if copies.repeats(conn, &m)? {
             continue;
         }
-        items.push(resume_item_from_memory(&m, "knowledge", reason.to_string()));
+        let why = if named.contains(&m.id) {
+            "matches a named identifier"
+        } else if m.useful && knowledge {
+            "matches this task and was marked useful"
+        } else {
+            reason
+        };
+        items.push(resume_item_from_memory(&m, "knowledge", why.to_string()));
         if items.len() >= limit {
             break;
         }

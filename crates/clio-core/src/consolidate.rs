@@ -6,11 +6,10 @@
 //! came from, citations are validated against the bounded input before the
 //! singleton is replaced, and a per-namespace mutation generation (bumped by
 //! triggers on memory, link, attention and occurrence writes) proves whether
-//! the document is still fresh. Contradictions stay separate and labelled
-//! unresolved — the model may not resolve them. Receipts are deterministic
-//! activity, not durable truth, and are excluded from the model's input.
+//! the document is still fresh. Disputed, unverified and superseded claims
+//! stay out of the digest, along with receipts.
 
-#[cfg(feature = "capture")]
+#[cfg(any(feature = "capture", test))]
 use crate::error::ClioError;
 use crate::error::Result;
 use crate::models::Memory;
@@ -98,25 +97,25 @@ struct SourceMemory {
 #[cfg(any(feature = "capture", test))]
 fn load_source_memories(conn: &Connection, namespace: &str) -> Result<Vec<SourceMemory>> {
     let mut stmt = conn.prepare(
-        "SELECT id, kind, title, content, importance
-         FROM memories
-         WHERE namespace = ?1
-           AND archived_at IS NULL
-           AND (valid_until IS NULL OR datetime(valid_until) > datetime('now'))
-           AND kind != 'receipt'
-           AND (source IS NULL OR source != ?2)
-         ORDER BY importance DESC, updated_at DESC",
+        "SELECT id FROM memories WHERE namespace = ?1 AND archived_at IS NULL
+           AND kind != 'receipt' AND (source IS NULL OR source != ?2)
+         ORDER BY importance DESC, updated_at DESC, id",
     )?;
-    let rows = stmt.query_map(rusqlite::params![namespace, CONSOLIDATED_SOURCE], |row| {
-        Ok(SourceMemory {
-            id: row.get(0)?,
-            kind: row.get(1)?,
-            title: row.get(2)?,
-            content: row.get(3)?,
-            importance: row.get(4)?,
-        })
-    })?;
-    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    let ids = stmt.query_map(rusqlite::params![namespace, CONSOLIDATED_SOURCE], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<String>, _>>()?;
+    let mut sources = Vec::new();
+    for page in ids.chunks(500) {
+        let eligible = crate::repository::get_many_eligible(conn, page, false, true)?;
+        let mut by_id: std::collections::HashMap<_, _> = eligible.into_iter()
+            .filter(|m| m.knowledge_state == crate::knowledge::KnowledgeState::Current)
+            .map(|m| (m.id.clone(), m)).collect();
+        for m in page.iter().filter_map(|id| by_id.remove(id)) {
+            sources.push(SourceMemory {
+                id: m.id, kind: m.kind, title: m.title, content: m.content, importance: m.importance,
+            });
+        }
+    }
+    Ok(sources)
 }
 
 /// Build a compact, bounded digest of the atomic memories for the LLM.
@@ -357,6 +356,7 @@ pub fn consolidate(
     config: &CaptureConfig,
     settings: &Settings,
 ) -> Result<ConsolidationResult> {
+    let generation = crate::occurrences::namespace_generation(conn, namespace)?;
     let sources = load_source_memories(conn, namespace)?;
     if sources.is_empty() {
         return Err(ClioError::Validation(format!(
@@ -368,14 +368,29 @@ pub fn consolidate(
     let raw = crate::capture::chat(CONSOLIDATION_SYSTEM_PROMPT, &digest, config, true)?;
     let doc = parse_consolidation(&raw, &included_ids)?;
 
-    store_consolidation(
-        conn,
-        namespace,
-        &doc,
-        included_ids.len(),
-        truncated,
-        settings,
-    )
+    // A correction can arrive while the model is working. Check under the
+    // same savepoint as publication without holding a lock during the call.
+    store_if_current(conn, namespace, generation, &doc, included_ids.len(), truncated, settings)
+}
+
+#[cfg(any(feature = "capture", test))]
+fn store_if_current(
+    conn: &Connection,
+    namespace: &str,
+    generation: i64,
+    doc: &ConsolidationDoc,
+    count: usize,
+    truncated: bool,
+    settings: &Settings,
+) -> Result<ConsolidationResult> {
+    crate::db::with_savepoint(conn, "publish_summary", || {
+        if crate::occurrences::namespace_generation(conn, namespace)? != generation {
+            return Err(ClioError::Conflict(
+                "The source memories changed during consolidation. Run it again.".into(),
+            ));
+        }
+        store_consolidation(conn, namespace, doc, count, truncated, settings)
+    })
 }
 
 #[cfg(test)]
@@ -417,6 +432,32 @@ mod tests {
                 }],
             }],
         }
+    }
+
+    #[test]
+    fn questioned_knowledge_cannot_leak_back_through_the_project_summary() {
+        use crate::assembly::{build_context, ContextPreset, ContextRequest};
+        let conn = test_conn();
+        let ns = "project:x";
+        let fact = insert(&conn, ns, "support opens at nine", 3);
+        store_consolidation(&conn, ns, &doc_citing(&fact.id), 1, false, &Settings::default()).unwrap();
+        let has_summary = || {
+            build_context(&conn, &ContextRequest {
+                namespace: Some(ns.into()),
+                preset: ContextPreset::ProjectBrief,
+                ..Default::default()
+            }).unwrap().sections.iter().flat_map(|s| s.items.iter())
+                .any(|m| m.source.as_deref() == Some(CONSOLIDATED_SOURCE))
+        };
+        assert!(has_summary());
+        let generation = crate::occurrences::namespace_generation(&conn, ns).unwrap();
+        crate::events::record_feedback(&conn, &fact.id, "stale", Some("check"), None).unwrap();
+        let outdated = store_if_current(
+            &conn, ns, generation, &doc_citing(&fact.id), 1, false, &Settings::default(),
+        );
+        assert!(matches!(outdated, Err(ClioError::Conflict(_))));
+        assert!(!has_summary());
+        assert!(load_source_memories(&conn, ns).unwrap().is_empty());
     }
 
     #[test]

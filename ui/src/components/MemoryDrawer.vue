@@ -2,6 +2,7 @@
 import { ref, computed, watch, nextTick, onUnmounted, onMounted } from "vue";
 import { SButton, SFormField, SInput, SBadge, SDropdownMenu } from "@stuntrocket/ui";
 import type { SDropdownMenuItem } from "@stuntrocket/ui";
+import { knowledgeWarning } from "@/utils/memoryPresentation";
 import { useMemoryStore } from "@/stores/memories";
 import { useAutoSave } from "@/composables/useAutoSave";
 import TagInput from "./TagInput.vue";
@@ -342,6 +343,10 @@ function formatDate(iso: string): string {
 
         <p v-if="recoveryError" class="save-error" role="alert">{{ recoveryError }}</p>
         <div class="drawer-body" :inert="deleting">
+          <strong v-if="knowledgeWarning(store.drawerMemory?.knowledge_state)">
+            {{ knowledgeWarning(store.drawerMemory?.knowledge_state) }}
+            <span v-if="store.drawerMemory?.superseded_by">Replacement {{ store.drawerMemory.superseded_by }}</span>
+          </strong>
 
           <input
             v-model="editTitle"

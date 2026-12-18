@@ -245,3 +245,19 @@ Still failing on the new release:
 
 No explicit-commitment label appeared in any call, so the allowance of five is
 not being used as a quota on these cases.
+
+## December 2026 capture changes
+
+The prompt now asks for an empty result from routine work, including repeated
+instructions in a scheduled job. It no longer requests receipts. The judge
+flags every receipt and any status note without a resolution. The November
+scores above used the previous rules.
+
+Cases 04, 06, 07, 08 and 11 should return nothing. Case 09 should retain the
+corrected batch limit and case 10 all three facts. Cases 11 and 12 exercise
+the same recurring board refresh. Only case 12 introduces a new rule and an
+explicit reminder. Both should survive without any unchanged instructions.
+
+The four offline judge tests passed with
+`python3 -m unittest discover -s scripts/bench/capture-model`. A real provider
+run is still needed to measure model behaviour and token use on these cases.

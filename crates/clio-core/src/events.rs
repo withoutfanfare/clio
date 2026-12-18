@@ -59,21 +59,30 @@ pub fn record_feedback(
             FEEDBACK_VERDICTS.join(", ")
         )));
     }
-    let memory = crate::repository::get_raw(conn, memory_id)?;
-    record_event(
-        conn,
-        &EventInput {
-            idempotency_key: session_id.map(|s| format!("feedback:{memory_id}:{s}")),
-            memory_id: Some(memory.id),
-            namespace: Some(memory.namespace),
-            actor: actor.map(String::from),
-            session_id: session_id.map(String::from),
-            event_type: EVENT_FEEDBACK.into(),
-            reason: Some(verdict.into()),
-            ..EventInput::default()
-        },
-    )?;
-    Ok(())
+    crate::db::with_savepoint(conn, "feedback", || {
+        let memory = crate::repository::get_raw(conn, memory_id)?;
+        let event = record_event(
+            conn,
+            &EventInput {
+                idempotency_key: session_id.map(|s| format!("feedback:{memory_id}:{s}")),
+                memory_id: Some(memory.id),
+                namespace: Some(memory.namespace.clone()),
+                actor: actor.map(String::from),
+                session_id: session_id.map(String::from),
+                event_type: EVENT_FEEDBACK.into(),
+                reason: Some(verdict.into()),
+                metadata: serde_json::json!({ "memory_updated_at": memory.updated_at }),
+                ..EventInput::default()
+            },
+        )?;
+        if event.is_some() && verdict != "useful" {
+            conn.execute(
+                "UPDATE namespace_state SET generation = generation + 1, updated_at = ?1 WHERE namespace = ?2",
+                params![now_utc(), memory.namespace],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Input for one event record.

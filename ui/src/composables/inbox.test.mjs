@@ -9,7 +9,12 @@ beforeEach(() => { localStorage.clear(); setActivePinia(createPinia()); });
 function review(overrides = {}) { return { id: 'review-one', content: 'Original captured text', suggested_namespace: 'clio', suggested_kind: 'custom-kind', suggested_title: 'Review this', suggested_summary: null, suggested_tags: ['original'], suggested_importance: 3, suggested_confidence: 0.4, status: 'pending', created_at: '2026-09-04T12:00:00Z', source_route: 'desktop', source_ref: null, metadata: {}, reviewed_at: null, ...overrides }; }
 async function setup(t, handler, withMount = false) {
   assert.ok(InboxView, 'An actionable review inbox is required');
-  mockIPC(handler);
+  mockIPC((command, args) => {
+    const result = handler(command, args);
+    if (command !== 'cmd_inbox_groups') return result;
+    // Standalone fixtures have one capture per group.
+    return result.map(value => value.items ? value : { current: null, items: [value] });
+  });
   const mounted = mountSetup(() => InboxView.setup({}, { expose() {} }));
   let active = true;
   const unmount = () => { if (active) { mounted.unmount(); active = false; } };
@@ -20,7 +25,7 @@ async function setup(t, handler, withMount = false) {
 }
 
 test('failed inbox approval retains the selected item and error', async t => {
-  const view = await setup(t, command => { if (command === 'cmd_inbox_list') return [review()]; throw new Error('offline'); });
+  const view = await setup(t, command => { if (command === 'cmd_inbox_groups') return [review()]; throw new Error('offline'); });
   await view.approve();
   assert.equal(view.items.value.length, 1);
   assert.equal(view.selected.value.id, 'review-one');
@@ -33,7 +38,7 @@ test('suggestions are saved before approval and the confirmed server destination
   const calls = [];
   const view = await setup(t, (command, args) => {
     calls.push(command);
-    if (command === 'cmd_inbox_list') return resolved ? [] : [saved];
+    if (command === 'cmd_inbox_groups') return resolved ? [] : [saved];
     if (command === 'cmd_inbox_edit') {
       assert.equal(args.reviewId, 'review-one');
       assert.equal(args.namespace, 'explicit');
@@ -56,7 +61,7 @@ test('suggestions are saved before approval and the confirmed server destination
 });
 
 test('failed suggestion edits preserve the draft and block approval', async t => {
-  const view = await setup(t, command => { if (command === 'cmd_inbox_list') return [review()]; throw new Error('save failed'); });
+  const view = await setup(t, command => { if (command === 'cmd_inbox_groups') return [review()]; throw new Error('save failed'); });
   view.draft.value.title = 'Keep this draft';
   assert.equal(await view.saveSuggestions(), false);
   assert.equal(view.draft.value.title, 'Keep this draft');
@@ -70,7 +75,7 @@ test('rejection requires deliberate confirmation and duplicate submissions are i
   let finish;
   let calls = 0;
   const view = await setup(t, command => {
-    if (command === 'cmd_inbox_list') return rejected ? [] : [review()];
+    if (command === 'cmd_inbox_groups') return rejected ? [] : [review()];
     if (command === 'cmd_inbox_reject') { calls++; return new Promise(resolve => { finish = () => { rejected = true; resolve(review({ status: 'rejected' })); }; }); }
     throw new Error(command);
   });
@@ -89,7 +94,7 @@ test('confirmed approval refills the bounded inbox from the server', async t => 
   let resolved = false;
   let lists = 0;
   const view = await setup(t, command => {
-    if (command === 'cmd_inbox_list') { lists++; return [review(resolved ? { id: 'next-oldest' } : {})]; }
+    if (command === 'cmd_inbox_groups') { lists++; return [review(resolved ? { id: 'next-oldest' } : {})]; }
     if (command === 'cmd_inbox_approve') { resolved = true; return memory(); }
     throw new Error(command);
   });
@@ -101,7 +106,7 @@ test('confirmed approval refills the bounded inbox from the server', async t => 
 
 test('clearing an existing title sends an empty string without clearing unchanged nullable fields', async t => {
   const view = await setup(t, (command, args) => {
-    if (command === 'cmd_inbox_list') return [review()];
+    if (command === 'cmd_inbox_groups') return [review()];
     if (command === 'cmd_inbox_edit') {
       assert.deepEqual(args, { reviewId: 'review-one', title: '' });
       return review({ suggested_title: '', status: 'edited' });
@@ -115,7 +120,7 @@ test('clearing an existing title sends an empty string without clearing unchange
 });
 
 test('failed suggestion drafts recover after leaving the inbox or restarting it', async t => {
-  const handler = command => { if (command === 'cmd_inbox_list') return [review()]; throw new Error('offline'); };
+  const handler = command => { if (command === 'cmd_inbox_groups') return [review()]; throw new Error('offline'); };
   const first = await setup(t, handler, true);
   first.view.draft.value.title = 'Recover this unsaved title';
   await first.view.saveSuggestions();
@@ -154,7 +159,7 @@ test('unreadable recovery storage is surfaced and blocks overwriting a possible 
 });
 
 test('confirmed suggestion save clears its local recovery', async t => {
-  const view = await setup(t, (command, args) => command === 'cmd_inbox_list' ? [review()] : review({ suggested_title: args.title, status: 'edited' }));
+  const view = await setup(t, (command, args) => command === 'cmd_inbox_groups' ? [review()] : review({ suggested_title: args.title, status: 'edited' }));
   view.draft.value.title = 'Saved title';
   assert.ok(localStorage.getItem('clio-inbox-draft'));
   assert.equal(await view.saveSuggestions(), true);
@@ -164,7 +169,7 @@ test('confirmed suggestion save clears its local recovery', async t => {
 test('a save completing after navigation cannot erase a newer recovered draft', async t => {
   let finish;
   const first = await setup(t, command => {
-    if (command === 'cmd_inbox_list') return [review()];
+    if (command === 'cmd_inbox_groups') return [review()];
     return new Promise(resolve => { finish = resolve; });
   }, true);
   first.view.draft.value.title = 'First draft';
@@ -201,7 +206,7 @@ for (const action of ['approve', 'reject']) {
     localStorage.setItem('clio-inbox-draft', JSON.stringify({ version: 1, draft: { reviewId: 'review-one', edits: { title: 'Saved title' } } }));
     let resolved = false;
     const view = await setup(t, command => {
-      if (command === 'cmd_inbox_list') return [review(resolved ? { id: 'next-oldest' } : { suggested_title: 'Saved title' })];
+      if (command === 'cmd_inbox_groups') return [review(resolved ? { id: 'next-oldest' } : { suggested_title: 'Saved title' })];
       resolved = true;
       return action === 'approve' ? memory() : review({ status: 'rejected' });
     });
@@ -218,7 +223,7 @@ test('failed approval keeps recovery even when its suggestions already match the
   const stored = JSON.stringify({ version: 1, draft: { reviewId: 'review-one', edits: { title: 'Saved title' } } });
   localStorage.setItem('clio-inbox-draft', stored);
   const view = await setup(t, command => {
-    if (command === 'cmd_inbox_list') return [review({ suggested_title: 'Saved title' })];
+    if (command === 'cmd_inbox_groups') return [review({ suggested_title: 'Saved title' })];
     throw new Error('offline');
   });
   await view.approve();
@@ -231,7 +236,7 @@ test('a decision completing after navigation cannot clear a newer recovery', asy
   localStorage.setItem('clio-inbox-draft', JSON.stringify({ version: 1, draft: { reviewId: 'review-one', edits: { title: 'Saved title' } } }));
   let finish;
   const first = await setup(t, command => {
-    if (command === 'cmd_inbox_list') return [review({ suggested_title: 'Saved title' })];
+    if (command === 'cmd_inbox_groups') return [review({ suggested_title: 'Saved title' })];
     return new Promise(resolve => { finish = resolve; });
   }, true);
   const approving = first.view.approve();
@@ -242,4 +247,44 @@ test('a decision completing after navigation cannot clear a newer recovery', asy
   await approving;
   assert.match(localStorage.getItem('clio-inbox-draft'), /Newer recovery/);
   assert.equal(reopened.draft.value.title, 'Newer recovery');
+});
+
+test('the selected comparison revision is required and a failed replacement leaves every proposal visible', async t => {
+  const calls = [];
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_groups') return [{
+      current: memory({ id: 'existing', content: 'Poll every 5 minutes.' }),
+      items: [review({ revision: 'a' }), review({ id: 'other', revision: 'b', reason: 'possible_conflict', content: 'Poll every 15 minutes.' })],
+    }];
+    assert.equal(command, 'cmd_inbox_resolve');
+    calls.push(args);
+    throw new Error('comparison changed');
+  });
+  assert.equal(view.groups.value.length, 1);
+  assert.equal(view.items.value.length, 2);
+  assert.equal(view.selectItem(view.items.value[1]), true);
+  assert.deepEqual(view.comparison.value, { prefix: 'Poll every ', previous: '5', proposed: '15', suffix: ' minutes.' });
+  await view.resolveItem('supersede');
+  assert.equal(calls.length, 0);
+  await view.resolveItem('supersede');
+  assert.deepEqual(calls, [{ reviewId: 'other', decision: 'supersede', revision: 'b' }]);
+  assert.equal(view.items.value.length, 2);
+  assert.match(view.error.value, /comparison changed/);
+});
+
+test('recording the same knowledge accepts one sighting and reloads its sibling', async t => {
+  let accepted = false;
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_groups') return [{
+      current: memory({ id: 'existing' }),
+      items: [...(accepted ? [] : [review({ revision: 'a' })]), review({ id: 'other', revision: 'b' })],
+    }];
+    assert.equal(command, 'cmd_inbox_resolve');
+    assert.deepEqual(args, { reviewId: 'review-one', decision: 'same', revision: 'a' });
+    accepted = true;
+    return memory();
+  });
+  await view.resolveItem('same');
+  assert.deepEqual(view.items.value.map(item => item.id), ['other']);
+  assert.equal(view.selected.value, null);
 });

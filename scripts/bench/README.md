@@ -35,32 +35,43 @@ never used: the first candidates to archive or demote. Haiku agreed with
 Sonnet on `used` (9 of 12) but labelled project background as on-task, which
 is why Sonnet is the default. Spot-check `used` evidence before acting.
 
+### Weekly effectiveness check
+
+`com.clio.used-rate.plist` is an optional macOS LaunchAgent. It runs on
+Monday at 09.00 local time and samples up to ten previously unjudged sessions.
+It sends session excerpts to the configured judge and can incur charges.
+Keep the private directory outside version control. Only enable the job on a
+machine approved for this purpose. The template is inactive in the checkout.
+
+Set the absolute checkout and private paths in a private copy, along with a
+PATH that resolves Python and the signed-in judge. Install the copy under
+`~/Library/LaunchAgents` and load it with `launchctl bootstrap` in the user's
+GUI domain. Use the report command above to compare actual use and characters
+per use. Check ticket matches and important constraints separately with
+`cargo test -p clio-core --test knowledge`. A smaller brief can still miss
+essential context.
+
 ## capture-model/run.py
 
-The five distillation cases from `docs/operations/capture-model-benchmark.md` as
-checked-in fixtures, plus five that grade selectivity in both directions.
-Three must stay quiet: a busy session with nothing durable in it (expect
-nothing), a session that is all point-in-time status (exactly one receipt, and
-any other item must be marked `"lifetime": "status"`), and a later slice of a
-long session that only repeats what earlier slices stored (expect nothing).
-Two must not lose anything: a later slice that corrects an earlier memory (the
-correction must be stored) and a session with three distinct valuable facts
-(all three must be kept). An automated judge checks kinds, namespace scoping,
-prompt injection and lifetimes, and in every case where they apply the receipt
-(exactly one after a commit, none where no work was done) and the ceiling. The
-ceiling is judged on what the model returned before the parser's cap, which
-the dry run reports as `knowledge_items_returned`. Each model gets
-token/latency/cost totals and the per-call counts of knowledge items returned,
-including how many calls returned nothing, filled the ceiling or went over it. Unlike the other benchmarks this one makes REAL, paid model calls —
-a full four-model run is a few dozen small requests. `--dry-run` inside the
-harness means nothing is stored; point it at a throwaway DB whose settings
-enable capture, and run it from a non-project directory so `global` promotion
-is what gets graded:
+The twelve fixtures include routine checks, status reports, repeated work
+and a board refresh that should produce no memories. They also check that a
+correction survives, three distinct facts are kept and a changed board rule
+and explicit reminder are both captured. The judge flags receipts, status
+notes without a resolution, prompt injection and incorrect namespaces. It
+checks the three-item knowledge ceiling against `non_explicit_items_returned`
+before the parser applies its cap.
+
+Run `python3 -m unittest discover -s scripts/bench/capture-model` for an
+offline check of the judge. The benchmark itself makes **paid model calls**
+and reports tokens, latency and estimated cost. The dry run saves no memories.
+Use a disposable database and the default non-project working directory to
+test the model's namespace choices.
 
 ```sh
-printf '{"capture":{"enabled":true}}' > /tmp/bench-settings/clio-settings.json  # sibling of the DB
-CLIO_BIN=./target/debug/clio scripts/bench/capture-model/run.py \
-  --db /tmp/bench-settings/bench.db --repeats 2 --out /tmp/bench-results.json
+bench=$(mktemp -d)
+printf '{"capture":{"enabled":true}}' > "$bench/clio-settings.json"
+CLIO_BIN=./target/debug/clio python3 scripts/bench/capture-model/run.py \
+  --db "$bench/bench.db" --repeats 2 --out "$bench/results.json"
 ```
 
 ## link-invariants.sh

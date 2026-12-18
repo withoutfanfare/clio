@@ -26,7 +26,6 @@ clio init --namespace project:my-project
 
 `clio remote-mcp` validates and forwards `CLIO_MCP_TOOLS`: `core`, `full` or empty (full). Unset preserves remote defaults. Desktop connections remove the inherited filter.
 
-
 Forward MCP traffic to a private Clio server over SSH while detecting project
 namespaces on the client computer:
 
@@ -133,7 +132,6 @@ Recall JSON adds `widened` to the CLI envelope, preserving existing fields.
 Effectiveness task-match figures cover sessions whose first surfaced event is on or after the first recorded `Relevant knowledge` event.
 Bulk namespace moves match the source name literally so legacy names can be repaired; destinations are canonicalised.
 
-
 ```sh
 # Full-text search (keyword matching)
 clio recall --query "redis caching"
@@ -178,6 +176,12 @@ memories (including linked expansion). CLI recall/search/recent accept
 `--include-expired`; MCP equivalents accept `include_expired: true` for history.
 Direct ID reads, audit/history and export/import preserve expired records.
 
+Default results also omit superseded memories. Use `--include-archived` for
+history, adding `--include-expired` if necessary. `clio show <id>` shows the
+replacement ID when present. JSON records carry `knowledge_state` and an
+optional `superseded_by`. Check the source before relying on disputed or
+unverified results.
+
 ### Brief (context assembly)
 
 `brief` assembles a scoped context brief from presets: `project-brief`
@@ -218,6 +222,19 @@ clio suggest-links --memory-id <id> --threshold 0.8 --limit 10
 
 **Relationships:** `relates_to` `supports` `contradicts` `supersedes` `derived_from` or any custom string
 
+Link a confirmed replacement **from the newer memory to the older one**.
+Both must be in the same namespace. An open or snoozed follow-up on the
+older memory blocks replacement. Use `contradicts` for an unresolved conflict.
+
+```sh
+clio link <new-id> <old-id> --relationship supersedes
+clio feedback <id> stale --session <session-id>
+```
+
+Feedback applies to the current revision. Use `useful` for helpful knowledge,
+`wrong` to flag a dispute or `stale` to request verification. A session ID
+limits feedback to one verdict per memory in that session.
+
 ---
 
 ## Capture Pipeline
@@ -239,27 +256,35 @@ clio --json capture "We decided to use Redis for caching" \
 clio capture "We decided to use Redis for caching"
 ```
 
-Capture reports either `Stored` with the memory or `Queued` with a review item
-when confidence is below the configured threshold.
+Capture reports `Stored` for a new memory or a sighting of known wording.
+`Queued` means the proposal needs review, for example when confidence is low,
+a limit may have changed or the previous version was superseded.
+
+### Review inbox
+
+`clio inbox groups --limit 20` shows the oldest unresolved groups with all
+their evidence. `clio inbox list` still lists individual proposals. Compare
+each proposal with the current memory and choose one action.
+
+| Command | Effect |
+|---|---|
+| `clio inbox resolve <review-id> same <revision>` | Record a sighting and recognise this wording against the current revision. |
+| `clio inbox resolve <review-id> supersede <revision>` | Store the replacement and retain the previous version as history. |
+| `clio inbox approve <review-id>` | Approve normally, keeping a distinct proposal separate. |
+| `clio inbox reject <review-id>` | Reject this proposal only. |
+
+Take the full review ID and comparison revision from `clio --json inbox groups`.
+If either side changes, refresh the [comparison](guides/inbox.md) before acting.
 
 ### Distil (transcript → durable memories)
 
 Distillation `--dry-run --metrics --json` reports pre-cap `knowledge_items_returned`, `explicit_items_returned` and `non_explicit_items_returned`. The benchmark checks the non-explicit ceiling of three and reports explicit-labelled calls and four/five-item calls. Cap drops are logged as warnings.
 
-Distillation keeps at most three knowledge items. Explicit commitments take
-priority and may extend this to five non-receipt items, plus one receipt.
-Receipts and point-in-time status notes are not stored: the record of work done
-lives in the project and issue-pack logs. The one exception is an item that marks
-an open follow-up resolved, which is kept as evidence (`DistilledMemory::is_work_record`).
-
-`distill` sends a long body of text — typically a whole session transcript — to
-the LLM and extracts **zero or more** self-contained, durable memories
-(decisions, facts, constraints, insights). Routine input yields nothing, so
-noise is filtered by design. Uses the same capture pipeline (review routing,
-auto-embed) per extracted memory. One call yields at most **6 memories** (5
-plus the single session receipt): the prompt states the limit and the parser
-enforces it deterministically, keeping the receipt, open loops and the highest
-importance first.
+`distill` asks for no memories from routine work or unchanged recurring
+instructions. It keeps up to three knowledge items, including corrections.
+Explicit commitments take priority and can extend the total to five.
+Work receipts and ordinary status notes stay in project logs. Evidence of
+completion can be retained for review without closing the follow-up.
 
 ```sh
 # Preview the durable memories without storing
@@ -286,6 +311,10 @@ result (the same memory and review IDs) instead of creating duplicates. All
 extracted memories, review items and the checkpoint record commit in one
 transaction; an empty extraction is a successful checkpoint and is never
 redistilled.
+
+The session budget covers five new knowledge items across checkpoints,
+including pending and edited proposals. Repeat sightings, explicit commitments
+and completion evidence for known open or snoozed follow-ups are exempt.
 
 ```sh
 clio checkpoint - \
@@ -319,11 +348,15 @@ attention, constraints and decisions; recent work comes from the project log. Fo
 are capped at three: dated items first, then explicit next-session reminders,
 then dormant backlog. Items include `created_at` and `updated_at` when different.
 
-Constraints and decisions use their top candidates only; suppression never
-refills those sections. Only prompt requests suppress them, and only following
-an acknowledged delivery of the current memory revision in that session.
-Selection-time events do not qualify. Session starts always reconsider them,
-including restarts and compaction. The knowledge section refills after filtering
+Prompt requests skip constraints and decisions already acknowledged in that
+session at the same revision. Clio also pauses background items of importance
+1–3 after three distinct sessions acknowledge them in seven days. This pause
+exempts useful items and warnings, and allows explicit task matches.
+Selection alone never counts as acknowledgement.
+
+By default, a named ticket or code identifier takes priority. Within each
+priority band, current matches come before warnings, with useful items first.
+The knowledge section refills after filtering
 receipts and stale consolidation, within one bounded window of 50 candidates.
 Fused knowledge leaves receipts out before either side's candidates are cut,
 and reads once more at 100 candidates (60 from each side) when filtering and
@@ -364,10 +397,8 @@ injected item. Acknowledgement is atomic and retry-safe; deleted memories are
 skipped, and other valid IDs still succeed. It records every applicable attention
 reason. The input JSON is trusted local caller data, including its session ID;
 it is not a signed delivery proof. Keep the brief unchanged between selection
-and acknowledgement. Ordinary resume still records at selection time. Today's
-hooks remain compatible; core constraint suppression activates only after they
-adopt acknowledgement. Both CLI bridge ends must support the new flags; flags
-and stdin pass through unchanged.
+and acknowledgement. Ordinary resume still records at selection time.
+Both CLI bridge ends must support the flags and pass stdin through unchanged.
 
 Any-term search considers 1,000 Unicode characters and at most 12 terms. Tokens
 containing `/` are excluded, including paths and URLs. Ticket/code identifiers

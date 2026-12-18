@@ -5,7 +5,7 @@ import type { SDropdownMenuItem } from "@stuntrocket/ui";
 import { useMemoryStore } from "@/stores/memories";
 import { useNamespaceColours } from "@/composables/useNamespaceColours";
 import { copyToClipboard, downloadMarkdown } from "@/utils/memoryExport";
-import { memoryDate, memoryTimestamp } from "@/utils/memoryPresentation";
+import { knowledgeWarning, memoryDate, memoryTimestamp } from "@/utils/memoryPresentation";
 import type { RecallItem } from "@/api/types";
 
 const props = defineProps<{
@@ -162,6 +162,7 @@ function formatTime(iso: string): string {
     @keydown.enter.self.stop.prevent="open($event as unknown as MouseEvent)"
   >
     <div class="page-header">
+      <strong v-if="knowledgeWarning(memory.knowledge_state)">{{ knowledgeWarning(memory.knowledge_state) }}</strong>
       <div class="page-header-row">
         <h3 class="page-title" v-if="memory.title">{{ memory.title }}</h3>
         <div class="page-menu-wrapper" @click.stop>

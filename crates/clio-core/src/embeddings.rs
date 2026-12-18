@@ -606,6 +606,7 @@ fn semantic_search_filtered(
 
     if !include_archived {
         sql.push_str(" AND m.archived_at IS NULL");
+        sql.push_str(crate::knowledge::CURRENT_SQL);
     }
 
     if exclude_expired {
@@ -1071,11 +1072,12 @@ pub fn suggest_links_excluding_kinds(
         String::new()
     };
 
+    let current = crate::knowledge::CURRENT_SQL;
     let sql = format!(
         "SELECT e.memory_id, e.embedding
          FROM memory_embeddings e
          JOIN memories m ON m.id = e.memory_id
-         WHERE m.archived_at IS NULL
+         WHERE m.archived_at IS NULL {current}
            AND (m.valid_until IS NULL OR datetime(m.valid_until) > datetime('now'))
            AND m.namespace = ?4
            AND e.memory_id != ?1
@@ -1250,7 +1252,8 @@ pub fn auto_link_batch(
     // the processing order — and therefore the resulting link graph — is
     // reproducible from the same data and settings.
     let mut sql =
-        String::from("SELECT id, updated_at, kind FROM memories WHERE archived_at IS NULL");
+        String::from("SELECT id, updated_at, kind FROM memories m WHERE archived_at IS NULL");
+    sql.push_str(crate::knowledge::CURRENT_SQL);
     let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
     if let Some(watermark) = since {
@@ -1760,6 +1763,9 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".into(),
             last_accessed_at: None,
             access_count: 0,
+            knowledge_state: Default::default(),
+            superseded_by: None,
+            useful: false,
         };
 
         let passage = build_passage(&memory);

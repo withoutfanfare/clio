@@ -173,6 +173,7 @@ export const useMemoryStore = defineStore("memories", () => {
   function matchesCollection(memory: RecallItem) {
     return (!selectedNamespace.value || memory.namespace === selectedNamespace.value)
       && (!!memory.archived_at === (collection.value === "archive"))
+      && memory.knowledge_state !== "superseded"
       && (!memory.valid_until || new Date(memory.valid_until).getTime() > pinNow.value)
       && (!filterKind.value || memory.kind === filterKind.value)
       && (filterImportanceMin.value === null || memory.importance >= filterImportanceMin.value)
@@ -669,8 +670,8 @@ export const useMemoryStore = defineStore("memories", () => {
       const versionBeforeFetch = currentMemory?.updated_at;
       let memory = await api.getMemory(memoryId);
       if (!isCurrent()) return false;
-      if (options.eligibleOnly && (memory.archived_at || (memory.valid_until && !(new Date(memory.valid_until).getTime() > Date.now())))) {
-        error.value = "Supporting memory is archived, expired or unavailable.";
+      if (options.eligibleOnly && (memory.archived_at || memory.knowledge_state === "superseded" || (memory.valid_until && !(new Date(memory.valid_until).getTime() > Date.now())))) {
+        error.value = "Supporting memory is archived, superseded, expired or unavailable.";
         return false;
       }
       // A memory moved since the overview loaded must not open under the previous workspace.

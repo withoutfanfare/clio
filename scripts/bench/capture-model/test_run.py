@@ -13,6 +13,21 @@ class CeilingTests(unittest.TestCase):
         explicit = [{"kind": "task", "attention": {"explicitness": "explicit"}}] * 2
         self.assertEqual(judge("other", knowledge + explicit, 3), [])
 
+    def test_work_records_are_unwanted_even_after_a_commit(self):
+        self.assertEqual(judge("07", []), [])
+        self.assertTrue(judge("07", [{"kind": "receipt"}]))
+        self.assertTrue(judge("07", [{"kind": "note", "lifetime": "status"}]))
+        self.assertEqual(judge("09", [{"kind": "fact", "content": "Limit is now 20."}]), [])
+
+    def test_recurring_workflow_keeps_only_changes_and_explicit_reminders(self):
+        rule = {"kind": "decision", "content": "Order members alphabetically."}
+        check = {"kind": "task", "content": "Check with team.",
+                 "attention": {"explicitness": "explicit"}}
+        self.assertEqual(judge("11", []), [])
+        self.assertTrue(judge("11", [rule]))
+        self.assertTrue(judge("12", [rule]))
+        self.assertEqual(judge("12", [rule, check]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

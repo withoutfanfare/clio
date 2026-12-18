@@ -611,18 +611,22 @@ struct ContextParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct InboxParams {
-    /// list | approve | reject | edit.
+    /// list | groups | same | supersede | approve | reject | edit.
     action: String,
 
-    /// Review item ID (approve/reject/edit).
+    /// Comparison revision from groups (same/supersede).
+    #[serde(default)]
+    revision: Option<String>,
+
+    /// Review item ID (same/supersede/approve/reject/edit).
     #[serde(default, alias = "id")]
     review_id: Option<String>,
 
-    /// Max pending items to return (list only).
+    /// Max pending items (list) or complete groups (groups).
     #[serde(default = "default_inbox_limit")]
     limit: u32,
 
-    /// Format: markdown|json (list only).
+    /// Format: markdown|json (list or groups).
     #[serde(default = "default_response_format")]
     response_format: String,
 
@@ -1563,6 +1567,10 @@ struct CompactItem<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<&'a str>,
     excerpt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<&'a str>,
     /// Creation date (YYYY-MM-DD).
     created: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1577,6 +1585,8 @@ impl<'a> CompactItem<'a> {
             kind: &m.kind,
             title: m.title.as_deref(),
             excerpt: excerpt(m),
+            warning: m.knowledge_state.warning(),
+            superseded_by: m.superseded_by.as_deref(),
             created: day(&m.created_at),
             // Keyword rank is BM25 (negative, lower is better); semantic rank is
             // positive, higher is better. The magnitude reads the same way for
@@ -1638,6 +1648,9 @@ fn memory_card_md(item: &RecallItem) -> String {
         m.kind,
         day(&m.created_at)
     );
+    if let Some(warning) = m.knowledge_state.warning() {
+        meta.push_str(&format!(" · **{warning}**"));
+    }
     if !m.tags.is_empty() {
         meta.push_str(&format!(" · {}", m.tags.join(", ")));
     }
@@ -1679,6 +1692,12 @@ fn memory_detail_md(m: &Memory) -> String {
     let source_str = m.source.as_deref().unwrap_or("n/a");
 
     let mut md = format!("# {heading}\n\n");
+    if let Some(warning) = m.knowledge_state.warning() {
+        md.push_str(&format!("**{warning}**\n\n"));
+    }
+    if let Some(id) = &m.superseded_by {
+        md.push_str(&format!("Replacement `{id}`\n\n"));
+    }
     md.push_str("| Field | Value |\n");
     md.push_str("|---|---|\n");
     md.push_str(&format!("| ID | {} |\n", m.id));
@@ -2084,6 +2103,9 @@ fn format_brief_md(brief: &clio_core::assembly::ContextBrief) -> String {
                 preview.to_string()
             };
             md.push_str(&format!("### {title}\n"));
+            if let Some(warning) = mem.knowledge_state.warning() {
+                md.push_str(&format!("**{warning}**\n"));
+            }
             md.push_str(&format!("- **ID:** {}\n", mem.id));
             md.push_str(&format!("- **Kind:** {}\n", mem.kind));
             md.push_str(&format!("- **Updated:** {}\n\n", mem.updated_at));
@@ -3155,9 +3177,9 @@ impl ClioServer {
         .map_err(|e| format!("Internal error: task failed: {e}"))?
     }
 
-    /// Review the capture inbox: list / approve / reject / edit.
+    /// Review and compare captures.
     #[tool(
-        description = "Review captures queued for approval: list, approve (stores it), reject (discards it) or edit (adjust the suggested fields first). approve/reject/edit require `review_id`."
+        description = "Review captures with groups (compare with current memory) or list (raw items). approve, reject and edit require review_id. For one comparison supply review_id and revision from groups with same (record a sighting) or supersede (store a replacement and retain the old memory as history)."
     )]
     async fn memory_inbox(
         &self,
@@ -3167,13 +3189,16 @@ impl ClioServer {
 
         // Validate up front (before offloading to the blocking pool).
         match action.as_str() {
-            "list" => validate_response_format(&params.response_format)?,
-            "approve" | "reject" | "edit" => {
+            "list" | "groups" => validate_response_format(&params.response_format)?,
+            "approve" | "reject" | "edit" | "same" | "supersede" => {
                 let id = params
                     .review_id
                     .as_deref()
                     .ok_or_else(|| format!("inbox action '{action}' requires review_id"))?;
                 validate_memory_id(id, "review_id")?;
+                if matches!(action.as_str(), "same" | "supersede") && params.revision.is_none() {
+                    return Err(format!("inbox action '{action}' requires revision from groups"));
+                }
                 if action == "edit" {
                     if let Some(importance) = params.importance {
                         validate_importance(importance)?;
@@ -3185,7 +3210,7 @@ impl ClioServer {
             }
             other => {
                 return Err(format!(
-                    "unknown inbox action '{other}'. Expected list, approve, reject, or edit."
+                    "unknown inbox action '{other}'. Expected list, groups, same, supersede, approve, reject, or edit."
                 ));
             }
         }
@@ -3193,9 +3218,44 @@ impl ClioServer {
         let limit = cap_limit(params.limit);
         let conn = self.conn.clone();
         let settings = self.settings()?;
+        let cache = self.cache.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
             match action.as_str() {
+                "groups" => {
+                    let groups = clio_core::review::list_groups(&conn, limit)
+                        .map_err(|e| format_clio_error(&e))?;
+                    if params.response_format != "markdown" {
+                        return serde_json::to_string(&groups)
+                            .map_err(|e| format!("Serialisation error: {e}"));
+                    }
+                    let mut md = format!("**{} review groups**\n", groups.len());
+                    for group in groups {
+                        md.push_str(&format!("\n### {} capture(s)\n", group.items.len()));
+                        if let Some(target) = group.current {
+                            md.push_str(&format!("Current memory `{}`\n\n> {}\n", target.id,
+                                target.content.replace('\n', "\n> ")));
+                        }
+                        for proposal in group.items {
+                            let item = proposal.item;
+                            md.push_str(&format!("\n`{}` · {} · {} · {}\n", item.id,
+                                item.suggested_namespace, item.suggested_title.as_deref().unwrap_or(&item.suggested_kind), item.created_at));
+                            if let (Some(reason), Some(revision)) = (proposal.reason, proposal.revision) {
+                                md.push_str(&format!("{} · revision `{revision}`\n", reason.replace('_', " ")));
+                            }
+                            md.push_str(&format!("\n> {}\n", item.content.replace('\n', "\n> ")));
+                        }
+                    }
+                    Ok(md)
+                }
+                "same" | "supersede" => {
+                    let memory = clio_core::review::resolve_duplicate(
+                        &conn, params.review_id.as_deref().expect("validated present"), &action,
+                        params.revision.as_deref().expect("validated present"), &settings,
+                    ).map_err(|e| format_clio_error(&e))?;
+                    cache.clear_all();
+                    serde_json::to_string(&memory).map_err(|e| format!("Serialisation error: {e}"))
+                }
                 "list" => {
                     let items = clio_core::review::list_pending(&conn, limit)
                         .map_err(|e| format_clio_error(&e))?;
@@ -3215,6 +3275,7 @@ impl ClioServer {
                     let id = params.review_id.as_deref().expect("validated present");
                     let memory = clio_core::review::approve_review(&conn, id, &settings)
                         .map_err(|e| format_clio_error(&e))?;
+                    cache.clear_all();
                     serde_json::to_string(&memory).map_err(|e| format!("Serialisation error: {e}"))
                 }
                 "reject" => {

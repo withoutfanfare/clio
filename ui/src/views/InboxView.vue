@@ -2,21 +2,44 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { SBadge, SButton, SCard, SHeading } from "@stuntrocket/ui";
 import * as api from "@/api/memory";
-import type { ReviewEditsInput, ReviewItem } from "@/api/types";
+import type { ReviewEditsInput, ReviewGroup, ReviewItem } from "@/api/types";
 import { useMemoryStore } from "@/stores/memories";
 import { memoryKinds } from "@/utils/memoryKinds";
 import { memoryTimestamp } from "@/utils/memoryPresentation";
 import { writeDraft, removeDraft } from "@/composables/draftStorage";
 
 const store = useMemoryStore();
-const items = ref<ReviewItem[]>([]);
+const groups = ref<ReviewGroup[]>([]);
+const items = computed(() => groups.value.flatMap(group => group.items));
 const selectedId = ref<string | null>(null);
 const selected = computed(() => items.value.find(item => item.id === selectedId.value) ?? null);
+const selectedGroup = computed(() => groups.value.find(group => group.items.some(item => item.id === selectedId.value)));
+// Highlight the span between unchanged leading and trailing words. Render
+// the original text through Vue interpolation, including any markup in it.
+const comparison = computed(() => {
+  const target = selectedGroup.value?.current;
+  if (!target || !selected.value?.revision) return null;
+  const before = target.content.split(/(\s+)/);
+  const after = selected.value.content.split(/(\s+)/);
+  const shorter = Math.min(before.length, after.length);
+  let start = 0;
+  let end = 0;
+  while (start < shorter && before[start] === after[start]) start++;
+  while (end < shorter - start && before[before.length - 1 - end] === after[after.length - 1 - end]) end++;
+  return {
+    prefix: before.slice(0, start).join(""),
+    previous: before.slice(start, before.length - end).join(""),
+    proposed: after.slice(start, after.length - end).join(""),
+    suffix: before.slice(before.length - end).join(""),
+  };
+});
 const loading = ref(false);
 const loadError = ref<string | null>(null);
 const error = ref<string | null>(null);
-const busy = ref<"save" | "approve" | "reject" | null>(null);
+type Decision = "approve" | "reject" | "same" | "supersede";
+const busy = ref<"save" | Decision | null>(null);
 const confirmingReject = ref(false);
+const confirmingReplacement = ref(false);
 const saved = ref(false);
 const recoveryError = ref<string | null>(null);
 const recoveryBlocked = ref(false);
@@ -145,6 +168,7 @@ function selectItem(item: ReviewItem | undefined) {
   resetDraft(item);
   error.value = null;
   confirmingReject.value = false;
+  confirmingReplacement.value = false;
   saved.value = false;
   return true;
 }
@@ -168,15 +192,17 @@ async function load() {
   loading.value = true;
   loadError.value = null;
   try {
-    const result = await api.inboxList();
+    const result = await api.inboxGroups();
     if (current !== request) return;
-    items.value = result;
-    const recoveredItem = result.find(item => item.id === recovery.value?.reviewId);
+    groups.value = result;
+    confirmingReject.value = false;
+    confirmingReplacement.value = false;
+    const recoveredItem = items.value.find(item => item.id === recovery.value?.reviewId);
     if (recoveredItem) {
       restoreRecovery(recoveredItem);
       return;
     }
-    const currentItem = result.find(item => item.id === selectedId.value);
+    const currentItem = items.value.find(item => item.id === selectedId.value);
     if (currentItem) resetDraft(currentItem);
     else selectedId.value = null;
   } catch (e) {
@@ -200,10 +226,16 @@ async function saveSuggestions(): Promise<boolean> {
   try {
     const updated = await api.inboxEdit(id, changes.value);
     if (!active) return true;
-    items.value = items.value.map(item => item.id === id ? updated : item);
+    // A saved suggestion invalidates any previous comparison revision.
+    const needsComparison = !!selected.value?.metadata.possible_duplicate_of;
+    for (const group of groups.value) {
+      group.items = group.items.map(item => item.id === id ? updated : item);
+    }
     clearRecovery();
     resetDraft(updated);
     confirmingReject.value = false;
+    confirmingReplacement.value = false;
+    if (needsComparison) await load();
     saved.value = true;
     return true;
   } catch (e) {
@@ -214,7 +246,7 @@ async function saveSuggestions(): Promise<boolean> {
   }
 }
 
-async function resolveItem(action: "approve" | "reject") {
+async function resolveItem(action: Decision) {
   if (!selected.value || busy.value || loading.value) return;
   if (dirty.value) {
     error.value = "Save or discard your suggestion changes before approving or rejecting this capture.";
@@ -224,12 +256,22 @@ async function resolveItem(action: "approve" | "reject") {
     confirmingReject.value = true;
     return;
   }
+  if (action === "supersede" && !confirmingReplacement.value) {
+    confirmingReplacement.value = true;
+    return;
+  }
   const id = selected.value.id;
+  const revision = selected.value.revision;
   const resolvingRecovery = recovery.value;
   busy.value = action;
   error.value = null;
   try {
-    if (action === "approve") {
+    if (action === "same" || action === "supersede") {
+      if (!revision) throw new Error("Refresh the comparison first.");
+      await api.inboxResolve(id, action, revision);
+      store.invalidateSearchCache();
+      store.pushToast(action === "same" ? "Recorded another sighting" : "Replaced the memory and retained its history", "success");
+    } else if (action === "approve") {
       const memory = await api.inboxApprove(id);
       store.invalidateSearchCache();
       store.pushToast(`Approved into ${memory.namespace}`, "success");
@@ -239,10 +281,14 @@ async function resolveItem(action: "approve" | "reject") {
     }
     if (!active) return;
     if (selectedId.value === id && recovery.value?.reviewId === id && recovery.value === resolvingRecovery) clearRecovery();
-    // Only a confirmed decision removes the item. Refill the oldest 100 next.
-    items.value = items.value.filter(item => item.id !== id);
+    // Only a confirmed decision removes the item. Never decide for its siblings.
+    for (const group of groups.value) {
+      group.items = group.items.filter(item => item.id !== id);
+    }
+    groups.value = groups.value.filter(group => group.items.length);
     selectedId.value = null;
     confirmingReject.value = false;
+    confirmingReplacement.value = false;
     saved.value = false;
     await load();
   } catch (e) {
@@ -266,7 +312,7 @@ onUnmounted(() => { active = false; request++; });
       <SButton variant="ghost" size="sm" :disabled="loading || !!busy || dirty" @click="load">{{ loading ? "Refreshing…" : "Refresh" }}</SButton>
     </header>
     <p class="inbox-scope">All workspaces on {{ store.connectionStatus?.label || "the configured backend" }} · unresolved captures, oldest first</p>
-    <p class="inbox-scope">{{ items.length }} loaded · shows up to the oldest 100. After each decision, the next unresolved captures are loaded.</p>
+    <p class="inbox-scope">{{ items.length }} captures in {{ groups.length }} groups · shows up to the oldest 100 groups. Each decision applies to one capture.</p>
     <p v-if="loadError" class="inbox-error" role="alert">{{ loadError }} Loaded items are kept.</p>
     <p v-if="error" class="inbox-error" role="alert">{{ error }}</p>
     <div v-if="recoveryStatus || recoveryError" class="recovery-notice">
@@ -278,15 +324,25 @@ onUnmounted(() => { active = false; request++; });
 
     <div class="inbox-layout">
       <nav v-if="items.length" class="inbox-list" aria-label="Captures awaiting review">
-        <button v-for="item in items" :key="item.id" class="review-list-item" :class="{ selected: item.id === selectedId }" :aria-current="item.id === selectedId ? 'true' : undefined" :disabled="!!busy || loading" @click="selectItem(item)">
-          <strong>{{ item.suggested_title || item.content.slice(0, 90) }}</strong>
-          <span>{{ item.suggested_namespace }} · {{ item.suggested_kind }}</span>
-          <span>{{ item.status === 'edited' ? 'Edited, awaiting decision' : 'Awaiting review' }}</span>
+        <button v-for="group in groups" :key="group.items[0].id" class="review-list-item" :class="{ selected: group === selectedGroup }" :aria-current="group === selectedGroup ? 'true' : undefined" :disabled="!!busy || loading" @click="selectItem(group.items[0])">
+          <strong>{{ group.current?.title || group.items[0].suggested_title || group.items[0].content.slice(0, 90) }}</strong>
+          <span>{{ group.items[0].suggested_namespace }} · {{ group.items[0].suggested_kind }}</span>
+          <span v-if="group.items.length > 1">{{ group.items.length }} captures</span>
+          <span v-else>{{ group.items[0].status === 'edited' ? 'Edited, awaiting decision' : 'Awaiting review' }}</span>
+          <span v-if="group.items.some(item => item.reason === 'possible_conflict')" class="inbox-error">Possible conflict</span>
         </button>
       </nav>
 
       <SCard v-if="selected" variant="glass" class="review-editor" :aria-busy="!!busy">
         <SHeading :level="2">Review capture</SHeading>
+        <label v-if="selectedGroup && selectedGroup.items.length > 1" class="field-label">
+          Evidence
+          <select :value="selected.id" :disabled="!!busy || loading || dirty" @change="selectItem(selectedGroup.items[($event.target as HTMLSelectElement).selectedIndex])">
+            <option v-for="(entry, index) in selectedGroup.items" :key="entry.id" :value="entry.id">
+              {{ index + 1 }} · {{ memoryTimestamp(entry.created_at) }} · {{ entry.reason === 'possible_conflict' ? 'Possible conflict' : entry.status }}
+            </option>
+          </select>
+        </label>
         <div class="review-meta">
           <SBadge>{{ selected.status }}</SBadge>
           <span>{{ memoryTimestamp(selected.created_at) }}</span>
@@ -294,8 +350,15 @@ onUnmounted(() => { active = false; request++; });
           <span v-if="selected.source_ref">Reference: {{ selected.source_ref }}</span>
           <span v-if="selected.suggested_confidence !== null">Suggested confidence: {{ Math.round(selected.suggested_confidence * 100) }}%</span>
         </div>
+        <template v-if="selectedGroup?.current && comparison">
+          <h3 class="field-label">Current memory · {{ memoryTimestamp(selectedGroup.current.updated_at) }}</h3>
+          <pre class="capture-content">{{ comparison.prefix }}<mark>{{ comparison.previous }}</mark>{{ comparison.suffix }}</pre>
+          <strong :class="{ 'inbox-error': selected.reason === 'possible_conflict' }">{{ selected.reason === 'possible_conflict' ? 'Possible conflict' : 'Possible update' }}</strong>
+        </template>
+        <p v-else-if="selected.metadata.possible_duplicate_of" class="inbox-error">The current memory is unavailable for comparison. Refresh before deciding.</p>
         <h3 class="field-label">Captured content</h3>
-        <pre class="capture-content">{{ selected.content }}</pre>
+        <pre v-if="comparison" class="capture-content">{{ comparison.prefix }}<mark>{{ comparison.proposed }}</mark>{{ comparison.suffix }}</pre>
+        <pre v-else class="capture-content">{{ selected.content }}</pre>
         <p class="approval-destination">Approval destination: <strong>{{ draft.namespace }}</strong> · <strong>{{ draft.kind }}</strong></p>
 
         <fieldset class="review-fields" :disabled="!!busy || loading">
@@ -319,8 +382,17 @@ onUnmounted(() => { active = false; request++; });
           <SButton variant="ghost" :disabled="!!busy" @click="confirmingReject = false">Keep reviewing</SButton>
           <SButton variant="danger" :disabled="!!busy || dirty" @click="reject">{{ busy === 'reject' ? "Rejecting…" : "Confirm rejection" }}</SButton>
         </div>
+        <div v-else-if="confirmingReplacement" class="reject-confirm" role="alert">
+          <p>Replace the current memory with this capture? The previous version will stay in history.</p>
+          <SButton variant="ghost" :disabled="!!busy" @click="confirmingReplacement = false">Keep reviewing</SButton>
+          <SButton :disabled="!!busy || dirty || loading" @click="resolveItem('supersede')">Confirm replacement</SButton>
+        </div>
         <div v-else class="review-actions">
-          <SButton :disabled="!!busy || dirty || loading" @click="approve">{{ busy === 'approve' ? "Approving…" : "Approve capture" }}</SButton>
+          <template v-if="selected.revision">
+            <SButton :disabled="!!busy || dirty || loading" @click="resolveItem('same')">Record as already known</SButton>
+            <SButton variant="ghost" :disabled="!!busy || dirty || loading" @click="resolveItem('supersede')">Replace current memory…</SButton>
+          </template>
+          <SButton :disabled="!!busy || dirty || loading" @click="approve">{{ busy === 'approve' ? "Approving…" : selected.metadata.possible_duplicate_of ? "Keep separately" : "Approve capture" }}</SButton>
           <SButton variant="ghost" :disabled="!!busy || dirty || loading" @click="reject">Reject…</SButton>
         </div>
       </SCard>
@@ -345,6 +417,7 @@ onUnmounted(() => { active = false; request++; });
 .review-meta { display: flex; flex-wrap: wrap; gap: var(--space-2); color: var(--color-text-secondary); font-size: 12px; }
 .field-label { font-size: 13px; font-weight: 600; }
 .capture-content { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 32vh; overflow-y: auto; margin: 0; font: inherit; font-size: 13px; line-height: 1.6; padding: var(--space-3); background: var(--colour-surface-input); border-radius: var(--radius-sm); }
+.capture-content mark { color: inherit; background: var(--color-accent-subtle); font-weight: 600; }
 .approval-destination { font-size: 13px; }
 .review-fields { border: 0; margin: 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
 .review-fields label { display: flex; flex-direction: column; gap: var(--space-1); font-size: 13px; }

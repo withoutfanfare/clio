@@ -26,6 +26,7 @@ import type {
   RecentEntry,
   RememberInput,
   ReviewItem,
+  ReviewGroup,
   ReviewEditsInput,
   RestoreResult,
   SuggestionResult,
@@ -417,6 +418,14 @@ export async function captureQueueHealth(): Promise<CaptureQueueHealth | null> {
 
 export async function inboxList(): Promise<ReviewItem[]> {
   return invoke<ReviewItem[]>("cmd_inbox_list");
+}
+
+export async function inboxGroups(): Promise<ReviewGroup[]> {
+  return invoke<ReviewGroup[]>("cmd_inbox_groups");
+}
+
+export async function inboxResolve(reviewId: string, decision: "same" | "supersede", revision: string): Promise<Memory> {
+  return invoke<Memory>("cmd_inbox_resolve", { reviewId, decision, revision });
 }
 
 export async function inboxApprove(reviewId: string): Promise<Memory> {

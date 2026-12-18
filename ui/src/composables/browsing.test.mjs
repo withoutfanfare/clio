@@ -96,7 +96,7 @@ test('poll and load-more failure retain loaded data and show an error', async t 
 });
 
 test('pins beyond the first page resolve by full ID, respect scope and expiry and do not refetch every poll', async t => {
-  const pins = [row('older'), row('elsewhere', { namespace: 'other' }), row('expired', { valid_until: '2020-01-01T00:00:00Z' }), row('archived', { archived_at: '2025-01-01T00:00:00Z' })];
+  const pins = [row('older'), row('replaced', { knowledge_state: 'superseded' }), row('elsewhere', { namespace: 'other' }), row('expired', { valid_until: '2020-01-01T00:00:00Z' }), row('archived', { archived_at: '2025-01-01T00:00:00Z' })];
   localStorage.setItem('clio-pinned-ids', JSON.stringify(pins.map(item => item.id)));
   let gets = 0;
   const store = setup(t, (command, args) => {
@@ -112,8 +112,8 @@ test('pins beyond the first page resolve by full ID, respect scope and expiry an
   assert.deepEqual(store.navigableItems.map(item => item.id), ['older', 'first']);
   await store.loadRecent(true);
   await store.refreshPins();
-  assert.equal(gets, 4);
-  assert.equal(store.pinnedIds.length, 4);
+  assert.equal(gets, 5);
+  assert.equal(store.pinnedIds.length, 5);
 });
 
 test('Archive rejects active entries from an older backend instead of mislabelling them', async t => {

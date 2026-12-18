@@ -364,7 +364,14 @@ def topic_hash(prompt):
 def substantive(prompt, min_chars):
     """prompt_recall.py is_substantive(), with the arm's minimum length."""
     text = prompt.strip()
-    return len(text) >= min_chars and not text.startswith(("/", "!", "<"))
+    if text.startswith(("/", "!", "<")):
+        return False
+    if len(text) >= min_chars:
+        return True
+    return bool(re.search(
+        r"\b(?:[a-z][a-z0-9]{1,14}(?:-[a-z][a-z0-9]*)*-\d+|[a-z][a-z0-9]*(?:(?:_|::)[a-z][a-z0-9]*)+)\b",
+        text, re.IGNORECASE | re.ASCII,
+    ))
 
 
 def run_hook(arm, prompt, work):
@@ -1157,7 +1164,7 @@ def cmd_prompts(args):
                     content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
                 text = (content or "").strip()
                 # prompt_recall.py is_substantive(): the hook waits for the first prompt that passes.
-                if len(text) < 12 or text.startswith(("/", "!", "<")):
+                if not substantive(text, 40):
                     continue
                 cwd = entry.get("cwd") or ""
                 if not os.path.isdir(cwd) or os.path.realpath(cwd).startswith(temp_roots):
@@ -1229,6 +1236,7 @@ def cmd_selftest(_args):
 
     # Whole-session replay: the hook's gates, and later turns labelled under their own key.
     assert topic_hash("verify the release deployment pipeline please") == topic_hash("Please verify the deployment pipeline for the release")
+    assert substantive("CLIO-42", 40) and substantive("fusion::search", 40) and not substantive("/open ABC-42", 40)
     assert not substantive("Yes, remove it", 40) and substantive("Yes, remove it", 12) and not substantive("/help me out", 0)
     later = ["/model opus", "<local-command-stdout>x</local-command-stdout>", "token: abcdef123456", "Fix the bug"]
     assert collectable_followups(later) == ["Fix the bug"], collectable_followups(later)

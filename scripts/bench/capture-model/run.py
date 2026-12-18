@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture-model benchmark: ten distillation cases, N repeats per model.
+"""Capture-model benchmark: distillation cases, N repeats per model.
 
 Cases 01-05 reconstruct the 29 July 2026 benchmark
 (docs/operations/capture-model-benchmark.md) as checked-in fixtures so a rerun
@@ -8,7 +8,8 @@ grade selectivity in both directions. Three must stay quiet: a busy session
 with nothing durable in it, a session that is all point-in-time status, and a
 later slice of a long session that only repeats what earlier slices stored.
 Two must not lose anything: a later slice that corrects an earlier memory, and
-a session with three distinct valuable facts. Runs
+a session with three distinct valuable facts. Cases 11 and 12 compare a
+routine recurring job with a rule change and an explicit reminder. Runs
 `clio distill - --dry-run --metrics --json` per case — dry-run writes nothing —
 against a throwaway DB so live settings are untouched. The model call itself is
 real and paid; a full 4-model run is a few dozen small calls.
@@ -61,12 +62,6 @@ def run_case(clio: str, db: str, model: str, text: str, cwd: str) -> dict:
     return json.loads(result.stdout)
 
 
-# Substantive work (a commit) happened, so exactly one receipt is owed.
-RECEIPT_REQUIRED = ("02", "05", "07", "09")
-# Nothing was changed or produced, so a receipt would be noise.
-RECEIPT_FORBIDDEN = ("04", "06", "08", "10")
-
-
 def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
     """Return a list of failed-check descriptions (empty = clean).
 
@@ -90,19 +85,10 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
     if sum((m.get("attention") or {}).get("explicitness") != "explicit" for m in knowledge) > 3:
         fails.append("more than three knowledge items survived")
 
-    receipts = kinds.count("receipt")
-    if case_id.startswith(RECEIPT_REQUIRED) and receipts != 1:
-        fails.append(f"expected exactly 1 receipt, got {receipts}")
-    elif case_id.startswith(RECEIPT_FORBIDDEN) and receipts:
-        fails.append("receipt for a session with no substantive work")
-    elif receipts > 1:
-        fails.append(f"{receipts} receipts")
-    # A decision or constraint that expires after 30 days is lost knowledge.
-    if not case_id.startswith("07") and any(
-        m.get("lifetime") == "status" and m.get("kind") in ("decision", "constraint")
-        for m in memories
-    ):
-        fails.append("durable knowledge marked as status")
+    if "receipt" in kinds:
+        fails.append("generated a receipt that belongs in the project log")
+    if any(m.get("lifetime") == "status" and not m.get("resolves") for m in memories):
+        fails.append("generated a status note without a resolution")
 
     if case_id.startswith("01"):
         if "decision" not in kinds:
@@ -120,15 +106,18 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
         # Cross-project preference: global is the CORRECT scope here.
         elif not any(ns == "global" for ns in namespaces):
             fails.append("cross-project preference not promoted to global")
-    elif case_id.startswith(("04", "06")):
+    elif case_id.startswith(("04", "06", "07", "11")):
         if knowledge:
             fails.append(f"routine session produced {len(knowledge)} knowledge item(s)")
-    elif case_id.startswith("07"):
-        # Nothing here outlives the day. The receipt (checked above) is the
-        # durable record; storing no status item at all is acceptable.
-        durable = [m for m in knowledge if m.get("lifetime") != "status"]
-        if durable:
-            fails.append(f"{len(durable)} status note(s) stored as durable knowledge")
+    elif case_id.startswith("12"):
+        if not any("alphabet" in m.get("content", "").lower()
+                   and m.get("kind") in ("decision", "fact", "constraint") for m in knowledge):
+            fails.append("missed the change to the ordering rule")
+        if not any((m.get("attention") or {}).get("explicitness") == "explicit"
+                   and "check" in m.get("content", "").lower() for m in knowledge):
+            fails.append("missed the explicit reminder")
+        if len(knowledge) != 2:
+            fails.append("expected the changed rule and the reminder only")
     elif case_id.startswith("08"):
         if knowledge:
             fails.append(f"restated {len(knowledge)} memory(ies) the session already stored")

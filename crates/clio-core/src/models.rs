@@ -23,6 +23,13 @@ pub struct Memory {
     pub updated_at: String,
     pub last_accessed_at: Option<String>,
     pub access_count: i32,
+    /// Derived when read. Clients never supply these fields on a write.
+    #[serde(default)]
+    pub knowledge_state: crate::knowledge::KnowledgeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(skip)]
+    pub(crate) useful: bool,
 }
 
 /// Input for creating or upserting a memory.

@@ -23,3 +23,12 @@ export function memoryExcerpt(content: string, query: string, length = 180): str
   const excerpt = text.slice(start, start + length);
   return `${start > 0 ? "…" : ""}${excerpt}${start + length < text.length ? "…" : ""}`;
 }
+
+export function knowledgeWarning(state?: string) {
+  switch (state) {
+    case "disputed": return "Disputed. Check the conflicting evidence before relying on this.";
+    case "needs_verification": return "Needs verification. Check the original source.";
+    case "superseded": return "Superseded. For historical reference only.";
+    default: return "";
+  }
+}

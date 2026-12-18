@@ -143,8 +143,25 @@ Dates supplied as `valid_from` or `valid_until` must be ISO-8601 dates or date-t
 - `title` and `summary` are optional because some clients will store raw findings or notes.
 - `metadata_json` must always decode to an object. Arrays and scalars are invalid.
 - `valid_from` is advisory. `valid_until` is an expiry: once it has passed, the memory is left out of any read that asks to exclude expired rows. Resume briefs, the attention overview, link suggestions, ordinary recall, search, recent listings and context briefs exclude expired records by default. Desktop browse and archive lists include them. Expiry hides a memory; it never archives or deletes it, and clearing the field brings the memory back.
-- Session distillation sets `valid_until` to 30 days ahead (`capture::STATUS_LIFETIME_DAYS`) on memories the model marks `"lifetime": "status"`: point-in-time notes such as a PR having passed or a release having gone out. Durable knowledge, receipts and open loops never get an expiry, and a missing `lifetime` means durable. The same timestamp is kept in `metadata_json.valid_until` so that an item held in the review queue keeps its expiry when approved.
+- Session distillation skips ordinary receipts and status notes. Completion evidence marked `"lifetime": "status"` expires after 30 days. The review queue preserves this deadline in `metadata_json.valid_until`.
 - `source` and `source_ref` are optional individually, but only meaningful for upsert when both are set.
+
+### Derived knowledge state
+
+Reads derive `knowledge_state` from existing records, in the following order.
+Neither this field nor the optional `superseded_by` requires a database column.
+
+| State | Evidence |
+|---|---|
+| `archived` | The memory has an archive date. |
+| `superseded` | An incoming `supersedes` link identifies its direct replacement in `superseded_by`. |
+| `disputed` | A `wrong` verdict applies to this revision, or a `contradicts` link connects it to another live, unexpired, unsuperseded memory. |
+| `needs_verification` | A `stale` verdict applies, the record has expired or its consolidated summary is out of date. |
+| `current` | None of the above apply. |
+
+Default keyword, semantic, recent and linked reads exclude superseded records
+before pagination. Direct ID reads and `include_archived` preserve history.
+Expiry remains a separate filter.
 
 ### Recommended `kind` values
 
@@ -210,6 +227,11 @@ CREATE TABLE memory_links (
 - automatically persisted links always use the `auto:` prefix
   (`auto:relates_to`); typed relations are created by people (or accepted
   proposals), never silently by a model
+- `supersedes` points from the replacement to the older memory. Both must be
+  unarchived in the same namespace. The replacement must be current in the
+  chain and unexpired. The older memory cannot have another replacement or
+  an open or snoozed follow-up. Archiving the replacement keeps history hidden.
+  Deletion fails if cascading the edge would revive a surviving predecessor.
 
 The relationship vocabulary is open; these labels are documented and preferred:
 
@@ -285,6 +307,8 @@ JOIN memories m ON m.id = e.memory_id
 WHERE e.model = :active_model
   AND e.dimensions = :active_dimensions
   AND m.archived_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM memory_links s
+                  WHERE s.to_memory_id = m.id AND s.relationship = 'supersedes')
   -- optionally: AND m.namespace = :namespace
 ;
 ```
@@ -338,14 +362,17 @@ CREATE INDEX IF NOT EXISTS idx_review_queue_status ON review_queue(status);
 
 ### Review queue workflow
 
-- Items enter the queue when capture confidence is below `review_threshold` in settings
+- Low confidence, inferred follow-ups, proposed revivals and possible changes to known facts can all trigger review.
+- `groups` groups pending and edited rows by namespace, kind and `metadata_json.possible_duplicate_of`. Other proposals stand alone. No evidence rows are merged or removed.
+- `same` records an occurrence and stores `confirmed_same_as` and `canonical_updated_at` in the approved review metadata. The approved wording applies only to that revision.
+- `supersede` stores a replacement and links it to the older memory in the approval transaction. Both comparison actions recheck the proposal and current target before acting on one item.
 - `approve` atomically converts the item to a memory via `repository::remember()` and sets status to `approved`
 - approval preserves `source_route` as the memory's `source`, plus `source_ref` and metadata; it uses an upsert when both provenance fields are present
 - approved memories are embedded when `auto_embed` is enabled
 - `reject` sets status to `rejected` — the item remains in the table but is not converted
 - `edit` updates suggested fields and sets status to `edited` — still requires approval
 - An item whose `metadata_json` carries `revive_memory_id` is a revival proposal: a capture met content byte-identical to that archived memory. There is at most one open proposal per archived memory, whichever capture path saw it, and a follow-up seen with a later sighting is added to that proposal's metadata. `approve` un-archives the stored memory as it is, and clears its `valid_until` if that has already passed so the approved memory is visible; `edit` is refused with a message to approve and then update the memory. `reject` is final: later sightings are recorded as occurrences and nothing more is proposed for that memory, and no follow-up is opened on it
-- `review_threshold` is an optional float in `CaptureConfig`; when `None`, all captures bypass the queue
+- Setting `review_threshold` to `None` disables confidence-based routing only.
 
 ## `session_checkpoints`
 
@@ -465,7 +492,8 @@ CREATE INDEX idx_memory_events_memory ON memory_events(memory_id, created_at);
 
 ### Event rules
 
-- The vocabulary is narrow and validated in core: `attention_opened`, `surfaced`, `acknowledged`, `acted`, `snoozed`, `dismissed`, `resolved`, `cancelled`, `external_attached`.
+- Core validates `attention_opened`, `surfaced`, `acknowledged`, `acted`, `snoozed`, `dismissed`, `resolved`, `cancelled`, `external_attached`, `resolution_candidate` and `feedback`.
+- Feedback records `useful`, `wrong` or `stale` in `reason` and the reviewed revision in `metadata_json.memory_updated_at`. A session ID limits each memory to one verdict per session. Negative feedback invalidates the namespace's consolidated view.
 - An `idempotency_key` makes a write a no-op when already recorded — automatic surfacing records at most one `surfaced` event per item, scope (session/topic), reason and item state.
 - Events accompanying a state change share the state change's transaction; observational events are fire-and-forget and can never fail the parent operation.
 - Events never mutate memories or their `access_count`/`last_accessed_at` ranking data.
@@ -517,7 +545,7 @@ CREATE TABLE namespace_state (
 - The consolidated singleton's metadata carries `generation`, `consolidated_from`, `truncated` and the full structured `citations`.
 - Every material statement must cite input memory IDs; invalid or uncited candidates are rejected and the previous view stays in place, visibly stale.
 - `consolidation_is_stale` compares the stored watermark to the current generation; a pre-watermark (legacy) singleton always reads as stale.
-- Receipts are excluded from consolidation input; contradictions stay separate and labelled unresolved.
+- Consolidation uses current source memories only. Receipts, expired or superseded records and disputed or unverified claims are excluded.
 
 ## `delivery_outbox`
 
@@ -799,6 +827,8 @@ FROM memory_fts
 JOIN memories m ON m.rowid = memory_fts.rowid
 WHERE memory_fts MATCH :query
   AND m.archived_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM memory_links s
+                  WHERE s.to_memory_id = m.id AND s.relationship = 'supersedes')
 
 -- With temporal scoring enabled (default):
 ORDER BY
@@ -824,8 +854,10 @@ Expected behaviour:
 
 ```sql
 SELECT *
-FROM memories
-WHERE archived_at IS NULL
+FROM memories m
+WHERE m.archived_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM memory_links s
+                  WHERE s.to_memory_id = m.id AND s.relationship = 'supersedes')
 
 -- With temporal scoring enabled:
 ORDER BY

@@ -62,16 +62,24 @@ repeat it with an appropriate `--batch-size` until every memory is refreshed.
 | `model` | string | `"gpt-4o-mini"` | Classification model |
 | `review_threshold` | float? | `null` | Confidence below this routes to review queue; `null` disables review |
 
-Three capture limits are fixed in code and are not settings: one distillation
-keeps at most 3 knowledge items, with explicit commitments extending the total
-to 5 items plus a receipt (`capture::MAX_KNOWLEDGE_ATOMS`); one session keeps
-at most 5 knowledge items across all its checkpoints, not counting receipts or
-explicit commitments (`checkpoint::SESSION_KNOWLEDGE_BUDGET`);
-and a point-in-time status note is not stored unless it resolves a follow-up,
-in which case it is given a `valid_until` 30 days after it is stored
-(`capture::STATUS_LIFETIME_DAYS`). Receipts are not stored either.
-Only reads that exclude expired memories honour it; see the `memories`
-semantic rules in `schema.md` for which do.
+Capture defaults to silence for routine sessions and unchanged recurring work.
+The prompt asks for new knowledge, corrections, outstanding commitments and
+completion evidence. Receipts and ordinary status notes belong in project logs.
+Older responses containing them still parse, but storage skips them.
+
+One distillation retains up to three knowledge items. Explicit commitments
+can extend the total to five (`capture::MAX_KNOWLEDGE_ATOMS`). A session has a
+budget of five new knowledge items across checkpoints, including pending and
+edited proposals (`checkpoint::SESSION_KNOWLEDGE_BUDGET`). Repeat sightings,
+explicit commitments and evidence for a known open or snoozed follow-up do
+not use this budget. Completion evidence marked as status expires after
+30 days. A person still decides whether to close the follow-up.
+
+An exact repeat records a sighting. A wording variant explicitly confirmed
+as the same fact can also record a sighting while the reviewed version stays
+current. Changes to a matching topic are proposed for review. Changed numbers
+or negative wording can flag a possible conflict. No such flag automatically
+replaces existing knowledge.
 
 ## API key resolution
 

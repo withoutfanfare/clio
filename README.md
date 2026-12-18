@@ -75,7 +75,9 @@ AI coding assistants forget everything between sessions. You re-explain your pro
 - **Semantic search** — vector embeddings via local fastembed or OpenAI
 - **Namespaces** — automatic project scoping from working directory
 - **Knowledge graph** — typed directional links between memories with auto-link inference
-- **Capture pipeline** — LLM-based classification of unstructured text
+- **Selective capture** — keep new knowledge and explicit commitments. [Group inbox proposals](docs/guides/inbox.md) with `clio inbox groups` to compare changes with the current memory.
+- **Corrections** — link a replacement to its predecessor with `supersedes`. Briefs flag disputes and stale claims, and prioritise ticket matches and useful feedback.
+- **Optional recovery** — [encrypted off-host snapshots, isolated recovery drills and independent capture checks](docs/operations/deployment.md#off-host-backups-and-independent-checks)
 - **Handoff briefs** — `clio brief --preset handoff --query <ticket-id>` assembles everything needed to pick up a ticket: relevant memories (including any tagged `ticket:<id>`), active constraints, and recent session receipts
 - **Always-on daemon** — inbox watcher, background linking, health checks
 - **10+ agent integrations** — Claude Code, Codex, Cursor, Windsurf, Gemini, Copilot, OpenCode, Kilo, Kimi, and any MCP-compatible client

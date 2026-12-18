@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+**Memory quality and recovery (2026-12-18)**
+- The inbox groups proposals by the existing memory. Confirm matching
+  wording or approve a replacement while preserving the earlier evidence.
+- Session capture asks for durable changes and explicit commitments.
+  Routine work records stay in project logs.
+- Recall hides superseded versions and flags disputed or stale evidence.
+  Resume briefs prioritise identifiers and useful feedback, and reduce
+  repeated background after three acknowledged sessions in a week.
+- Optional jobs check capture queues and support encrypted off-host backups,
+  retention and recovery drills. They require separate configuration.
+
 **Memory quality and delivery (2026-11-15)**
 - Prompt briefs prioritise task-matched knowledge; session starts include one
   recent receipt. Follow-ups are bounded and explicit reminders take priority.

@@ -1,0 +1,48 @@
+# Review repeated captures
+
+Open **Review inbox** on the desktop, run `clio inbox groups` or call
+`memory_inbox` with `action: "groups"`. The oldest unresolved group appears
+first. The limit counts groups and includes all their evidence, even when
+captures from other groups arrived in between. A capture without a proposed
+match gets its own group.
+
+Clio groups both existing and new proposals by their proposed memory ID,
+workspace and kind. It follows an unambiguous replacement chain to show the
+current version. Archived, expired, missing and out-of-scope targets cannot
+be used for a comparison. The **Evidence** selector lets you compare each
+capture separately against the stored content. A changed number, negation
+or explicit correction may be flagged as a possible conflict. These labels
+are prompts to check the wording, never automatic decisions.
+
+## Choose what one capture means
+
+- **Record as already known** records a sighting of the existing memory.
+  The approved wording can then be recognised on future captures while
+  that version remains current.
+- **Replace current memory** stores the proposed version and links it to
+  the old one with `supersedes`. The old content remains in history.
+  A pending follow-up on the old memory prevents replacement.
+- **Keep separately** approves an independent fact.
+- **Reject** closes this proposal without promoting it.
+
+When a comparison changes, refresh and review it again. Decisions never
+accept or reject the other captures in the group.
+
+## Use the adapters
+
+```sh
+clio --json inbox groups --limit 10
+clio inbox resolve "$review_id" same "$revision"
+clio inbox resolve "$review_id" supersede "$revision"
+```
+
+Choose one of the two resolution commands per capture. The corresponding
+`memory_inbox` actions are `same` and `supersede`. Both take `review_id` and
+`revision` from the selected proposal. The revision covers both the
+suggestion and the existing memory. Editing either invalidates it.
+
+The JSON groups response is an array of objects with `current` and `items`.
+Each entry in `items` includes the original review fields, `reason` and
+`revision`. A missing comparison has null values for the latter two.
+The existing `list` action and `clio inbox list` still return individual
+pending and edited rows. The desktop needs a backend with the groups action.

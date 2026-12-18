@@ -251,6 +251,11 @@ Rules:
 - no JSON reply is pretty-printed; every one is a single line
 - for one complete record, use `memory_get`
 
+Full memory records include a derived [knowledge state](schema.md#derived-knowledge-state)
+in `knowledge_state` and the direct replacement ID in `superseded_by` when present.
+Compact list items can include `warning` and `superseded_by`. Markdown shows
+warnings in the text. Verify disputed or stale claims against their source.
+
 Measured on a 27,000-memory store, the same ten `memory_recall` results were
 3,388 characters as `markdown`, 3,616 as `compact` and 14,004 as `json`
 (16,283 while `json` was still pretty-printed).
@@ -559,7 +564,7 @@ This is the primary retrieval tool for AI clients. It must handle both semantic-
   envelope carrying that `note` (`compact`), or the plain empty envelope
   (`json`)
 - if `query` is absent, return recent records subject to filters
-- by default, archived records are excluded
+- recall, recent lists and search exclude archived and superseded records by default, including linked results. Set `include_archived: true` for history and `include_expired: true` if needed
 - support namespace, kind, and tags filters
 - `archived_only: true` returns archived records only and takes precedence over `include_archived`
 - support pagination with a full-ID tie-breaker; an empty page retains the filtered total
@@ -722,6 +727,20 @@ Return recent memories with optional filtering and sorting.
 
 `compact` and `json` behave as in `memory_recall`.
 
+## `memory_feedback`
+
+Supply a full `memory_id`, a `verdict` and optionally a `session_id`.
+
+```json
+{ "memory_id": "01954d70-cf20-7d42-bb3b-ff2f0f0de123", "verdict": "stale", "session_id": "visit-7" }
+```
+
+`useful` promotes a current task match. `wrong` flags a dispute and `stale`
+requests verification. A warning takes precedence over positive feedback.
+Feedback applies to the reviewed revision. With a session ID only the first
+verdict per memory in that session counts. Success returns text such as
+`Recorded: stale.`
+
 ## `memory_link`
 
 Create a typed link between two memories.
@@ -749,6 +768,8 @@ Create a typed link between two memories.
 - verify both memories exist
 - create or replace the typed edge
 - preserve directional semantics
+- `supersedes` links the new `from_memory_id` to the old `to_memory_id` in the same namespace. The old version remains accessible by ID. An open or snoozed follow-up, competing replacement or cycle blocks the change.
+- `contradicts` flags both current claims as disputed while the conflict remains active.
 
 ### Response
 
@@ -1034,18 +1055,6 @@ Get all typed links originating from a memory.
 
 ## `memory_capture`
 
-Distillation keeps at most three knowledge items. Explicit commitments take
-priority and may extend this to five non-receipt items, plus one receipt.
-
-Session checkpoint distillation includes the earlier-title digest used by CLI
-checkpoints, preserving corrections while avoiding repeated knowledge. Across
-all checkpoints, one session keeps at most five knowledge items; receipts and
-explicit commitments are not counted.
-
-Receipts and point-in-time status notes are not stored: the record of work done
-lives in the project and issue-pack logs. The one exception is an item that marks
-an open follow-up resolved, which is kept as evidence (`DistilledMemory::is_work_record`).
-
 Accept unstructured text, classify it via an LLM, and store it as a structured memory.
 
 ### Why it exists
@@ -1079,8 +1088,9 @@ Bridges the gap between raw thought capture and structured memory. A caller can 
 3. Parse the LLM response into classification fields (kind, title, summary, tags, namespace, importance, confidence)
 4. Apply normalisation: unknown `kind` values fall back to `note`; tags are lowercased and spaces replaced with hyphens; `importance` is clamped 1–5; `confidence` is clamped 0.0–1.0; missing fields use safe defaults
 5. Namespace resolution order: explicit `namespace` field → auto-detected from `cwd` → LLM suggestion
-6. If confidence is below `capture.review_threshold`, queue the suggested memory with `source_route = "capture"` and return a `Queued` outcome
-7. Otherwise store as a memory with `source = "capture"`, auto-embed when enabled, and return a `Stored` outcome
+6. Record a sighting for an exact repeat or an unambiguous wording previously approved for the current revision.
+7. Queue possible changes, revivals and repeats of superseded content for review. Low confidence can also trigger review when `capture.review_threshold` is set.
+8. Otherwise store as a memory with `source = "capture"`, auto-embed when enabled, and return a `Stored` outcome
 
 ### Response
 
@@ -1098,7 +1108,7 @@ alongside the full memory record. Abridged example:
 }
 ```
 
-A low-confidence result has `outcome = "Queued"` alongside the review item.
+A proposal awaiting review has `outcome = "Queued"` alongside the review item.
 It is not yet a durable memory. Abridged example:
 
 ```json
@@ -1184,6 +1194,17 @@ Stop-hook capture retries after a lost response, a provider 429 or an outage. Wi
 
 ### Behaviour
 
+The prompt asks for no memories from routine work or unchanged recurring
+instructions. It uses earlier titles from the session to avoid restatements
+while preserving corrections and material changes. Work receipts and ordinary
+status notes stay in project logs.
+
+Each call retains at most three knowledge items. Explicit commitments take
+priority and can extend the total to five. The session budget covers five new
+knowledge items across checkpoints, including pending and edited proposals.
+Repeat sightings, explicit commitments and completion evidence for known
+open or snoozed follow-ups are exempt from the session budget.
+
 1. Preflight: if a checkpoint for `(source, session_id, cursor)` exists, return its stored result with `replayed: true` — the model is not called
 2. Otherwise distil `text` with the configured capture model outside both the write transaction and the shared SQLite mutex
 3. Open one write transaction, recheck the key under the lock, then store every extracted memory or review item and the checkpoint record atomically
@@ -1231,12 +1252,11 @@ The recent namespace resource excludes expired records. Desktop remote connectio
 
 The response namespace is canonicalised, including bare project names and global casing.
 
-
 Build a deterministic, evidence-backed resume brief: what deserves attention now, and why.
 
 ### Why it exists
 
-Handoff and context briefs answer "what is this project?"; resume answers "what should I pick up right now?". One core policy selects eligible open work, blocked items, constraints (with a modest global prior), recent decisions, prompt-relevant knowledge and recent activity — every item carrying a `reason`. Adapters and hooks request the brief; they never recreate ordering, eligibility or budgeting.
+The core selects open work, blocked items, constraints, recent decisions and prompt-relevant knowledge. Every item carries a `reason`. Adapters and hooks request the brief without recreating ordering, eligibility or budgeting.
 
 ### Input
 
@@ -1249,21 +1269,23 @@ Handoff and context briefs answer "what is this project?"; resume answers "what 
 
 - `query`: null — the relevant-knowledge section abstains entirely without one
 - `namespace`: null (auto-detected from `cwd`)
-- `session_id`: null (no repeat suppression, no `surfaced` events)
+- `session_id`: null (no same-session suppression or new `surfaced` events)
 - `max_items`: 20; `char_budget`: null; `response_format`: markdown
 
 ### Behaviour
 
-0. Relevant knowledge is fused retrieval (`scoring.fusion`, on by default): any-word keyword search and semantic search over the project namespace, merged by rank position. An item only the semantic side found carries the reason `similar in meaning to the task`; the rest keep `matches task terms`. With no embedding backend, a failed embedding or an overrun of `scoring.fusion_budget_ms`, the section is the keyword result alone and the call still succeeds. The section is empty when the most similar memory in the namespace is below `scoring.quiet_similarity` and no keyword match either shares three of the query's chosen terms (all of them, when it has fewer) or contains an identifier the query names: nothing there is about the task. That rule needs the semantic side: with `scoring.fusion` off, or when the call falls back to keywords (no backend, a failed embedding, the budget overrun), nothing is quietened
+0. Relevant knowledge is fused retrieval (`scoring.fusion`, on by default): any-word keyword search and semantic search over the project namespace, merged by rank position. The default reasons are `similar in meaning to the task` for semantic-only matches and `matches task terms` for keyword matches. With no embedding backend, a failed embedding or an overrun of `scoring.fusion_budget_ms`, the section is the keyword result alone and the call still succeeds. The section is empty when the most similar memory in the namespace is below `scoring.quiet_similarity` and no keyword match either shares three of the query's chosen terms (all of them, when it has fewer) or contains an identifier the query names: nothing there is about the task. That rule needs the semantic side: with `scoring.fusion` off, or when the call falls back to keywords (no backend, a failed embedding, the budget overrun), nothing is quietened
 1. Prompt briefs prioritise Relevant knowledge, then Needs attention, Waiting on, Active constraints, and Recent decisions. Session starts show attention, waiting, constraints and decisions; recent work comes from the project log, which the session-start hook shows.
 2. Empty sections release capacity. Attention and waiting reserve slots; constraints also reserve a slot at session start. Small prompt budgets can omit constraints. On a prompt call (a `query` is given) Relevant knowledge is allocated its ten slots whether or not it fills them: the slots it leaves empty may go to Needs attention and Waiting on only, and constraints, decisions and activity get what they would have had beside a full section. A brief with nothing matched stays short instead of padding itself. Session start is unaffected.
-3. Items are deduplicated across sections by memory ID; archived, expired, resolved and cancelled records never appear. Within Relevant knowledge a near-copy of an item already chosen (stored embeddings from the same model at least `scoring.dedup_similarity` similar, or the same title where the two have no vectors to compare) is skipped and the next candidate takes its slot. Receipts are left out before either side's candidates are cut. Fused knowledge reads 50 merged candidates (30 from each side); if filtering and near-copy skipping leave slots empty after a full 50, it reads once more at 100 (60 from each side), and nothing beyond that is considered. If that wider read loses its semantic side to the time budget, the first read's items stand. Keyword-only knowledge reads one window of 50. Near-copy skipping applies to this section only, not to `memory_search` results
+3. Items are deduplicated across sections by memory ID; archived, superseded, expired, resolved and cancelled records never appear. Within Relevant knowledge a near-copy of an item already chosen (stored embeddings from the same model at least `scoring.dedup_similarity` similar, or the same title where the two have no vectors to compare) is skipped and the next candidate takes its slot. Receipts are left out before either side's candidates are cut. Fused knowledge reads 50 merged candidates (30 from each side); if filtering and near-copy skipping leave slots empty after a full 50, it reads once more at 100 (60 from each side), and nothing beyond that is considered. If that wider read loses its semantic side to the time budget, the first read's items stand. Keyword-only knowledge reads one window of 50. Near-copy skipping applies to this section only, not to `memory_search` results
 4. A resume never counts as use for ranking: `access_count` and `last_accessed_at` stay unchanged. It is not write-free, though (see 5)
-5. With `session_id`, default selection records idempotent surfaced events. Attention is suppressed until its state changes. Constraints and decisions are suppressed only on query-bearing requests after acknowledged delivery, and edits make them eligible again. Session starts never suppress these sections. Deferred selection records nothing until acknowledgement; without a session nothing is written.
+5. With `session_id`, default selection records idempotent surfaced events. Attention is suppressed until its state changes. Prompt requests skip constraints and decisions already acknowledged in the same session at the same revision. Deferred selection records nothing until acknowledgement.
 6. The character budget counts the serialised representation (title + bounded content + reason); at least one item is always kept
 7. Event-write failure logs a warning and still returns the brief
 8. Constraints select project items first, plus up to two global constraints within the section budget.
 9. Attention reasons are `overdue` (past due date), `reminder_due` (reminder or snooze due), `project_session` (project-session trigger in the same namespace) and `dormant` (untouched beyond the configured interval).
+10. By default, named identifiers lead the task matches. Within each priority band, current matches precede warnings and useful items rank first. The `reason` explains identifier matches, useful feedback and warnings.
+11. Background constraints and decisions of importance 1–3 pause after acknowledgements in three distinct sessions in seven days for the same revision. The pause exempts useful items and warnings. Task matches remain eligible.
 
 ### Response
 
@@ -1306,7 +1328,7 @@ One merged tool with an `action` discriminator, mirroring `memory_inbox`:
 - `attach_external` records a verified external reference and keeps the item open; it does not mark anything delivered.
 - `history` returns the append-only event trail for the item's memory.
 
-The `overview` response includes `memory_titles`, keyed by full memory ID, for evidence that is neither archived nor expired. When `namespace` is supplied, projected evidence must also belong to that namespace. Without `namespace`, the overview and its titles deliberately span all workspaces, the same as unscoped recall. Missing or differently scoped evidence has no entry. Titles fall back to the first non-empty content line, then “Untitled memory”. This projection does not update access tracking. `review_pending` counts both pending and edited captures across all workspaces.
+The `overview` response includes `memory_titles`, keyed by full memory ID, excluding archived, expired and superseded evidence. When `namespace` is supplied, projected evidence must also belong to that namespace. Without `namespace`, the overview and its titles deliberately span all workspaces, the same as unscoped recall. Missing or differently scoped evidence has no entry. Titles fall back to the first non-empty content line, then “Untitled memory”. This projection does not update access tracking. `review_pending` counts both pending and edited captures across all workspaces.
 
 ### Failure cases
 
@@ -1759,14 +1781,17 @@ it is a [compact item](#compact-item) without `score`. The reply is one line.
 
 ## `memory_inbox`
 
-Review the capture inbox (low-confidence memories awaiting review). A single
-tool dispatched by `action`. Replaces the former `memory_inbox_list`,
-`memory_inbox_approve`, `memory_inbox_reject`, and `memory_inbox_edit` tools.
+Review [capture proposals](../guides/inbox.md) individually or compare them
+with current knowledge.
 
 ### Input
 
-`action` is required. `review_id` is required for `approve`/`reject`/`edit`,
-ignored for `list`.
+`action` is required. Every write needs the full `review_id`. For `same` or
+`supersede`, also pass the selected proposal's `revision` from `groups`.
+
+```json
+{ "action": "groups", "limit": 10, "response_format": "json" }
+```
 
 ```json
 { "action": "list", "limit": 20, "response_format": "markdown" }
@@ -1798,15 +1823,17 @@ ignored for `list`.
 
 ### Defaults
 
-- `action`: required (`list` | `approve` | `reject` | `edit`)
-- `limit`: `20` (list only)
-- `response_format`: `markdown` (list only)
+- `action`: required (`list` | `groups` | `same` | `supersede` | `approve` | `reject` | `edit`)
+- `limit`: `20` (items for `list`, complete groups for `groups`)
+- `response_format`: `markdown` (`list` or `groups`)
 - `include_status_scope`: `false` (JSON list only)
 
 ### Behaviour
 
 - `list`: returns items with `status IN ('pending', 'edited')`, ordered by `created_at ASC, id ASC`; edited captures remain visible until approved or rejected
-- JSON lists normally return an array. With `include_status_scope: true`, the response is `{ "items": [...], "includes_edited": true }`. Existing callers retain their response format. The desktop adapter requires this confirmation before accepting remote inbox results, including an empty list; older backends require an update. The desktop UI still receives an array.
+- JSON lists normally return an array. With `include_status_scope: true`, the response is `{ "items": [...], "includes_edited": true }`.
+- `groups` returns complete groups, oldest first. Each JSON group contains `current` and `items`. Each item has its review fields plus `reason` (`possible_update` or `possible_conflict`) and `revision`. Without a valid comparison, `current`, `reason` and `revision` are null.
+- `same` records a sighting of the current memory. `supersede` stores a replacement linked to the old version. Each approves only the selected proposal and returns the resulting memory as JSON.
 - `approve`: creates a memory from the suggested fields via
   `repository::remember()`, preserving `source_route` as `source`, plus
   `source_ref` and metadata; it sets status to `approved` and `reviewed_at` to
@@ -1818,7 +1845,8 @@ ignored for `list`.
 ### Failure cases
 
 - unknown `action`
-- `approve`/`reject`/`edit` without `review_id`
+- a write without `review_id`
+- `same` or `supersede` with a missing or stale revision, or an unavailable target. Refresh `groups` and check the comparison again.
 - review item not found, or already approved/rejected
 
 ## `memory_cache_clear`
@@ -1856,6 +1884,7 @@ Recommended annotation intent:
 | `memory_recall` | true | false | true |
 | `memory_get` | true | false | true |
 | `memory_recent` | true | false | true |
+| `memory_feedback` | false | false | false |
 | `memory_link` | false | false | true |
 | `memory_archive` | false | false | true |
 | `memory_unarchive` | false | false | true |

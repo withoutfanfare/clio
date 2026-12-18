@@ -2,7 +2,7 @@
 use crate::{AppState, CommandError};
 use clio_core::{
     models::Memory,
-    review::{ReviewEdits, ReviewItem},
+    review::{ReviewEdits, ReviewGroup, ReviewItem},
 };
 use tauri::State;
 
@@ -40,6 +40,50 @@ pub async fn cmd_inbox_list(state: State<'_, AppState>) -> Result<Vec<ReviewItem
     }
     let app = state.local()?;
     Ok(clio_core::review::list_pending(&app.conn, 100)?)
+}
+
+#[tauri::command]
+pub async fn cmd_inbox_groups(
+    state: State<'_, AppState>,
+) -> Result<Vec<ReviewGroup>, CommandError> {
+    if let Some(remote) = state.remote() {
+        return remote
+            .call_json(
+                "memory_inbox",
+                serde_json::json!({"action": "groups", "limit": 100, "response_format": "json"}),
+            )
+            .await;
+    }
+    let app = state.local()?;
+    Ok(clio_core::review::list_groups(&app.conn, 100)?)
+}
+
+#[tauri::command]
+pub async fn cmd_inbox_resolve(
+    state: State<'_, AppState>,
+    review_id: String,
+    decision: String,
+    revision: String,
+) -> Result<Memory, CommandError> {
+    if !matches!(decision.as_str(), "same" | "supersede") {
+        return Err(CommandError::Core("Choose same or supersede.".into()));
+    }
+    if let Some(remote) = state.remote() {
+        return remote.call_json(
+            "memory_inbox",
+            serde_json::json!({"action": decision, "review_id": review_id, "revision": revision}),
+        ).await;
+    }
+    let app = state.local()?;
+    let memory = clio_core::review::resolve_duplicate(
+        &app.conn,
+        &review_id,
+        &decision,
+        &revision,
+        &app.settings,
+    )?;
+    app.cache.clear_all();
+    Ok(memory)
 }
 
 #[cfg(test)]

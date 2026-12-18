@@ -19,6 +19,7 @@ pub mod events;
 pub mod export;
 pub mod fusion;
 pub mod integrity;
+pub mod knowledge;
 pub mod migrate;
 pub mod migrations;
 pub mod models;

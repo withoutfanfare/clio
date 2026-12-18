@@ -264,6 +264,8 @@ pub fn run() {
             commands::attention::cmd_link_contexts,
             commands::attention::cmd_capture_queue_health,
             commands::inbox::cmd_inbox_list,
+            commands::inbox::cmd_inbox_groups,
+            commands::inbox::cmd_inbox_resolve,
             commands::inbox::cmd_inbox_approve,
             commands::inbox::cmd_inbox_reject,
             commands::inbox::cmd_inbox_edit,

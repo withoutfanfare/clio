@@ -14,6 +14,8 @@ export interface Memory {
   valid_from: string | null;
   valid_until: string | null;
   archived_at: string | null;
+  knowledge_state?: "current" | "needs_verification" | "disputed" | "superseded" | "archived";
+  superseded_by?: string;
   created_at: string;
   updated_at: string;
 }
@@ -34,6 +36,8 @@ export interface RecallItem {
   valid_from: string | null;
   valid_until: string | null;
   archived_at: string | null;
+  knowledge_state?: "current" | "needs_verification" | "disputed" | "superseded" | "archived";
+  superseded_by?: string;
   created_at: string;
   updated_at: string;
   rank: number | null;
@@ -134,6 +138,14 @@ export interface ReviewItem {
   status: string;
   created_at: string;
   reviewed_at: string | null;
+}
+
+export interface ReviewGroup {
+  current: Pick<Memory, "id" | "title" | "content" | "updated_at"> | null;
+  items: (ReviewItem & {
+    revision?: string | null;
+    reason?: "possible_update" | "possible_conflict" | null;
+  })[];
 }
 
 export type CaptureResult =

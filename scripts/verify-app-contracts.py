@@ -313,6 +313,49 @@ def run(cli_binary, mcp_binary):
                       "Rejection must not create a memory")
             passed_check("confirmed approval stores edited fields; rejection creates no memory")
 
+            target = remember(beta, "Polling every 5 minutes", "fact")
+            proposals = [str(uuid.uuid4()) for _ in range(2)]
+            with sqlite3.connect(db) as conn:
+                conn.executemany(
+                    "INSERT INTO review_queue (id, content, suggested_namespace, suggested_title,"
+                    " suggested_kind, created_at, source_route, source_ref, metadata_json)"
+                    " VALUES (?, ?, ?, 'Polling', 'fact', ?, 'contract-smoke', ?, ?)",
+                    [(item, f"Poll every {minutes} minutes", beta, f"2026-02-0{index + 1}T00:00:00Z",
+                      item, json.dumps({"possible_duplicate_of": target}))
+                     for index, (item, minutes) in enumerate(zip(proposals, (5, 10)))],
+                )
+            groups = cli("inbox", "groups", "--limit", "1")
+            check(groups == mcp.tool("memory_inbox", action="groups", limit=1, response_format="json"),
+                  "Group boundaries and revisions must agree")
+            comparisons = groups[0]["items"]
+            check(len(groups) == 1 and len(comparisons) == 2 and groups[0]["current"]["id"] == target,
+                  "One group includes all its evidence before pagination")
+            sighting = cli("inbox", "resolve", proposals[0], "same", comparisons[0]["revision"])
+            check(sighting["id"] == target, "An accepted sighting reuses the existing ID")
+            replacement = mcp.tool("memory_inbox", action="supersede", review_id=proposals[1],
+                                   revision=comparisons[1]["revision"])
+            check(replacement["id"] != target and cli("show", target)["content"].endswith("5 minutes")
+                  and cli("inbox", "groups") == [], "The original remains available as history")
+            passed_check("grouped comparison and revision-bound sighting and replacement across CLI/MCP")
+
+            history = mcp.tool("memory_get", memory_id=target, response_format="json")
+            check(history["knowledge_state"] == "superseded" and history["superseded_by"] == replacement["id"],
+                  "Historical reads must point to the replacement")
+            for result in (cli("recall", "--namespace", beta), recall(namespace=beta)):
+                check(replacement["id"] in ids(result) and target not in ids(result),
+                      "Only the replacement belongs in current recall")
+            passed_check("history is available by ID and omitted from normal CLI/MCP recall")
+
+            cli("feedback", replacement["id"], "stale", "--session", "contract-smoke")
+            revised = mcp.tool("memory_get", memory_id=replacement["id"], response_format="json")
+            check(revised["knowledge_state"] == "needs_verification", "Feedback follows the memory across clients")
+            for result in (cli("resume", "--namespace", beta, "--query", "Poll"),
+                           mcp.tool("memory_resume", namespace=beta, query="Poll", response_format="json")):
+                check(any(item["memory_id"] == replacement["id"] and "Needs verification" in item["reason"]
+                          for section in result["sections"] for item in section["items"]),
+                      "Automatic briefs must warn before using questionable information")
+            passed_check("CLI feedback appears in MCP and both resume briefs")
+
         check(mcp.process.poll() is not None, "MCP must stop before temporary data is removed")
     check(not directory.exists(), "Disposable directory must be removed")
     passed_check("MCP stopped and disposable database/settings removed")

@@ -969,6 +969,22 @@ struct InboxArgs {
 
 #[derive(Subcommand)]
 enum InboxSubcommand {
+    /// Compare pending proposals with their current memories, oldest group first.
+    Groups {
+        /// Number of groups, including every proposal in each.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+
+    /// Accept one proposal as a sighting or a linked replacement.
+    Resolve {
+        id: String,
+        #[arg(value_parser = ["same", "supersede"])]
+        decision: String,
+        /// Comparison revision from inbox groups.
+        revision: String,
+    },
+
     /// List pending review items.
     List {
         /// Maximum number of items to show.
@@ -3317,6 +3333,37 @@ fn cmd_inbox(
     let conn = db::open(&path)?;
 
     match args.command {
+        InboxSubcommand::Groups { limit } => {
+            let groups = review::list_groups(&conn, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&groups)?);
+            } else {
+                println!("Showing {} review groups", groups.len());
+                for group in groups {
+                    println!("\n{} capture(s)", group.items.len());
+                    if let Some(target) = group.current {
+                        println!("Current memory {}\n{}", target.id, target.content);
+                    }
+                    for proposal in group.items {
+                        let item = proposal.item;
+                        println!("{} · {} · {} · {}", item.id, item.suggested_namespace,
+                            item.suggested_title.as_deref().unwrap_or(&item.suggested_kind), item.created_at);
+                        if let (Some(reason), Some(revision)) = (proposal.reason, proposal.revision) {
+                            println!("{} · revision {revision}", reason.replace('_', " "));
+                        }
+                        println!("{}", item.content);
+                    }
+                }
+            }
+        }
+        InboxSubcommand::Resolve { id, decision, revision } => {
+            let memory = review::resolve_duplicate(&conn, &id, &decision, &revision, &settings::load(&path)?)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&memory)?);
+            } else {
+                print_memory_card(&memory);
+            }
+        }
         InboxSubcommand::List { limit } => {
             let items = review::list_pending(&conn, limit)?;
             if json {
@@ -3977,6 +4024,9 @@ fn print_brief(brief: &ContextBrief) {
                 preview.to_string()
             };
             println!("  - [{}] **{}** ({})", mem.kind, title, mem.id);
+            if let Some(warning) = mem.knowledge_state.warning() {
+                println!("    {warning}");
+            }
             println!("    {}", truncated);
         }
 
@@ -4212,6 +4262,12 @@ fn print_memory_card(m: &Memory) {
     print_field("id", &m.id);
     print_field("namespace", &m.namespace);
     print_field("kind", &m.kind);
+    if let Some(warning) = m.knowledge_state.warning() {
+        print_field("knowledge", warning);
+    }
+    if let Some(id) = &m.superseded_by {
+        print_field("superseded by", id);
+    }
 
     if !m.tags.is_empty() {
         print_field("tags", &m.tags.join(", "));
@@ -4371,6 +4427,11 @@ fn print_recall_result(result: &RecallResult) {
         print!("  {ns}/{kind}");
         print!("  {title}");
         print!("{archived_marker}");
+        if m.archived_at.is_none() {
+            if let Some(warning) = m.knowledge_state.warning() {
+                print!(" [{warning}]");
+            }
+        }
 
         if let Some(rank) = item.rank {
             print!("  (rank: {rank:.4})");
