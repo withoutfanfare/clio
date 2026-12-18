@@ -527,17 +527,99 @@ clio-healthcheck --test
 Alerts currently go to a shared alerts channel borrowed from another application.
 CLIO-OPS-006 covers moving Clio onto its own channel.
 
-## Backup gap
+## Off-host backups and independent checks
 
-The deployment backup currently remains on Atlas. It protects against a bad
-release or accidental local change, but not against loss of the Atlas host,
-volume or account.
+Deployment snapshots stay on Atlas. The following jobs are opt-in. Recovery
+remains unproven until an independent host has successfully checked a real
+off-host generation. Never synchronise the live SQLite and WAL files.
 
-Add an encrypted, access-controlled off-host backup before treating Atlas as
-fully disaster-recoverable. The future job should copy verified standalone
-SQLite snapshots, retain multiple generations, alert on failure and exercise a
-restore periodically. Do not replicate the live database and WAL files with a
-generic file synchroniser.
+Install the pair together on each participating host from the same release.
+They require Bash and Python 3.9 or later with SQLite. Keep the existing alert
+configuration private and use a dedicated Clio webhook. Each job reports a
+failure and recovery independently, with retry on the next run if delivery fails.
+The recovery checks store only alert state under `~/.local/state/clio`.
+
+```sh
+install -d -m 700 "$HOME/bin"
+install -m 700 scripts/clio-healthcheck.sh "$HOME/bin/clio-healthcheck"
+install -m 600 scripts/clio-recovery.py "$HOME/bin/clio-recovery.py"
+```
+
+### Atlas and the recovery host
+
+Install `age` and `rclone`. Provision a private, dedicated prefix on a separate
+storage provider or host. Configure a named rclone remote on each machine and
+confirm it really leaves Atlas. A name alone cannot prove physical separation.
+Give Atlas create, read and list access. Reserve deletion for the recovery
+host. Keep the age identity on the recovery host at mode 0600 with a separate
+offline copy. Only its public recipient goes to Atlas.
+
+On each host create `~/.config/clio/recovery.env` at mode 0600. Use exported
+shell assignments. Set a PATH containing the tools if cron needs one. Supply
+only the variables for that host.
+
+| Variable | Where | Value |
+|---|---|---|
+| `CLIO_BACKUP_REMOTE` | Both | A dedicated prefix such as `vault:backups/clio`, without a trailing slash |
+| `CLIO_DB_PATH` | Atlas | Defaults to `$HOME/.local/share/clio/memory.db` |
+| `CLIO_BACKUP_RECIPIENT` | Atlas | Public age recipient beginning with `age1` |
+| `CLIO_BACKUP_IDENTITY` | Recovery host | Absolute path to the matching private identity |
+| `CLIO_BACKUP_KEEP` | Recovery host | Generations to retain when rotating, for example 30. Minimum 2 |
+| `TMPDIR` | Both | Private encrypted local storage with room for three database copies |
+
+Run the jobs manually before scheduling. Source the corresponding environment
+file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
+
+- `--backup` takes a read-only SQLite online backup, checks the independent
+  file for integrity, references, migrations and non-empty memories, encrypts
+  it, uploads just the ciphertext and checks the downloaded bytes against
+  the original ciphertext digest. Settings, credentials and hooks stay out
+  of the copy. Provision those separately for recovery.
+- `--check-backup` checks the remote listing from outside Atlas. Missing
+  generations, a newest snapshot older than 36 hours or a timestamp more than
+  five minutes ahead all fail. Only the drill proves that a copy decrypts.
+- `--drill` downloads the latest fresh generation, verifies the ciphertext
+  digest, decrypts it in a private temporary directory and repeats the
+  standalone SQLite checks. It never opens the live database or writes back.
+  The temporary files are removed on exit. A real restore is a separate
+  human operation during a controlled outage.
+- `--rotate-backups` checks both newest generations as in the drill before
+  expiring older matching `clio-v1-<UTC>-<digest>.db.age` objects beyond
+  `CLIO_BACKUP_KEEP`. Other names and subdirectories are ignored. Run only
+  on a dedicated prefix with a confirmed retention policy.
+
+Example schedules for the two machines. Add only the lines for each role
+to its existing crontab. Retain local job output for diagnostics.
+
+```cron
+# Atlas
+10 2 * * * . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --backup
+# Independent recovery host
+35 * * * * . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --check-backup
+10 6 * * 1 . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --drill
+10 6 * * 4 . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --rotate-backups
+```
+
+### Mac capture monitors
+
+On each Mac, configure the alert file and install the pair above. The
+LaunchAgent checks every 15 minutes while logged in, independently of chat
+sessions. It reads the local capture spool without retrying or editing jobs.
+It flags a missing queue, dead letters, expired 30-minute processing leases,
+25 pending captures or a capture stuck for over an hour. Jobs waiting for a
+transcript get their usual 24 hours. For a non-default spool, supply the same
+`CLIO_CAPTURE_SPOOL` to the LaunchAgent as to the hooks.
+
+```sh
+"$HOME/bin/clio-healthcheck" --check-spool
+install -m 600 scripts/com.clio.capture-health.plist "$HOME/Library/LaunchAgents/"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.clio.capture-health.plist"
+launchctl print "gui/$(id -u)/com.clio.capture-health"
+```
+
+Before rollout, run `python3 scripts/test_clio_recovery.py` with age, age-keygen
+and rclone installed, and `scripts/clio-healthcheck-selftest.sh`. These use
+synthetic data, a local rclone destination and a loopback webhook.
 
 ## Next automation threshold
 

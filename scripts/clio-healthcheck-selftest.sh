@@ -94,7 +94,9 @@ run_check() { # run_check -> captures stdout+stderr in $OUT, exit status in $STA
     CLIO_ALERT_ENV_FILE="$WORK/absent.env" \
     CLIO_SLACK_WEBHOOK="http://127.0.0.1:$PORT/hook" \
     CLIO_SPOOL="$WORK/no-spool" \
-    bash "$CHECK" 2>&1)"
+    CLIO_RECOVERY_STATE_DIR="$WORK/recovery" \
+    CLIO_BACKUP_REMOTE="" \
+    bash "$CHECK" "$@" 2>&1)"
   STATUS=$?
 }
 
@@ -146,6 +148,24 @@ if grep -q "private diagnostic detail" "$WORK/requests"; then false; else true; 
 ok "auto-link log content is not sent to Slack" $?
 grep -Fq "$WORK/auto-link.log" "$WORK/requests"
 ok "the alert points the operator to the local log" $?
+
+# Recovery checks have independent fault states and never send payloads.
+run_check --check-backup
+[[ "$STATUS" -ne 0 && -s "$WORK/recovery/check-backup-state" ]]
+ok "failed off-host check alerts" $?
+run_check --check-backup
+grep -q "already alerted" <<<"$OUT"; ok "backup alert is deduplicated" $?
+mkdir -p "$WORK/no-spool"/{dead,pending,processing}
+printf 'private spool detail\n' > "$WORK/no-spool/dead/job.json"
+run_check --check-spool
+[[ "$STATUS" -ne 0 && -s "$WORK/recovery/check-spool-state" ]]
+ok "dead job alerts independently" $?
+if grep -q "private spool detail" "$WORK/requests"; then false; else true; fi
+ok "capture payload is never posted" $?
+rm "$WORK/no-spool/dead/job.json"
+run_check --check-spool
+[[ "$STATUS" -eq 0 && ! -s "$WORK/recovery/check-spool-state" && -s "$WORK/recovery/check-backup-state" && -s "$WORK/state" ]]
+ok "spool recovery leaves unrelated alerts open" $?
 
 echo
 echo "RESULT: $pass passed, $fail failed"
