@@ -26,18 +26,27 @@ The MacBook Pro now schedules [review-only housekeeping](../guides/housekeeping.
 separately from the installed desktop release. The job checks whether a weekly,
 monthly or quarterly preview is due. Its first check exited successfully with
 nothing due after the historical scan. It cannot apply changes or call a paid
-model. The new desktop view is awaiting release.
+model. Both desktop installations include the view. Only the MacBook Pro
+generates and stores the private preview.
 
 The historical scan checked a private, verified Atlas snapshot. Both Macs and
 GitHub supplied repository inventories. A separate, authorised model review
 sampled 25 pairs, including three second opinions. All five checks produced
 proposals. The reports remain private. The preview made no changes. After
 review of 517 suggestions, the operator approved 93 changes. The separate
-application step archived 32 duplicates and two outdated records and closed
-59 follow-ups. All 36,544 records remained present. A new preview produced
-425 suggestions.
+application step superseded 32 duplicates and two outdated workflow records,
+then resolved and archived 59 follow-ups. All 36,544 records remained present.
+The first follow-up preview produced 425 suggestions.
 
-## Release preparation — 19 December 2026
+## Latest release — 19 December 2026
+
+Runtime `447eadd6514b702cf260cad24a8c7fc0508f11b0` was pushed to `develop`
+and deployed on Atlas, the MacBook Pro and the Mac mini. Local checks
+passed for 548 Rust tests, 149 UI tests, 46 Python tests and 21 health check
+scenarios. Atlas kept the verified backup `20261219T121658Z-447eadd…`
+before migration. It closed 13 earlier MCP connections during activation.
+The installed binaries matched their builds. The database, foreign keys,
+review index and 27 CLI and MCP contract checks passed.
 
 Migration 019 adds an index for paging through review evidence. On a
 disposable database upgraded from 018, the previous client could read,
@@ -46,9 +55,26 @@ recovery checker accepts verified snapshots of either schema. A manual
 drill can check an older generation while the hourly check and rotation
 still require a recent backup.
 
-## Latest release — 19 December 2026
+Both Macs passed signature, daemon, capture queue, keyword and search checks.
+Fresh CLI and MCP sessions agreed on the first 80 inbox groups, the next
+page and an individual selection. Each Mac read the other's test write on
+an isolated Atlas database. Both installed apps opened windows and kept
+their Atlas connections open until closed. The Mac mini screen was locked.
+Existing third-party applications were left running. A previously open
+client reported a closed connection and needed a fresh bridge.
 
-Runtime `4c630b7efe3dfe103dffe8eb3abd6d09ee47c50e` is on `develop`, active on Atlas
+The MacBook Pro verified the encrypted `20261219T121716Z` generation,
+checked its freshness and digest and passed a decryption drill. The new
+preview covered 24,879 memories in 187 namespaces without warnings or
+provider calls. It retained all 425 earlier suggestions and flagged one
+additional possible contradiction. None of the 93 approved records
+reappeared. A read-only Atlas check matched all 93 changes, 85 links and
+44 transferred tags to the approved batch. No suggestions were applied
+during deployment.
+
+## Earlier release — 19 December 2026
+
+Runtime `4c630b7efe3dfe103dffe8eb3abd6d09ee47c50e` was deployed on Atlas
 and installed on the MacBook Pro and Mac mini. The installed CLI, daemon
 and desktop binaries matched each Mac's build. Both app signatures and
 daemon health checks passed. Launching the two apps opened two current
@@ -98,12 +124,12 @@ The agent session ran every deploy and install command in this release.
 | ID | Priority | Status | Work | Trigger or next action | Finished when |
 |---|---:|---|---|---|---|
 | CLIO-OPS-001 | 1 | In progress | Off-host Atlas backups | **19 December 2026.** Two real encrypted generations passed separate decryption and integrity drills on the MacBook Pro. The four scheduled jobs exited successfully, including rotation with zero deletions. Offline identity custody and visible notification delivery still need confirmation. | Encrypted standalone SQLite snapshots leave Atlas automatically; retention is enforced; failures alert; and a restore drill passes. |
-| CLIO-OPS-002 | 1 | In progress | Install the current release on the Mac mini and MacBook Pro | **19 December 2026.** Both Macs installed the release above. Fresh bridges, isolated bidirectional writes, recall and namespace checks passed. Existing third-party client processes were left alone. | Each machine checks out the same pushed SHA, runs `macos-install.sh`, reconnects its AI clients, and passes cross-machine write, recall and namespace checks. |
+| CLIO-OPS-002 | 1 | In progress | Install the current release on the Mac mini and MacBook Pro | **19 December 2026.** Both Macs installed `447eadd`. Fresh bridges, isolated bidirectional writes, recall and namespace checks passed. Reconnection of every existing client remains unverified. | Each machine checks out the same pushed SHA, runs `macos-install.sh`, reconnects its AI clients, and passes cross-machine write, recall and namespace checks. |
 | CLIO-REL-002 | 1 | Planned | Remove the workstation-only UI package registry dependency | Complete before building the app on another clean Mac or in CI. | `npm ci` installs the pinned private `@stuntrocket/ui` release on a clean authorised machine without copying a developer's Verdaccio storage or committing credentials. |
 | CLIO-SEC-001 | 1 | Planned | Update vulnerable UI build dependencies | Use the authorised private package workflow to update Vite, PostCSS, Picomatch and Brace Expansion without sending the private dependency graph to a public audit endpoint. | `npm audit` reports no high or critical findings, the production UI build passes, and the signed Tauri app and DMG package successfully. |
 | CLIO-OPS-003 | 1 | Planned | Manage Atlas infrastructure as code | Raised to priority 1 on 2026-07-30: Clio's schedule is now hand-managed in a crontab that Ansible already partly owns, so a playbook run can silently remove it. Scope is enumerated in the Things task "Bake Clio's Atlas configuration into Ansible" — both cron entries, the healthcheck binary, the Slack webhook and capture key as Vault secrets, the `sqlite3` package, the tuned settings file, ONNX Runtime, log rotation and backup retention. | A private Ansible setup recreates the user, packages, Rust toolchain, SSH and firewall policy, ONNX Runtime, both cron entries, the healthcheck and the backup job without committing secrets; a rebuild is proven; and removing the Clio cron entries by hand is detected by CLIO-OPS-005. |
 | CLIO-REL-001 | 2 | Planned | Publish release artefacts from CI | Implement when releases become frequent or more than a few Macs need updates. | CI publishes checksummed Linux `x86_64`, macOS `arm64` and macOS `x86_64` builds; the Mac app is Developer ID signed, notarised and stapled; Atlas migration remains an explicit operator step. |
-| CLIO-OPS-004 | 2 | In progress | Extend monitoring beyond background liveness | **19 December 2026.** Hourly backup verification and both 15-minute spool monitors ran successfully. 20 local alert tests passed. Disk capacity, deployment failure alerts and end-to-end notification delivery remain open. | Disk capacity, backup age and deployment failures are monitored, alert to Slack on a state change, and each alert path has been fired deliberately at least once. |
+| CLIO-OPS-004 | 2 | In progress | Extend monitoring beyond background liveness | **19 December 2026.** Hourly backup verification and both 15-minute spool monitors ran successfully. 21 local scenarios passed. Disk capacity, deployment failure alerts and end-to-end notification delivery remain open. | Disk capacity, backup age and deployment failures are monitored, alert to Slack on a state change, and each alert path has been fired deliberately at least once. |
 | CLIO-OPS-006 | 2 | Planned | Give Clio a dedicated Slack channel and consider workflow integration | Alerts currently go to the shared `SLACK_ALERT_WEBHOOK_URL` borrowed from the trader app, which mixes Clio's operational noise into an unrelated channel. Do this before adding more alert types under CLIO-OPS-004. | A Clio-specific webhook is configured via Ansible, alerts land in a dedicated channel, and a decision is recorded on whether to push further into the workflow — for example surfacing pending review-queue items, capture failures needing attention, or a daily digest of what was learned. |
 | CLIO-OPS-007 | 2 | Planned | Remove links pointing at archived memories | 55 such links exist after the 2026-07-30 prune (23 inbound, 32 outbound). The auto-linker only creates links, never removes them, so archiving leaves them behind. Linked recall is supposed to honour archive visibility; that has not been tested. | Auto-links to or from archived memories are removed, a test proves linked recall never surfaces an archived memory, and the auto-linker or a maintenance job prevents the backlog recurring. |
 | CLIO-OPS-008 | 1 | In progress | Make session capture outage-safe and recover retained dead letters | Recovery was verified against Atlas release `5e56565f55ffc22403950e1dfcbe40672f9edc2a`; all 487 historical dead-letter keys had exact checkpoints; SQLite `quick_check` is clean; and an isolated patched-hook canary confirmed against Atlas. The validated package passes 38 tests. The earlier restricted workspace denied the Mac installer. The 5 September release now updates the CLI, but did not install or revalidate the hook package. **14 November 2026:** a second outage (the OpenAI account had no credit, 1–5 November) dead-lettered 474 more jobs; 535 are retained in the Mac spool. The live hook package (`~/.claude` commit `a98b9f7`, 51 tests) now pauses the whole queue on an outage-class failure with a shared backoff of up to an hour and charges no attempts, shows dead or stuck jobs to the agent, and gives requeued jobs a fresh attempt budget. **15 November 2026:** the operator approved the replay. All 535 retained jobs were requeued in batches of 60 and confirmed with a checkpoint (0 retried, 0 dead; about 2,900 memories, 39 follow-ups and 14 review items created, all dated 15 November). Requeued jobs now carry `--recover-stale` (`~/.claude` commit `ccbbb2d`, 52 tests), so a job behind its session's latest cursor is no longer refused. The same day the Mac mini's hook package was brought up to `ccbbb2d` and all 31 of its retained jobs were replayed and confirmed (0 dead, 0 pending; 164 memories, 1 follow-up, 2 review items). One replayed session's six memories were stored under a new `project:Scooda` because the model's namespace was used as spelled; they were moved to `project:scooda`, and the parser now lower-cases the model's namespace (not yet deployed). **18 December 2026:** standalone capture checks and a [LaunchAgent](deployment.md#mac-capture-monitors) added. Synthetic stalled, dead and expired processing jobs were detected. Installation and live verification remain open on both Macs. | Transient backend failures remain pending with shared backoff; deleted-worktree jobs retain their namespace context; stale gaps recover through exact-once checkpoints; every retained or reconstructed job has a checkpoint; and a live canary succeeds. |
