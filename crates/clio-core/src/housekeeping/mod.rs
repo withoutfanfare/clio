@@ -1,0 +1,582 @@
+//! Private, read-only housekeeping. A finding is evidence for a human decision.
+//! Never feed a preview directly to repair, link or attention mutations.
+use crate::error::Result;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+#[cfg(feature = "capture")]
+mod review;
+mod similarity;
+#[cfg(feature = "capture")]
+pub use review::advise;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum Cadence {
+    Weekly,
+    Monthly,
+    Quarterly,
+    Historical,
+}
+
+#[derive(Deserialize)]
+pub struct Inventory {
+    hosts: Vec<Host>,
+    github: Github,
+}
+
+#[derive(Deserialize)]
+struct Host {
+    name: String,
+    complete: bool,
+    projects: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Github {
+    complete: bool,
+    active: Vec<String>,
+    archived: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Record {
+    id: String,
+    namespace: String,
+    kind: String,
+    title: String,
+    content: String,
+    updated_at: String,
+    importance: i32,
+    open: bool,
+    source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Evidence {
+    pub id: String,
+    pub title: String,
+    pub excerpt: String,
+    pub kind: String,
+    pub updated_at: String,
+    pub importance: i32,
+    pub open: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub category: String,
+    pub namespace: String,
+    pub records: Vec<Evidence>,
+    pub reason: String,
+    pub proposal: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub advice: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Report {
+    pub generated_at: String,
+    pub cadence: Cadence,
+    pub scanned: usize,
+    pub namespaces: usize,
+    pub warnings: Vec<String>,
+    pub findings: Vec<Finding>,
+}
+
+// Omit sensitive-looking material from the evidence, even in the private report.
+fn snippet(value: &str, limit: usize) -> String {
+    let lower = value.to_ascii_lowercase();
+    if [
+        "password",
+        "secret",
+        "token",
+        "authorization",
+        "credential",
+        "x-api-key",
+        "api-key",
+        "akia",
+        "asia",
+        "xoxb-",
+        "passwd",
+        "bearer ",
+        "api_key",
+        "api key",
+        "signature=",
+        "private key",
+        "sk-",
+        "ghp-",
+        "github_pat_",
+        "://",
+        "@",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || value.split_whitespace().any(|word| {
+            word.len() >= 28
+                && word.chars().any(|c| c.is_ascii_digit())
+                && word.chars().any(|c| c.is_ascii_alphabetic())
+        })
+    {
+        return "[withheld]".into();
+    }
+    let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s: String = text.chars().take(limit).collect();
+    if text.len() > s.len() {
+        s.push('…');
+    }
+    s
+}
+
+impl Finding {
+    fn new(category: &str, rows: &[&Record], reason: String, proposal: &str) -> Self {
+        let records = rows
+            .iter()
+            .map(|r| Evidence {
+                id: r.id.clone(),
+                title: snippet(
+                    if r.title.trim().is_empty() {
+                        &r.content
+                    } else {
+                        &r.title
+                    },
+                    140,
+                ),
+                excerpt: snippet(&r.content, 340),
+                source: snippet(&r.source, 60),
+                kind: r.kind.clone(),
+                importance: r.importance,
+                updated_at: r.updated_at.clone(),
+                open: r.open,
+            })
+            .collect();
+        Self {
+            category: category.into(),
+            namespace: rows[0].namespace.clone(),
+            records,
+            reason,
+            proposal: proposal.into(),
+            advice: None,
+        }
+    }
+}
+
+/// Pin one consistent read transaction. Never run migrations, initialise a database
+/// or update access, feedback, delivery or capture counters during a scan.
+pub fn preview(path: &Path, cadence: Cadence, inventory: Option<&Inventory>) -> Result<Report> {
+    let mut connection = crate::db::open_existing_read_only(path)?;
+    let tx = connection.transaction()?;
+    let report = scan(&tx, cadence, inventory)?;
+    tx.commit()?;
+    Ok(report)
+}
+
+fn scan(conn: &Connection, cadence: Cadence, inventory: Option<&Inventory>) -> Result<Report> {
+    let generated_at = crate::models::now_utc();
+    let mut stmt=conn.prepare(&format!("SELECT m.id,m.namespace,m.kind,coalesce(m.title,''),m.content,m.updated_at,
+        m.importance,coalesce(a.status IN ('open','snoozed'),0),coalesce(m.source,'')
+        FROM memories m LEFT JOIN attention_items a ON a.memory_id=m.id
+        WHERE m.archived_at IS NULL AND (m.valid_until IS NULL OR julianday(m.valid_until)>julianday(?1))
+        AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday(?1))
+        AND coalesce(m.source,'') != ?2 {}
+        ORDER BY m.namespace,m.updated_at DESC,m.id",crate::knowledge::CURRENT_SQL))?;
+    let rows = stmt
+        .query_map(
+            [
+                generated_at.as_str(),
+                crate::consolidate::CONSOLIDATED_SOURCE,
+            ],
+            |r| {
+                Ok(Record {
+                    id: r.get(0)?,
+                    namespace: r.get(1)?,
+                    kind: r.get(2)?,
+                    title: r.get(3)?,
+                    content: r.get(4)?,
+                    updated_at: r.get(5)?,
+                    importance: r.get(6)?,
+                    open: r.get(7)?,
+                    source: r.get(8)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut groups: BTreeMap<&str, Vec<&Record>> = BTreeMap::new();
+    for row in &rows {
+        groups.entry(&row.namespace).or_default().push(row);
+    }
+    let mut report = Report {
+        generated_at,
+        cadence,
+        scanned: rows.len(),
+        namespaces: groups.len(),
+        warnings: vec![],
+        findings: similarity::scan(
+            conn,
+            &rows,
+            matches!(cadence, Cadence::Historical | Cadence::Quarterly),
+        )?,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let tasks = attention(conn)?;
+    for group in groups.values() {
+        follow_ups(group, &tasks, now, &mut report);
+    }
+    if cadence != Cadence::Weekly {
+        repositories(&groups, inventory, now, &mut report);
+        workflows(conn, &groups, &mut report)?;
+    }
+    report.findings.sort_by(|a, b| {
+        (&a.category, &a.namespace, &a.records[0].id).cmp(&(
+            &b.category,
+            &b.namespace,
+            &b.records[0].id,
+        ))
+    });
+    Ok(report)
+}
+
+fn age_days(date: &str, now: time::OffsetDateTime) -> Option<i64> {
+    time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|then| (now - then).whole_days())
+}
+
+fn repositories(
+    groups: &BTreeMap<&str, Vec<&Record>>,
+    inventory: Option<&Inventory>,
+    now: time::OffsetDateTime,
+    report: &mut Report,
+) {
+    let Some(inv) = inventory else {
+        report.warnings.push(
+            "Repository check skipped. Both Macs and GitHub need a current inventory.".into(),
+        );
+        return;
+    };
+    let slug = |s: &str| crate::context::slugify(s).replace('_', "-");
+    let hosts: HashSet<_> = inv
+        .hosts
+        .iter()
+        .filter(|h| h.complete && !h.projects.is_empty() && !h.name.trim().is_empty())
+        .map(|h| h.name.to_ascii_lowercase())
+        .collect();
+    let complete = hosts.len() >= 2 && inv.github.complete && !inv.github.active.is_empty();
+    if !complete {
+        report.warnings.push("Inventory incomplete. Missing folders cannot identify retired projects. Only explicit GitHub archives are considered.".into());
+    }
+    let local: HashSet<_> = inv
+        .hosts
+        .iter()
+        .flat_map(|h| &h.projects)
+        .map(|s| slug(s))
+        .collect();
+    let active: HashSet<_> = inv.github.active.iter().map(|s| slug(s)).collect();
+    let archived: HashSet<_> = inv.github.archived.iter().map(|s| slug(s)).collect();
+    for (ns, group) in groups {
+        let Some(name) = ns.strip_prefix("project:").map(slug) else {
+            continue;
+        };
+        if name.is_empty() || active.contains(&name) {
+            continue;
+        }
+        let archived = archived.contains(&name);
+        let Some(days) = age_days(&group[0].updated_at, now) else {
+            continue;
+        };
+        if !archived && (!complete || days < 60 || local.contains(&name)) {
+            continue;
+        }
+        let why = if archived {
+            if local.contains(&name) {
+                "GitHub archive with a local copy"
+            } else {
+                "GitHub archive"
+            }
+        } else {
+            "No matching repository in either Mac inventory or accessible GitHub repositories"
+        };
+        let open = group.iter().filter(|r| r.open).count();
+        report.findings.push(Finding::new("repository",&group[..group.len().min(3)],
+            format!("{why}. {} current memories, {open} open or snoozed follow-ups. Last updated {days} days ago. Showing the latest examples.",group.len()),
+            "Check for a rename, transfer or non-repository project. Preserve reusable decisions and outstanding work before considering archival."));
+    }
+}
+
+#[derive(Default)]
+struct Task {
+    id: String,
+    updated: String,
+    due: Option<String>,
+    reminder: Option<String>,
+}
+
+fn attention(conn: &Connection) -> Result<HashMap<String, Task>> {
+    let mut stmt = conn.prepare(
+        "SELECT memory_id,id,updated_at,due_at,remind_at FROM attention_items WHERE status='open'",
+    )?;
+    Ok(stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                Task {
+                    id: r.get(1)?,
+                    updated: r.get(2)?,
+                    due: r.get(3)?,
+                    reminder: r.get(4)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn terms(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .map(str::to_lowercase)
+        .filter(|s| {
+            s.len() >= 4
+                && !matches!(
+                    s.as_str(),
+                    "this"
+                        | "that"
+                        | "with"
+                        | "should"
+                        | "from"
+                        | "have"
+                        | "will"
+                        | "then"
+                        | "into"
+                        | "they"
+                        | "when"
+                        | "user"
+                        | "after"
+                        | "before"
+                        | "current"
+                        | "project"
+                        | "workflow"
+                        | "using"
+                        | "must"
+                        | "their"
+                        | "been"
+                        | "than"
+                        | "only"
+                        | "check"
+                        | "confirm"
+                        | "which"
+                        | "were"
+                        | "follow-up"
+                        | "please"
+                        | "system"
+                        | "work"
+                        | "need"
+                        | "needs"
+                )
+        })
+        .collect()
+}
+
+// Limit supporting evidence to later, same-project records with a meaningful
+// overlap. A match suggests where to look, never that the action was completed.
+fn corroboration<'a>(
+    record: &Record,
+    candidates: &[(&'a Record, HashSet<String>)],
+    since: &str,
+) -> Option<&'a Record> {
+    let target = terms(&format!("{} {}", record.title, record.content));
+    candidates
+        .iter()
+        .filter(|(r, _)| r.updated_at.as_str() > since && !r.open && r.kind != "task")
+        .filter_map(|(r, other)| {
+            let common = target.intersection(other).count();
+            let score = 100 * common / target.len().max(1);
+            (common >= 3 && score >= 45).then_some((score, common, *r))
+        })
+        .max_by_key(|(score, n, _)| (*score, *n))
+        .map(|(_, _, r)| r)
+}
+
+fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Vec<(&'a Record, HashSet<String>)> {
+    group
+        .iter()
+        .filter_map(|&r| {
+            let text = format!("{} {}", r.title, r.content).to_lowercase();
+            let words = format!(
+                " {} ",
+                text.split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            if [
+                " not ",
+                " never ",
+                " pending ",
+                " yet ",
+                " unverified ",
+                " unresolved ",
+                " incomplete ",
+                " hasn t ",
+                " isn t ",
+                " wasn t ",
+                " still needs ",
+                " should be ",
+                " will be ",
+                " must be ",
+            ]
+            .iter()
+            .any(|w| words.contains(w))
+            {
+                return None;
+            }
+            markers
+                .iter()
+                .any(|m| words.contains(&format!(" {} ", m.trim())))
+                .then(|| (r, terms(&text)))
+        })
+        .collect()
+}
+
+fn follow_ups(
+    group: &[&Record],
+    tasks: &HashMap<String, Task>,
+    now: time::OffsetDateTime,
+    report: &mut Report,
+) {
+    if !group.iter().any(|r| r.open) {
+        return;
+    }
+    let evidence = signals(
+        group,
+        &[
+            "completed",
+            "resolved",
+            "shipped",
+            "deployed",
+            "verified",
+            "implemented",
+            "cancelled",
+            "abandoned",
+            "no longer needed",
+            "fixed",
+            "closed",
+            "superseded",
+        ],
+    );
+    for &r in group {
+        let Some(task) = tasks.get(&r.id) else {
+            continue;
+        };
+        if [task.due.as_ref(), task.reminder.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|date| {
+                time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)
+                    .map_or(true, |when| when > now)
+            })
+        {
+            continue;
+        }
+        let Some(days) = age_days(task.updated.as_str().max(&r.updated_at), now) else {
+            continue;
+        };
+        let later = corroboration(r, &evidence, task.updated.as_str().max(&r.updated_at));
+        if days < 30 && later.is_none() {
+            continue;
+        }
+        let mut records = vec![r];
+        let next = if let Some(other) = later {
+            records.push(other);
+            "Compare the later activity with the original commitment. Resolve only with confirmed evidence or cancel if explicitly abandoned."
+        } else {
+            "Confirm whether this is still outstanding. Keep it open unless completion or cancellation is verified."
+        };
+        report.findings.push(Finding::new(
+            "follow_up",
+            &records,
+            format!(
+                "Follow-up {} has been open without an update for {days} days. {}",
+                task.id,
+                if later.is_some() {
+                    "Related later activity may change its status."
+                } else {
+                    "No matching resolution found."
+                }
+            ),
+            next,
+        ));
+    }
+}
+
+fn workflows(
+    conn: &Connection,
+    groups: &BTreeMap<&str, Vec<&Record>>,
+    report: &mut Report,
+) -> Result<()> {
+    let mut stmt=conn.prepare("SELECT DISTINCT m.id FROM memory_events e JOIN memories m ON m.id=e.memory_id
+        WHERE e.event_type='feedback' AND e.reason='stale' AND e.created_at>=m.updated_at
+        AND coalesce(json_extract(e.metadata_json,'$.memory_updated_at'),m.updated_at)=m.updated_at")?;
+    let stale: HashSet<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for group in groups.values() {
+        let replacements = signals(
+            group,
+            &[
+                "replaced by",
+                "replaces ",
+                "replacing ",
+                "instead of",
+                "migrated to",
+                "switched to",
+                "retired",
+                "deprecated",
+                "no longer",
+                "now uses",
+                "superseded",
+                "stop using",
+                "removed the",
+            ],
+        );
+        for &r in group {
+            if r.open || r.kind == "task" {
+                continue;
+            }
+            let lower = format!("{} {}", r.title, r.content).to_lowercase();
+            if r.kind != "process"
+                && ![
+                    "workflow",
+                    "always ",
+                    "must ",
+                    "use ",
+                    "run ",
+                    "command",
+                    "script",
+                    "hook ",
+                    "pipeline",
+                    "deploy ",
+                    "scheduled ",
+                    "automation",
+                ]
+                .iter()
+                .any(|s| lower.contains(s))
+            {
+                continue;
+            }
+            let mut records = vec![r];
+            let reason = if let Some(new) = corroboration(r, &replacements, &r.updated_at) {
+                records.push(new);
+                "Later change mentions the same procedure. It may replace part of this instruction."
+            } else if stale.contains(&r.id) {
+                "This revision has been marked stale."
+            } else {
+                continue;
+            };
+            report.findings.push(Finding::new("workflow",&records,reason.into(),
+                "Check the current procedure against the source. Link a confirmed replacement and keep historical decisions accessible."));
+        }
+    }
+    Ok(())
+}

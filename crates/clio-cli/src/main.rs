@@ -54,6 +54,27 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum HousekeepingCommand {
+    /// Propose changes only. No database writes, migrations or access tracking.
+    Preview {
+        #[arg(long, default_value = "historical", value_parser = ["weekly", "monthly", "quarterly", "historical"])]
+        cadence: String,
+        /// JSON repository inventory from both Macs and GitHub.
+        #[arg(long)]
+        inventory: Option<PathBuf>,
+        /// Send up to this many pairs of excerpts to the configured hosted capture provider using GPT-4.1 mini.
+        #[arg(long, requires = "review_namespace", value_parser = clap::value_parser!(u16).range(1..=100))]
+        review_limit: Option<u16>,
+        /// Limit paid review to these project namespaces. Repeat for each project.
+        #[arg(long, requires = "review_limit")]
+        review_namespace: Vec<String>,
+        /// Send uncertain pairs to Terra for a second opinion.
+        #[arg(long, requires = "review_limit")]
+        terra: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Report and inspect work observations (never acceptance authority).
     Work {
@@ -104,6 +125,12 @@ enum Command {
 
     /// Find and optionally purge stale namespaces (dry-run by default).
     Cleanup(CleanupArgs),
+
+    /// Inspect an explicit database snapshot without changing it.
+    Housekeeping {
+        #[command(subcommand)]
+        command: HousekeepingCommand,
+    },
 
     /// Build, apply, export or roll back a private evidence-backed repair.
     Repair(RepairArgs),
@@ -1402,6 +1429,7 @@ fn command_uses_shared_storage(command: &Command) -> bool {
         }) => true,
         Command::Init(_)
         | Command::Context
+        | Command::Housekeeping { .. }
         | Command::Settings(_)
         | Command::Serve
         | Command::RemoteMcp(_)
@@ -1437,6 +1465,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Unarchive { id } => cmd_unarchive(cli.db_path.as_deref(), cli.json, &id),
         Command::Move(args) => cmd_move(cli.db_path.as_deref(), cli.json, args),
         Command::Delete { id } => cmd_delete(cli.db_path.as_deref(), cli.json, &id),
+        Command::Housekeeping { command } => {
+            cmd_housekeeping(cli.db_path.as_deref(), cli.json, command)
+        }
         Command::Cleanup(args) => cmd_cleanup(cli.db_path.as_deref(), cli.json, args),
         Command::Repair(args) => cmd_repair(cli.db_path.as_deref(), cli.json, args),
         Command::Consolidate(args) => cmd_consolidate(cli.db_path.as_deref(), cli.json, args),
@@ -1602,6 +1633,55 @@ fn cmd_work(db_path: Option<&str>, command: WorkCommand) -> Result<(), Box<dyn s
             }
         };
     println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+fn cmd_housekeeping(
+    db_path: Option<&str>,
+    json: bool,
+    command: HousekeepingCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use clio_core::housekeeping::{self, Cadence};
+    let HousekeepingCommand::Preview {
+        cadence,
+        inventory,
+        review_limit,
+        review_namespace,
+        terra,
+    } = command;
+    let path = db_path.ok_or("housekeeping preview requires --db-path to an existing snapshot")?;
+    let inventory = inventory.as_deref().map(read_json_file).transpose()?;
+    let cadence: Cadence = serde_json::from_value(cadence.into())?;
+    let mut report = housekeeping::preview(Path::new(path), cadence, inventory.as_ref())?;
+    if let Some(limit) = review_limit {
+        let config = settings::load(&resolve_db_path(None)?)?.capture;
+        housekeeping::advise(&mut report, &config, &review_namespace, limit, terra)?;
+    }
+    if json {
+        serde_json::to_writer(io::stdout().lock(), &report)?;
+    } else {
+        println!(
+            "Preview only. {} memories in {} namespaces, {} proposals.",
+            report.scanned,
+            report.namespaces,
+            report.findings.len()
+        );
+        for warning in report.warnings {
+            eprintln!("{warning}");
+        }
+        for finding in report.findings {
+            println!(
+                "{} [{}] {} {}",
+                finding.namespace, finding.category, finding.reason, finding.proposal
+            );
+            for record in finding.records {
+                println!("  {} {}", record.id, record.title);
+            }
+            if let Some(advice) = finding.advice {
+                println!("  {advice}");
+            }
+        }
+    }
     Ok(())
 }
 

@@ -51,6 +51,18 @@ mockIPC(async (command, a = {}) => {
             const tally = key => [...new Set(list.map(m => m[key]))].map(k => [k, list.filter(m => m[key] === k).length]);
             return { namespace: a.namespace || null, total_memories: list.length, active_memories: list.filter(m => !m.archived_at).length, archived_memories: list.filter(m => m.archived_at).length, total_embeddings: 0, embedding_coverage: 0, by_namespace: tally('namespace'), by_kind: tally('kind'), by_week: [], top_tags: [['demo', list.length]], total_links: 0, link_density: 0 };
         }
+        case 'cmd_memory_health': return {
+            generated_at: now(), cadence: 'historical', namespaces: 2, scanned: memories.length, warnings: [],
+            findings: ['duplicate', 'contradiction', 'workflow', 'follow_up', 'repository'].map((category, i) => ({
+                category, namespace: i === 4 ? 'project:other' : 'project:demo',
+                reason: 'The disposable report contains a possible match.',
+                proposal: 'Compare the evidence and keep the original sources.',
+                records: (i === 4 ? [memories[120]] : memories.slice(i, i + 2)).map(m => ({
+                    id: m.id, title: m.title, kind: m.kind, excerpt: m.content, source: m.source,
+                    updated_at: m.updated_at, importance: m.importance, open: m.kind === 'task',
+                })),
+            })),
+        };
         case 'cmd_attention_overview': return { eligible: action ? [action] : [], open: action ? [action] : [], memory_titles: { [memories[0].id]: memories[0].title }, review_pending: inbox.length, consolidation_stale: true, generated_at: now() };
         case 'cmd_action_complete':
         case 'cmd_action_cancel': {

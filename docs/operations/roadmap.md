@@ -20,6 +20,19 @@ operate the current system; this file records what still needs to change.
 Priority 1 is the next resilience or usability work. Priority 2 becomes useful
 as releases, hosts or operational reliance increase.
 
+## Memory health previews — 19 December 2026
+
+The MacBook Pro now schedules [review-only housekeeping](../guides/housekeeping.md)
+separately from the installed desktop release. The job checks whether a weekly,
+monthly or quarterly preview is due. Its first check exited successfully with
+nothing due after the historical scan. It cannot apply changes or call a paid
+model. The new desktop view is awaiting release.
+
+The historical scan checked a private, verified Atlas snapshot. Both Macs and
+GitHub supplied repository inventories. A separate, authorised model review
+sampled 25 pairs, including three second opinions. All five checks produced
+proposals. The reports remain private. No live records were changed.
+
 ## Latest release — 19 December 2026
 
 Runtime `4c630b7efe3dfe103dffe8eb3abd6d09ee47c50e` is on `develop`, active on Atlas

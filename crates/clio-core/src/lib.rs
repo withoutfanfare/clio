@@ -18,6 +18,7 @@ pub mod error;
 pub mod events;
 pub mod export;
 pub mod fusion;
+pub mod housekeeping;
 pub mod integrity;
 pub mod knowledge;
 pub mod migrate;

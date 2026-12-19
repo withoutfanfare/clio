@@ -252,6 +252,7 @@ pub fn run() {
             commands::search::cmd_search,
             commands::search::cmd_suggest_links,
             commands::search::cmd_backend_status,
+            commands::housekeeping::cmd_memory_health,
             commands::stats::cmd_stats,
             commands::stats::cmd_activity,
             commands::attention::cmd_attention_overview,

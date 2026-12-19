@@ -315,7 +315,20 @@ fn chat_with_usage(
         return Err(ClioError::Config("capture pipeline is not enabled".into()));
     }
     let api_key = resolve_api_key(config)?;
-    get_or_create_runtime().block_on(chat_async(system, user, &api_key, config, json_mode))
+    get_or_create_runtime().block_on(chat_async(system, user, &api_key, config, json_mode, None))
+}
+
+/// A housekeeping verdict is a short JSON label. Bound the response independently
+/// of the number of pairs an operator chooses to send.
+#[cfg(feature = "capture")]
+pub(crate) fn review_pair(system: &str, user: &str, config: &CaptureConfig) -> Result<String> {
+    if !config.enabled {
+        return Err(ClioError::Config("capture pipeline is not enabled".into()));
+    }
+    let key = resolve_api_key(config)?;
+    get_or_create_runtime()
+        .block_on(chat_async(system, user, &key, config, true, Some(64)))
+        .map(|response| response.content)
 }
 
 /// Reuse a single tokio runtime across all capture classify calls.
@@ -349,11 +362,15 @@ async fn chat_async(
     api_key: &str,
     config: &CaptureConfig,
     json_mode: bool,
+    max_tokens: Option<u64>,
 ) -> Result<ChatResponse> {
     let base_url = config.base_url.trim_end_matches('/');
     let url = format!("{base_url}/chat/completions");
 
-    let body = chat_request_body(system, user, config, json_mode);
+    let mut body = chat_request_body(system, user, config, json_mode);
+    if max_tokens.is_some() {
+        crate::openai::apply_chat_parameters(&mut body, &config.model, 0.1, max_tokens);
+    }
 
     let client = http_client();
     let response = client

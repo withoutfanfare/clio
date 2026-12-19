@@ -1,0 +1,254 @@
+//! Exercise the same read-only file boundary as the CLI, using disposable stores.
+use clio_core::db;
+use clio_core::housekeeping::{Cadence, Inventory, preview};
+use rusqlite::Connection;
+use serde_json::json;
+use std::fs;
+
+fn record(db: &Connection, id: &str, project: &str, content: &str) {
+    db.execute(
+        "INSERT INTO memories (id,namespace,kind,content,created_at,updated_at)
+         VALUES (?1,?2,'fact',?3,'2020-01-01T00:00:00Z','2020-01-01T00:00:00Z')",
+        [id, project, content],
+    )
+    .unwrap();
+}
+
+#[test]
+fn preview_never_creates_or_migrates_a_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("missing.db");
+    assert!(preview(&path, Cadence::Historical, None).is_err());
+    assert!(!path.exists());
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated (id INTEGER)")
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(preview(&path, Cadence::Weekly, None).is_err());
+    assert_eq!(before, fs::read(path).unwrap());
+}
+
+#[test]
+fn only_current_atomic_records_reach_the_report_and_access_stays_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    for id in [
+        "one", "two", "archived", "future", "expired", "replaced", "digest",
+    ] {
+        record(
+            &db,
+            id,
+            "project:demo",
+            "Do not expose password dummy-in-test",
+        );
+    }
+    db.execute_batch(
+        "UPDATE memories SET archived_at=updated_at WHERE id='archived';
+         UPDATE memories SET valid_from='2999-01-01T00:00:00Z' WHERE id='future';
+         UPDATE memories SET valid_until=updated_at WHERE id='expired';
+         UPDATE memories SET source='clio-consolidate' WHERE id='digest';
+         INSERT INTO memory_links(from_memory_id,to_memory_id,relationship,created_at)
+         VALUES ('one','replaced','supersedes','2021-01-01T00:00:00Z');",
+    )
+    .unwrap();
+    let version = || {
+        db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = version();
+    let report = preview(&path, Cadence::Historical, None).unwrap();
+    assert_eq!(version(), before, "a second connection committed a write");
+    assert_eq!((report.scanned, report.namespaces), (2, 1));
+    assert_eq!(report.findings.len(), 1);
+    let pair = &report.findings[0];
+    assert_eq!(pair.category, "duplicate");
+    assert_eq!(pair.records.len(), 2);
+    assert!(
+        pair.records
+            .iter()
+            .all(|r| ["one", "two"].contains(&r.id.as_str()))
+    );
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("dummy-in-test")
+    );
+}
+
+#[test]
+fn a_missing_folder_requires_independent_complete_inventories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    for slug in [
+        "gone",
+        "old",
+        "on-mini",
+        "on-mac",
+        "hosted",
+        "collision",
+        "recent",
+    ] {
+        record(&db, slug, &format!("project:{slug}"), "Example decision");
+    }
+    record(&db, "global", "global", "Example decision");
+    db.execute(
+        "UPDATE memories SET updated_at=?1 WHERE id='recent'",
+        [clio_core::models::now_utc()],
+    )
+    .unwrap();
+    let mut inventory = json!({
+        "hosts": [
+            {"name":"mbpro","projects":["on-mac"],"complete":true},
+            {"name":"mini","projects":["on_mini"],"complete":true}
+        ],
+        "github":{"active":["hosted","collision"],"archived":["old","collision"],"complete":true}
+    });
+    let check = |value: &serde_json::Value, expected: &[&str], warn: bool| {
+        let inv: Inventory = serde_json::from_value(value.clone()).unwrap();
+        let report = preview(&path, Cadence::Monthly, Some(&inv)).unwrap();
+        assert_eq!(!report.warnings.is_empty(), warn);
+        let flagged: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.category == "repository")
+            .map(|f| f.namespace.as_str())
+            .collect();
+        assert_eq!(flagged, expected);
+    };
+    check(&inventory, &["project:gone", "project:old"], false);
+    inventory["hosts"][1]["complete"] = json!(false);
+    check(&inventory, &["project:old"], true);
+    inventory["hosts"][1]["complete"] = json!(true);
+    inventory["hosts"][1]["name"] = json!("MBPRO");
+    check(&inventory, &["project:old"], true);
+}
+
+#[test]
+fn follow_ups_respect_due_dates_reminders_and_status_and_use_only_local_evidence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    for id in [
+        "open",
+        "due",
+        "reminder",
+        "snoozed",
+        "resolved",
+        "cancelled",
+    ] {
+        record(&db, id, "project:demo", "Verify signed package release");
+    }
+    db.execute_batch(
+        "UPDATE memories SET kind='task';
+         INSERT INTO attention_items(id,memory_id,namespace,created_at,updated_at)
+         SELECT 'task-'||id,id,namespace,created_at,updated_at FROM memories;
+         UPDATE attention_items SET status=memory_id WHERE memory_id IN ('snoozed','resolved','cancelled');
+         UPDATE attention_items SET due_at='2999-01-01T00:00:00Z' WHERE memory_id='due';
+         UPDATE attention_items SET remind_at='2999-01-01T00:00:00Z' WHERE memory_id='reminder';"
+    ).unwrap();
+    record(
+        &db,
+        "other",
+        "project:other",
+        "Verified signed package release",
+    );
+    db.execute(
+        "UPDATE memories SET updated_at='2021-01-01T00:00:00Z' WHERE id='other'",
+        [],
+    )
+    .unwrap();
+    let report = preview(&path, Cadence::Weekly, None).unwrap();
+    assert_eq!(report.findings.len(), 1);
+    let follow_up = &report.findings[0];
+    assert_eq!(follow_up.category, "follow_up");
+    assert_eq!(follow_up.records.len(), 1);
+    assert_eq!(follow_up.records[0].id, "open");
+    assert!(follow_up.records[0].open);
+    record(
+        &db,
+        "not-done",
+        "project:demo",
+        "Signed package release not yet deployed",
+    );
+    db.execute(
+        "UPDATE memories SET updated_at='2021-01-01T00:00:00Z' WHERE id='not-done'",
+        [],
+    )
+    .unwrap();
+    let report = preview(&path, Cadence::Weekly, None).unwrap();
+    assert_eq!(report.findings[0].records.len(), 1);
+    record(
+        &db,
+        "later",
+        "project:demo",
+        "Verified signed package release",
+    );
+    db.execute(
+        "UPDATE memories SET updated_at='2021-01-01T00:00:00Z' WHERE id='later'",
+        [],
+    )
+    .unwrap();
+    let report = preview(&path, Cadence::Weekly, None).unwrap();
+    assert_eq!(report.findings[0].records[1].id, "later");
+    assert_eq!(
+        db.query_row(
+            "SELECT status FROM attention_items WHERE memory_id='open'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "open"
+    );
+}
+
+#[test]
+fn workflow_review_needs_a_newer_instruction_in_the_same_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    record(
+        &db,
+        "guide",
+        "project:demo",
+        "Always run copper package deployment script",
+    );
+    record(
+        &db,
+        "early",
+        "project:demo",
+        "Copper package deployment script deprecated",
+    );
+    record(
+        &db,
+        "elsewhere",
+        "project:other",
+        "Copper package deployment script deprecated",
+    );
+    db.execute(
+        "UPDATE memories SET updated_at='2021-01-01T00:00:00Z' WHERE id='elsewhere'",
+        [],
+    )
+    .unwrap();
+    let check = |cadence| {
+        preview(&path, cadence, None)
+            .unwrap()
+            .findings
+            .into_iter()
+            .filter(|f| f.category == "workflow")
+            .collect::<Vec<_>>()
+    };
+    assert!(check(Cadence::Monthly).is_empty());
+    db.execute(
+        "UPDATE memories SET updated_at='2022-01-01T00:00:00Z' WHERE id='early'",
+        [],
+    )
+    .unwrap();
+    assert!(check(Cadence::Weekly).is_empty());
+    let findings = check(Cadence::Quarterly);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].records[0].id, "guide");
+    assert_eq!(findings[0].records[1].id, "early");
+}

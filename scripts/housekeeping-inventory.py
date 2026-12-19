@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Collect repository names for Clio's preview. Run on the MacBook Pro.
+
+Coverage refers to the development roots below and repositories visible to
+the current GitHub account. A missing name never proves a repository was retired.
+Only the inventory goes to stdout. Never log remote URLs or subprocess errors.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOTS = ("Development/Code", "Herd", "Projects", "Code", "dev", "src",
+         ".codex/worktrees", ".t3/worktrees", ".supacode/worktrees")
+SKIP = {"node_modules", "vendor", "target", "dist", "build", "venv", "__pycache__"}
+
+
+def slug(name):
+    # Match clio_core::context::slugify, including underscores.
+    return re.sub("[^a-zA-Z0-9_-]", "-", name).lower().strip("-")
+
+
+def run(command, *, timeout=60, source=None):
+    return subprocess.run(command, input=source, text=True, capture_output=True,
+                          check=True, timeout=timeout).stdout
+
+
+def aliases(path):
+    yield path.name
+    marker = path / ".clio-namespace"
+    if marker.is_file() and not marker.is_symlink():
+        name = marker.read_text().strip()
+        if re.fullmatch(r"(?:project:)?[\w .-]{1,120}", name):
+            yield name.split(":")[-1]
+
+    common = path / ".git"
+    if common.is_file():
+        prefix, _, target = common.read_text().partition(":")
+        if prefix != "gitdir" or not target.strip():
+            raise ValueError("Invalid worktree pointer")
+        common = path / target.strip()
+        pointer = common / "commondir"
+        if pointer.is_file():
+            common = (common / pointer.read_text().strip()).resolve(strict=True)
+        elif (common.parent.name == "worktrees" and common.parent.parent.name.endswith(".git")
+              and (common.parent.parent / "config").is_file()):
+            # Git may have pruned the worktree entry but kept its repository.
+            common = common.parent.parent
+        elif not common.is_dir():
+            raise ValueError("Missing git directory")
+        if pointer.is_file() or common.name.endswith(".git"):
+            yield common.parent.name if common.name == ".git" else common.name.removesuffix(".git")
+
+    config = common / "config"
+    if config.is_file() and not config.is_symlink():
+        try:
+            url = run(["git", "config", "--no-includes", "--file", str(config),
+                       "--get", "remote.origin.url"], timeout=5)
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 1:  # A local repository can have no origin.
+                return
+            raise
+        # Never expose a username, token, query string or fragment.
+        name = re.split(r"[?#]", url.strip())[0].rstrip("/").rsplit("/", 1)
+        if len(name) == 2 and re.fullmatch(r"[a-zA-Z0-9_.-]+", name[1]):
+            yield name[1].removesuffix(".git")
+
+
+def local(home):
+    projects = set()
+    complete = True
+
+    def unreadable(_):
+        nonlocal complete
+        complete = False
+
+    for name in ROOTS:
+        root = home / name
+        if not root.is_dir():
+            if name in ("Development/Code", "Herd"):
+                complete = False
+            continue
+        for path, dirs, files in os.walk(root, onerror=unreadable):
+            path = Path(path)
+            markers = set(dirs + files)
+            if ".git" in markers or markers.intersection({".clio-namespace", "Cargo.toml", "package.json"}):
+                try:
+                    projects.update(slug(alias) for alias in aliases(path))
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    complete = False
+                # Linked worktrees can also sit inside a main checkout.
+                dirs[:] = [d for d in dirs if d in ("worktrees", ".worktrees")]
+            else:
+                dirs[:] = [d for d in dirs if d not in SKIP and not d.startswith(".")]
+            if len(path.relative_to(root).parts) >= 8:
+                dirs.clear()
+    projects.discard("")
+    return {"complete": complete and bool(projects), "projects": sorted(projects)}
+
+
+def mini():
+    try:
+        reply = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "mini",
+                     "python3 - --local"], source=Path(__file__).read_text(), timeout=120)
+        data = json.loads(reply)
+        names = data["projects"]
+        if isinstance(names, list) and names and all(
+                isinstance(n, str) and n and n == slug(n) for n in names):
+            return {"complete": data["complete"] is True, "projects": names}
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        pass
+    return {"complete": False, "projects": []}
+
+
+def github():
+    active, archived = set(), set()
+    try:
+        rows = run(["gh", "api", "--hostname", "github.com", "--method", "GET",
+                    "--paginate", "user/repos?per_page=100", "--jq", ".[] | [.name,.archived] | @tsv"])
+        for row in rows.splitlines():
+            name, flag = row.split("\t")
+            if flag not in ("true", "false") or not slug(name):
+                raise ValueError("Invalid repository metadata")
+            (archived if flag == "true" else active).add(slug(name))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"complete": False, "active": [], "archived": []}
+    return {"complete": bool(active or archived), "active": sorted(active), "archived": sorted(archived)}
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--local"]:
+        print(json.dumps(local(Path.home())))
+    elif not sys.argv[1:]:
+        print(json.dumps({"hosts": [{"name": "mbpro", **local(Path.home())},
+                                    {"name": "mini", **mini()}], "github": github()}))
+    else:
+        sys.exit("Usage: housekeeping-inventory.py [--local]")

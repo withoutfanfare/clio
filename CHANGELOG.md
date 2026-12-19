@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- [Memory health](docs/guides/housekeeping.md) previews duplicates, retired
+  projects, outdated workflows, conflicting claims and stale follow-ups.
+  The desktop shows the evidence. Scheduled scans use no paid models and
+  leave memories unchanged.
+
 ### Changed
 
 **Memory quality and recovery (2026-12-18)**
