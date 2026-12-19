@@ -892,6 +892,16 @@ mod comparison_tests {
         .unwrap()
     }
 
+    fn set_proposal_order(conn: &Connection) {
+        // Variable precision timestamps from a fast loop can sort out of
+        // insertion order. Give the fixture a fixed, strictly increasing clock.
+        conn.execute(
+            "UPDATE review_queue SET created_at = printf('2026-01-01T00:00:00.%06dZ', rowid)",
+            [],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn page_contains_the_whole_oldest_group_including_edited_evidence() {
         let (conn, old) = setup();
@@ -902,6 +912,7 @@ mod comparison_tests {
         )
         .unwrap();
         let last = queue(&conn, &old, "Poll every 5 minutes on the server.", "b");
+        set_proposal_order(&conn);
         edit_review(
             &conn,
             &last.id,
@@ -944,6 +955,7 @@ mod comparison_tests {
                 .unwrap();
             }
         }
+        set_proposal_order(&conn);
         assert!(list_groups_page(&conn, 2, Some(0), 0).is_err());
         let mut seen = Vec::new();
         let mut offset = 0;

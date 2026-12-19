@@ -232,6 +232,7 @@ Each memory has these fields:
 - "importance": integer 1 to 5. Use 3 for normal knowledge, 4 for important decisions or hard-won facts, 5 for critical invariants and risks, 1 or 2 for minor details
 - "confidence": float 0 to 1 for how certain you are this is worth keeping
 - "lifetime": "durable", except for completion evidence below
+- "attention": required on every "task". Put the follow-up fields below inside this nested JSON object.
 
 OPEN LOOPS AND FOLLOW-UPS
 Keep an outstanding obligation as its own "task" memory with an "attention" object. Do not create follow-ups for steps already completed or work already tracked by an external identifier.
@@ -240,7 +241,11 @@ Keep an outstanding obligation as its own "task" memory with an "attention" obje
 - "due_at" / "remind_at": ISO-8601 UTC timestamps only for a stated time
 - "trigger": "project-session" when requested for the next working session in this project
 - "waiting_on" and "completion_condition": what blocks it and what proves it done, if stated
-If the digest explicitly confirms a known open loop was completed AND gives its stable Clio memory ID or external reference, return a "note" with "resolves": "<identifier>", "lifetime": "status" and the completion evidence. Never guess an identifier or open a new task for completed work."#;
+If the digest explicitly confirms a known open loop was completed AND gives its stable Clio memory ID or external reference, return a "note" with "resolves": "<identifier>", "lifetime": "status" and the completion evidence. Never guess an identifier or open a new task for completed work.
+
+FINAL CHECK
+- A session that implements a requested fix, passes checks, merges a PR and deploys it returns {"memories":[]}. Omit both the implementation details visible in the diff and the release outcome, even if they can be phrased as facts. A PR number alone does not identify a known Clio follow-up.
+- A new policy plus a request to be reminded is TWO items. Keep the policy as a decision. For "remind me next session to contact the supplier", the separate task must contain "attention":{"explicitness":"explicit","owner":"user","trigger":"project-session"}. Preserve the requested action in its content. A task title or a top-level explicitness field cannot schedule a reminder."#;
 
 // ---------------------------------------------------------------------------
 // Classify
