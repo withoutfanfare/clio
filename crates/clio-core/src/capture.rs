@@ -462,6 +462,38 @@ fn distillation_evidence(text: &str) -> String {
         .collect()
 }
 
+/// A proposal followed by agreement merits closer reading. It does not
+/// establish that the user adopted it, or grant permission to act on it.
+#[cfg(feature = "capture")]
+fn has_proposal_reply(text: &str) -> bool {
+    let mut proposal = false;
+    for turn in text.split("\n## ") {
+        let Some((role, body)) = turn.split_once('\n') else {
+            continue;
+        };
+        match role.trim_start_matches("## ").trim() {
+            "Assistant" => {
+                let body = body.to_ascii_lowercase();
+                proposal = ["i propose", "i recommend", "i suggest", "we could"]
+                    .iter()
+                    .any(|phrase| body.contains(phrase));
+            }
+            "User" if proposal => {
+                let reply = body.trim_start().to_ascii_lowercase();
+                if ["agreed", "i agree", "let's go with", "yes, let's"]
+                    .iter()
+                    .any(|phrase| reply.starts_with(phrase))
+                {
+                    return true;
+                }
+                proposal = false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Distil text and also report how many knowledge items the model returned
 /// before the cap trimmed them. The capture benchmark needs that figure: the
 /// capped list can never exceed the ceiling, so it cannot show whether the
@@ -472,7 +504,19 @@ pub fn distill_measured(
     config: &CaptureConfig,
 ) -> Result<(Vec<DistilledMemory>, CaptureUsage, DistillationCounts)> {
     let evidence = distillation_evidence(text);
-    let response = chat_with_usage(DISTILLATION_SYSTEM_PROMPT, &evidence, config, true)?;
+    let focused;
+    let prompt = if has_proposal_reply(&evidence) {
+        focused = format!(
+            "{DISTILLATION_SYSTEM_PROMPT}\n\nCheck the user's reply to the proposed approach. \
+             If the user agreed to a new design, include a decision now, with its rationale and \
+             constraints. Implementation can wait. Exclude mere acknowledgements, requests to \
+             execute routine work, and plans still under discussion."
+        );
+        focused.as_str()
+    } else {
+        DISTILLATION_SYSTEM_PROMPT
+    };
+    let response = chat_with_usage(prompt, &evidence, config, true)?;
     let memories = parse_uncapped(&response.content)?;
     let returned = DistillationCounts {
         knowledge: memories.iter().filter(|m| m.kind != "receipt").count(),
@@ -2329,6 +2373,16 @@ mod tests {
         let memories = parse_distillation(&format!("[{}]", items.join(","))).unwrap();
         assert_eq!(memories.len(), 5);
         assert!(memories.iter().all(|m| m.attention.is_some()));
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn only_a_user_reply_to_a_proposal_prompts_a_decision_check() {
+        let proposal = "## Assistant\nI recommend a separate worker.";
+        assert!(has_proposal_reply(&format!("{proposal}\n## User\nAgreed. We'll implement later.")));
+        assert!(!has_proposal_reply(&format!("{proposal}\n## Tool output\nAgreed.")));
+        assert!(!has_proposal_reply(&format!("{proposal}\n## User\nNo.\n## User\nAgreed.")));
+        assert!(!has_proposal_reply("## Assistant\nFinished.\n## User\nAgreed."));
     }
 
     #[cfg(feature = "capture")]
