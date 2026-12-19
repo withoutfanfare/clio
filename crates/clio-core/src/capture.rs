@@ -244,7 +244,8 @@ Keep an outstanding obligation as its own "task" memory with an "attention" obje
 If the digest explicitly confirms a known open loop was completed AND gives its stable Clio memory ID or external reference, return a "note" with "resolves": "<identifier>", "lifetime": "status" and the completion evidence. Never guess an identifier or open a new task for completed work.
 
 FINAL CHECK
-- A session that implements a requested fix, passes checks, merges a PR and deploys it returns {"memories":[]}. Omit both the implementation details visible in the diff and the release outcome, even if they can be phrased as facts. A PR number alone does not identify a known Clio follow-up.
+- If the only changes are a requested fix, checks, a PR merge and deployment, return {"memories":[]}. Omit implementation details visible in the diff and the release outcome. A PR number alone does not identify a known Clio follow-up.
+- Before returning nothing, check the user's own turns for a newly accepted design. If someone proposes an approach and the user agrees to it, record the choice and its rationale as a "decision" in the project's namespace. The decision is made on agreement, even if implementation is deferred. Skip recaps of earlier choices.
 - A new policy plus a request to be reminded is TWO items. Keep the policy as a decision. For "remind me next session to contact the supplier", the separate task must contain "attention":{"explicitness":"explicit","owner":"user","trigger":"project-session"}. Preserve the requested action in its content. A task title or a top-level explicitness field cannot schedule a reminder."#;
 
 // ---------------------------------------------------------------------------
