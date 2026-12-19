@@ -1824,7 +1824,8 @@ with current knowledge.
 ### Defaults
 
 - `action`: required (`list` | `groups` | `same` | `supersede` | `approve` | `reject` | `edit`)
-- `limit`: `20` (items for `list`, complete groups for `groups`)
+- `limit`: `20` (items for `list`, groups for `groups`)
+- `proposal_limit` and `proposal_offset` (groups only) default to all proposals and zero respectively.
 - `response_format`: `markdown` (`list` or `groups`)
 - `include_status_scope`: `false` (JSON list only)
 
@@ -1832,7 +1833,8 @@ with current knowledge.
 
 - `list`: returns items with `status IN ('pending', 'edited')`, ordered by `created_at ASC, id ASC`; edited captures remain visible until approved or rejected
 - JSON lists normally return an array. With `include_status_scope: true`, the response is `{ "items": [...], "includes_edited": true }`.
-- `groups` returns complete groups, oldest first. Each JSON group contains `current` and `items`. Each item has its review fields plus `reason` (`possible_update` or `possible_conflict`) and `revision`. Without a valid comparison, `current`, `reason` and `revision` are null.
+- `groups` returns complete groups by default, oldest first. Each JSON group contains `current` and `items`. Each item has its review fields plus `reason` (`possible_update` or `possible_conflict`) and `revision`. Without a valid comparison, `current`, `reason` and `revision` are null.
+- To page through large groups, set a positive `proposal_limit`. Match pages by `group_id`. Groups with more evidence include `next_offset`. Pass that value as `proposal_offset` to advance within each group. Start again at zero after a review decision.
 - `same` records a sighting of the current memory. `supersede` stores a replacement linked to the old version. Each approves only the selected proposal and returns the resulting memory as JSON.
 - `approve`: creates a memory from the suggested fields via
   `repository::remember()`, preserving `source_route` as `source`, plus

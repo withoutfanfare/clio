@@ -96,8 +96,7 @@ pub(crate) fn annotate<'a>(
     let ids: Vec<_> = page.iter().map(|m| &m.id).collect();
     let mut stmt = conn.prepare_cached(
         "SELECT wanted.key,
-           (SELECT from_memory_id FROM memory_links WHERE to_memory_id = m.id
-             AND relationship = 'supersedes' ORDER BY created_at DESC, from_memory_id LIMIT 1),
+           CASE WHEN COUNT(s.from_memory_id) = 1 THEN MIN(s.from_memory_id) END,
            EXISTS (SELECT 1 FROM memory_links l JOIN memories other
              ON other.id = CASE WHEN l.from_memory_id = m.id THEN l.to_memory_id ELSE l.from_memory_id END
              WHERE (l.from_memory_id = m.id OR l.to_memory_id = m.id) AND l.relationship = 'contradicts'
@@ -109,8 +108,11 @@ pub(crate) fn annotate<'a>(
             FROM memory_events e WHERE e.memory_id = m.id AND e.event_type = 'feedback'
               AND e.created_at >= m.updated_at
               AND COALESCE(json_extract(e.metadata_json,'$.memory_updated_at'),m.updated_at) = m.updated_at),
-           m.valid_until IS NOT NULL AND datetime(m.valid_until) <= datetime('now')
-         FROM json_each(?1) wanted JOIN memories m ON m.id = wanted.value",
+           m.valid_until IS NOT NULL AND datetime(m.valid_until) <= datetime('now'),
+           COUNT(s.from_memory_id) > 0
+         FROM json_each(?1) wanted JOIN memories m ON m.id = wanted.value
+         LEFT JOIN memory_links s ON s.to_memory_id = m.id AND s.relationship = 'supersedes'
+         GROUP BY wanted.key",
     )?;
     let mut rows = stmt.query([serde_json::to_string(&ids)?])?;
     while let Some(row) = rows.next()? {
@@ -119,7 +121,7 @@ pub(crate) fn annotate<'a>(
         let verdict = row.get::<_, Option<i32>>(3)?;
         m.knowledge_state = if m.archived_at.is_some() {
             KnowledgeState::Archived
-        } else if m.superseded_by.is_some() {
+        } else if row.get::<_, bool>(5)? {
             KnowledgeState::Superseded
         } else if verdict == Some(3) || row.get::<_, bool>(2)? {
             KnowledgeState::Disputed

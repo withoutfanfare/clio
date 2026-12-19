@@ -622,9 +622,17 @@ struct InboxParams {
     #[serde(default, alias = "id")]
     review_id: Option<String>,
 
-    /// Max pending items (list) or complete groups (groups).
+    /// Max pending items (list) or groups (groups).
     #[serde(default = "default_inbox_limit")]
     limit: u32,
+
+    /// Optional number of proposals to return per group. Omit for complete groups.
+    #[serde(default)]
+    proposal_limit: Option<u32>,
+
+    /// Number of proposals to skip in each group.
+    #[serde(default)]
+    proposal_offset: u32,
 
     /// Format: markdown|json (list or groups).
     #[serde(default = "default_response_format")]
@@ -3223,8 +3231,13 @@ impl ClioServer {
             let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
             match action.as_str() {
                 "groups" => {
-                    let groups = clio_core::review::list_groups(&conn, limit)
-                        .map_err(|e| format_clio_error(&e))?;
+                    let groups = clio_core::review::list_groups_page(
+                        &conn,
+                        limit,
+                        params.proposal_limit,
+                        params.proposal_offset,
+                    )
+                    .map_err(|e| format_clio_error(&e))?;
                     if params.response_format != "markdown" {
                         return serde_json::to_string(&groups)
                             .map_err(|e| format!("Serialisation error: {e}"));
@@ -3232,6 +3245,9 @@ impl ClioServer {
                     let mut md = format!("**{} review groups**\n", groups.len());
                     for group in groups {
                         md.push_str(&format!("\n### {} capture(s)\n", group.items.len()));
+                        if let Some(next) = group.next_offset {
+                            md.push_str(&format!("More captures at proposal_offset `{next}`\n"));
+                        }
                         if let Some(target) = group.current {
                             md.push_str(&format!("Current memory `{}`\n\n> {}\n", target.id,
                                 target.content.replace('\n', "\n> ")));

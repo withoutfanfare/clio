@@ -154,7 +154,7 @@ Neither this field nor the optional `superseded_by` requires a database column.
 | State | Evidence |
 |---|---|
 | `archived` | The memory has an archive date. |
-| `superseded` | An incoming `supersedes` link identifies its direct replacement in `superseded_by`. |
+| `superseded` | At least one incoming `supersedes` link exists. Only a unique direct replacement is identified in `superseded_by`. |
 | `disputed` | A `wrong` verdict applies to this revision, or a `contradicts` link connects it to another live, unexpired, unsuperseded memory. |
 | `needs_verification` | A `stale` verdict applies, the record has expired or its consolidated summary is out of date. |
 | `current` | None of the above apply. |

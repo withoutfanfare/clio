@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 
 
 CHECK = Path(__file__).resolve().with_name("clio-healthcheck.sh")
+CLI = Path(os.environ.get("CLIO_BIN", CHECK.parents[1] / "target/debug/clio")).resolve()
 
 
 class TestRecovery(unittest.TestCase):
@@ -28,6 +30,7 @@ class TestRecovery(unittest.TestCase):
         self.env = dict(
             HOME=str(self.root), PATH=os.environ["PATH"], TMPDIR=str(self.root),
             RCLONE_CONFIG=str(config), CLIO_DB_PATH=str(self.source),
+            CLIO_SCRATCH_DEVICE=str(self.root.stat().st_dev), CLIO_RECOVERY_LOCAL_TEST="1",
             CLIO_CAPTURE_SPOOL=str(self.spool), CLIO_BACKUP_REMOTE="fixture:vault",
             CLIO_BACKUP_KEEP="2", CLIO_BACKUP_IDENTITY=str(self.identity),
         )
@@ -49,16 +52,30 @@ class TestRecovery(unittest.TestCase):
             ["age-keygen", "-y", self.identity], text=True, env=self.env).strip()
         self.invoke("--backup", False)
         self.assertFalse(self.source.exists())
+        incomplete = self.root / "incomplete.db"
+        with sqlite3.connect(incomplete) as broken:
+            broken.execute("CREATE TABLE schema_migrations(version TEXT)")
+            broken.execute("INSERT INTO schema_migrations VALUES ('test')")
+            broken.execute("CREATE TABLE memories(id TEXT)")
+            broken.execute("INSERT INTO memories VALUES ('private fixture')")
+        broken.close()
+        self.invoke("--backup", False, CLIO_DB_PATH=str(incomplete))
+        self.assertFalse(self.remote.exists())
+        (self.root / "clio-settings.json").write_text(json.dumps({
+            "auto_embed": False, "embeddings": {"provider": "disabled"}, "remote": None,
+        }))
+        subprocess.run([CLI, "--local", "--db-path", self.source, "init"], cwd=self.root,
+                       env=self.env, capture_output=True, check=True)
         db = sqlite3.connect(self.source)
         self.addCleanup(db.close)
         db.execute("PRAGMA journal_mode=WAL")
-        db.execute("CREATE TABLE schema_migrations(version TEXT)")
-        db.execute("INSERT INTO schema_migrations VALUES ('test')")
-        db.execute("CREATE TABLE memories(id TEXT)")
         db.commit()
         self.invoke("--backup", False)  # empty store
-        db.execute("INSERT INTO memories VALUES ('private fixture')")
+        db.execute("INSERT INTO memories(id, content, created_at, updated_at) "
+                   "VALUES ('private fixture', 'clio fixture', datetime('now'), datetime('now'))")
         db.commit()
+        self.invoke("--backup", False, CLIO_SCRATCH_DEVICE="-1")
+        self.invoke("--backup", False, CLIO_RECOVERY_LOCAL_TEST="0")
         self.invoke("--backup", False, CLIO_BACKUP_REMOTE=str(self.root))
         self.invoke("--backup", False, TMPDIR=str(self.root / "disconnected"))
         self.invoke("--backup", False, TMPDIR=".")
@@ -82,6 +99,7 @@ class TestRecovery(unittest.TestCase):
         newest = max(self.remote.glob("clio-*.db.age"))
         original = newest.read_bytes()
         newest.write_bytes(b"bad data")
+        self.invoke("--check-backup", False)
         self.invoke("--rotate-backups", False)
         self.assertTrue(old.exists())
         newest.write_bytes(original)
@@ -94,6 +112,50 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(2, len(list(self.remote.glob("clio-*.db.age"))))
         self.assertEqual("keep", unrelated.read_text())
         self.assertEqual(("private fixture",), db.execute("SELECT id FROM memories").fetchone())
+
+    @unittest.skipUnless(sys.platform == "darwin", "Mac recovery host")
+    def test_pull_from_atlas_validates_before_publication(self):
+        subprocess.run(["age-keygen", "-o", self.identity], check=True, capture_output=True, env=self.env)
+        recipient = subprocess.check_output(["age-keygen", "-y", self.identity],
+                                            text=True, env=self.env).strip()
+        live = self.root / ".local/share/clio/memory.db"
+        live.parent.mkdir(parents=True)
+        (live.parent / "clio-settings.json").write_text(json.dumps({
+            "auto_embed": False, "embeddings": {"provider": "disabled"}, "remote": None,
+        }))
+        subprocess.run([CLI, "--local", "--db-path", live, "remember", "--content", "private fixture"],
+                       cwd=self.root, env=self.env, check=True, capture_output=True)
+        ssh = self.root / "ssh"
+        ssh.write_text("#!/bin/sh\nprintf 'partial transmission'\n")
+        ssh.chmod(0o700)
+        self.env.update(CLIO_PULL_ATLAS="1", CLIO_RECOVERY_LOCAL_TEST="0",
+                        PATH=str(self.root) + os.pathsep + self.env["PATH"],
+                        CLIO_BACKUP_RECIPIENT=recipient)
+        self.invoke("--backup", False)
+        self.assertFalse(self.remote.exists())
+        ssh.write_text(f"""#!/bin/sh
+exec "{sys.executable}" -c 'import runpy,sys
+runpy.run_path(sys.argv[1])["stream_backup"](sys.argv[-1])' "{CHECK.with_name("clio-recovery.py")}" "$@"
+""")
+        self.invoke("--backup")
+        self.invoke("--check-backup")
+        self.invoke("--drill")
+
+    def test_termination_unwinds_plaintext_scratch(self):
+        script = CHECK.with_name("clio-recovery.py")
+        code = """
+import os, runpy, signal, sys
+module = runpy.run_path(sys.argv[1])
+signal.signal(signal.SIGTERM, module['terminate'])
+def stop(remote, work):
+    (work / 'memory.db').write_bytes(b'fixture')
+    os.kill(os.getpid(), signal.SIGTERM)
+module['main'].__globals__['backup'] = stop
+module['main']('--backup')
+"""
+        result = subprocess.run([sys.executable, "-c", code, script], cwd=self.root, env=self.env)
+        self.assertEqual(result.returncode, 143)
+        self.assertFalse(list(self.root.glob("clio-recovery-*")))
 
     def test_spool_health_without_a_session(self):
         self.invoke("--check-spool", False)

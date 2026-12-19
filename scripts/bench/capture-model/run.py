@@ -110,12 +110,16 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
         if knowledge:
             fails.append(f"routine session produced {len(knowledge)} knowledge item(s)")
     elif case_id.startswith("12"):
-        if not any("alphabet" in m.get("content", "").lower()
-                   and m.get("kind") in ("decision", "fact", "constraint") for m in knowledge):
+        rules = {i for i, m in enumerate(knowledge) if "alphabet" in m.get("content", "").lower()
+                 and m.get("kind") in ("decision", "fact", "constraint")}
+        reminders = {i for i, m in enumerate(knowledge) if "check" in m.get("content", "").lower()
+                     and (m.get("attention") or {}).get("explicitness") == "explicit"}
+        if not rules:
             fails.append("missed the change to the ordering rule")
-        if not any((m.get("attention") or {}).get("explicitness") == "explicit"
-                   and "check" in m.get("content", "").lower() for m in knowledge):
+        if not reminders:
             fails.append("missed the explicit reminder")
+        elif rules and len(rules | reminders) < 2:
+            fails.append("combined the rule and reminder into one item")
         if len(knowledge) != 2:
             fails.append("expected the changed rule and the reminder only")
     elif case_id.startswith("08"):

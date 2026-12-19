@@ -1,7 +1,7 @@
 //! Capture pipeline: accept raw unstructured text, classify it using an
 //! OpenAI-compatible LLM, and store the result as a structured memory.
 
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::error::{ClioError, Result};
 use crate::models::{Memory, RememberInput};
@@ -610,8 +610,20 @@ fn parse_uncapped(raw: &str) -> Result<Vec<DistilledMemory>> {
                 if !value.is_object() {
                     return None;
                 }
-                let mut parsed: DistilledAttention =
-                    serde_json::from_value(value.clone()).unwrap_or_default();
+                let mut parsed: DistilledAttention = serde_json::from_value(value.clone()).ok()?;
+                // A defaulted suggestion alone does not establish a follow-up.
+                let fields = [
+                    value["explicitness"].as_str(),
+                    parsed.owner.as_deref(),
+                    parsed.due_at.as_deref(),
+                    parsed.remind_at.as_deref(),
+                    parsed.trigger.as_deref(),
+                    parsed.waiting_on.as_deref(),
+                    parsed.completion_condition.as_deref(),
+                ];
+                if !fields.into_iter().flatten().any(|s| !s.trim().is_empty()) {
+                    return None;
+                }
                 // Anything not clearly explicit stays a reviewable suggestion.
                 if parsed.explicitness != "explicit" {
                     parsed.explicitness = "suggested".into();
@@ -1208,27 +1220,33 @@ fn changed_limit(
     {
         return Ok(None);
     }
-    let found = crate::repository::recall(
-        conn,
-        &crate::models::RecallQuery {
-            query: Some(topic[..5].join(" ")),
-            namespace: Some(namespace.to_string()),
-            kind: Some(kind.to_string()),
-            exclude_expired: true,
-            skip_access_tracking: true,
-            ..Default::default()
-        },
-    )?;
-    if found.total > found.count {
-        return Ok(None);
+    let mut query = crate::models::RecallQuery {
+        query: Some(topic[..5].join(" ")),
+        namespace: Some(namespace.to_string()),
+        kind: Some(kind.to_string()),
+        exclude_expired: true,
+        skip_access_tracking: true,
+        ..Default::default()
+    };
+    let mut candidate = None;
+    loop {
+        let found = crate::repository::recall(conn, &query)?;
+        for m in found.items.into_iter().map(|item| item.memory) {
+            if m.namespace == namespace
+                && words(&m.content) == topic
+                && review_reason(&m.content, content) == "possible_conflict"
+            {
+                if candidate.is_some() {
+                    return Ok(None);
+                }
+                candidate = Some(m.id);
+            }
+        }
+        query.offset += found.count;
+        if found.count == 0 || query.offset >= found.total {
+            return Ok(candidate);
+        }
     }
-    let mut matches = found.items.into_iter().map(|i| i.memory).filter(|m| {
-        m.namespace == namespace
-            && words(&m.content) == topic
-            && review_reason(&m.content, content) == "possible_conflict"
-    });
-    let first = matches.next();
-    Ok(first.filter(|_| matches.next().is_none()).map(|m| m.id))
 }
 
 fn mark_comparison(metadata: &mut serde_json::Value, existing: &Memory, content: &str) {
@@ -1343,9 +1361,18 @@ pub(crate) fn store_or_queue(
     // numbers can all change the meaning of a rule.
     if classification.kind != "receipt" {
         if metadata.get("attention").is_none() && metadata.get("resolves").is_none() {
+            // Keep the approved revision stable until its sighting is written.
+            // Checkpoints already hold the write transaction.
+            let tx = conn
+                .is_autocommit()
+                .then(|| Transaction::new_unchecked(conn, TransactionBehavior::Immediate))
+                .transpose()?;
             if let Some(id) = confirmed_variant(conn, namespace, &classification.kind, content)? {
                 let memory = crate::repository::get_raw(conn, &id)?;
                 crate::occurrences::record_occurrence(conn, &id, Some(source), source_ref, None)?;
+                if let Some(tx) = tx {
+                    tx.commit()?;
+                }
                 return Ok(CaptureResult::Stored(memory));
             }
         }
@@ -1489,7 +1516,9 @@ mod tests {
 
     #[test]
     fn only_human_confirmed_wording_matches_the_reviewed_revision() {
-        let conn = crate::db::open_in_memory().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("test.db");
+        let conn = crate::db::open(&path).unwrap();
         let settings = crate::settings::Settings::default();
         let save = |content: &str, source_ref: &str| {
             store_or_queue(
@@ -1529,12 +1558,30 @@ mod tests {
         };
         assert_eq!(conflict.metadata["review_reason"], "possible_conflict");
 
-        conn.execute(
-            "UPDATE memories SET updated_at = '2024-01-01' WHERE id = ?1",
-            [&first.id],
-        )
+        // Let the editor commit exactly when the next capture first asks
+        // for a write lock. Its uncommitted revision is invisible to readers.
+        thread_local! {
+            static EDIT: std::cell::Cell<Option<rusqlite::Connection>> = const { std::cell::Cell::new(None) };
+        }
+        let editor = crate::db::open(&path).unwrap();
+        editor.execute_batch("BEGIN IMMEDIATE").unwrap();
+        editor
+            .execute(
+                "UPDATE memories SET updated_at = '2024-01-01' WHERE id = ?1",
+                [&first.id],
+            )
+            .unwrap();
+        EDIT.set(Some(editor));
+        conn.busy_handler(Some(|_| {
+            EDIT.take()
+                .is_some_and(|editor| editor.execute_batch("COMMIT").is_ok())
+        }))
         .unwrap();
         assert!(matches!(save(variant, "e@1-0"), CaptureResult::Queued(_)));
+        assert_eq!(
+            crate::occurrences::count_occurrences(&conn, &first.id).unwrap(),
+            3
+        );
     }
 
     #[test]
@@ -1558,6 +1605,23 @@ mod tests {
         let CaptureResult::Stored(first) = save("project:demo", 30) else {
             panic!("missing initial limit");
         };
+        // More than one recall page shares the opening words, but only the
+        // original limit has the same whole sentence apart from the number.
+        for suffix in 'a'..='l' {
+            let outcome = store_or_queue(
+                &conn,
+                &format!("Royal Mail rejects batches over the weight of crate {suffix}."),
+                &fact(&format!("Weight rule {suffix}")),
+                "project:demo",
+                "capture",
+                None,
+                &serde_json::json!({}),
+                &settings,
+                false,
+            )
+            .unwrap();
+            assert!(matches!(outcome, CaptureResult::Stored(_)));
+        }
         let CaptureResult::Queued(proposal) = save("project:demo", 20) else {
             panic!("a changed limit must be reviewed");
         };
@@ -1570,6 +1634,27 @@ mod tests {
         let current = crate::repository::get_raw(&conn, &first.id).unwrap();
         assert_eq!(current.content, first.content);
         assert_eq!(current.access_count, 0);
+    }
+
+    #[test]
+    fn empty_or_malformed_attention_cannot_displace_knowledge() {
+        for attention in [r#"{}"#, r#"{"explicitness":[]}"#, r#"{"owner":" "}"#] {
+            let parsed = parse_distillation(&format!(
+                r#"[
+                {{"title":"Session summary","content":"Updated","lifetime":"status",
+                  "attention":{attention},"importance":5}},
+                {{"content":"first"}}, {{"content":"second"}}, {{"content":"third"}}
+            ]"#
+            ))
+            .unwrap();
+            assert_eq!(
+                parsed
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>(),
+                ["first", "second", "third"]
+            );
+        }
     }
 
     #[test]

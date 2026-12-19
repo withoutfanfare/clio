@@ -142,6 +142,8 @@ export interface ReviewItem {
 
 export interface ReviewGroup {
   current: Pick<Memory, "id" | "title" | "content" | "updated_at"> | null;
+  group_id?: string;
+  next_offset?: number;
   items: (ReviewItem & {
     revision?: string | null;
     reason?: "possible_update" | "possible_conflict" | null;

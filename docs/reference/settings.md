@@ -71,8 +71,8 @@ One distillation retains up to three knowledge items. Explicit commitments
 can extend the total to five (`capture::MAX_KNOWLEDGE_ATOMS`). A session has a
 budget of five new knowledge items across checkpoints, including pending and
 edited proposals (`checkpoint::SESSION_KNOWLEDGE_BUDGET`). Repeat sightings,
-explicit commitments and evidence for a known open or snoozed follow-up do
-not use this budget. Completion evidence marked as status expires after
+explicit commitments and the first piece of evidence per known open or
+snoozed follow-up in a session do not use this budget. Completion evidence marked as status expires after
 30 days. A person still decides whether to close the follow-up.
 
 An exact repeat records a sighting. A wording variant explicitly confirmed

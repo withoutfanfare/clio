@@ -27,6 +27,9 @@ class CeilingTests(unittest.TestCase):
         self.assertTrue(judge("11", [rule]))
         self.assertTrue(judge("12", [rule]))
         self.assertEqual(judge("12", [rule, check]), [])
+        merged = {**rule, "content": "Sort alphabetically and check with the team.",
+                  "attention": check["attention"]}
+        self.assertTrue(judge("12", [merged, {"kind": "fact", "content": "Team totals changed."}]))
 
 
 if __name__ == "__main__":

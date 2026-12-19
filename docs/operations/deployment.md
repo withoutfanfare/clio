@@ -566,16 +566,37 @@ only the variables for that host.
 | `CLIO_BACKUP_IDENTITY` | Recovery host | Absolute path to the matching private identity |
 | `CLIO_BACKUP_KEEP` | Recovery host | Generations to retain when rotating, for example 30. Minimum 2 |
 | `TMPDIR` | Both | Private encrypted local storage with room for three database copies |
+| `CLIO_SCRATCH_DEVICE` | Both | Device number recorded while the encrypted volume is mounted |
+
+Record the number once with `python3 -c 'import os; print(os.stat(os.environ["TMPDIR"]).st_dev)'`.
+If the device changes after a restart, verify the mount before updating the
+recorded value. Do not calculate it inside the scheduled job. Recovery rejects
+a named local rclone backend. Only isolated tests may set `CLIO_RECOVERY_LOCAL_TEST=1`.
+
+For a Mac that can reach Atlas over SSH, set `CLIO_PULL_ATLAS=1` on the
+Mac instead of granting Atlas access to the destination. Install the helper
+under `~/.local/bin` on Atlas with Python 3.11 or newer, SQLite serialisation
+and age. The Mac pins the existing SSH host key and supplies the public
+recipient. Atlas takes a SQLite online copy in memory, validates it and pipes
+the encrypted bytes to the Mac. The private key stays on the Mac. This mode
+requires a Mac with a named local rclone backend on a separate encrypted
+volume. Set the working directory to a private directory on that volume
+and use a relative destination such as `vault:generations`. Set both the
+recipient and identity on the Mac. It verifies decryption before publishing
+each generation. Schedule all four jobs there, with no backup cron on Atlas.
+Use a separate offline copy of the identity for disaster recovery.
 
 Run the jobs manually before scheduling. Source the corresponding environment
 file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
 
 - `--backup` takes a read-only SQLite online backup, checks the independent
-  file for integrity, references, migrations and non-empty memories, encrypts
+  file for integrity, references, the supported schema through migration 018,
+  live memories and working inbox, tag, link, attention, checkpoint and search queries, encrypts
   it, uploads just the ciphertext and checks the downloaded bytes against
   the original ciphertext digest. Settings, credentials and hooks stay out
   of the copy. Provision those separately for recovery.
-- `--check-backup` checks the remote listing from outside Atlas. Missing
+- `--check-backup` downloads and checks the newest ciphertext against its
+  SHA-256 digest from outside Atlas. Missing or corrupt
   generations, a newest snapshot older than 36 hours or a timestamp more than
   five minutes ahead all fail. Only the drill proves that a copy decrypts.
 - `--drill` downloads the latest fresh generation, verifies the ciphertext
@@ -602,7 +623,9 @@ to its existing crontab. Retain local job output for diagnostics.
 
 ### Mac capture monitors
 
-On each Mac, configure the alert file and install the pair above. The
+On each Mac, configure the alert file and install the pair above.
+To use local notifications without a webhook, set `CLIO_MAC_NOTIFICATIONS=1`
+in the alert file. Notification visibility depends on macOS permissions. The
 LaunchAgent checks every 15 minutes while logged in, independently of chat
 sessions. It reads the local capture spool without retrying or editing jobs.
 It flags a missing queue, dead letters, expired 30-minute processing leases,

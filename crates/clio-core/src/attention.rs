@@ -211,7 +211,7 @@ pub fn create_attention(conn: &Connection, input: &AttentionInput) -> Result<Att
         // The memory must exist and provides the namespace. Untracked read:
         // opening attention is not a recall.
         let memory = crate::repository::get_raw(conn, &input.memory_id)?;
-        if memory.superseded_by.is_some() {
+        if crate::knowledge::current_replacement(conn, &memory.id)?.is_some() {
             return Err(ClioError::Conflict(
                 "Use the current replacement before opening a follow-up".into(),
             ));

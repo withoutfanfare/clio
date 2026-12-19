@@ -113,7 +113,50 @@ test('pins beyond the first page resolve by full ID, respect scope and expiry an
   await store.loadRecent(true);
   await store.refreshPins();
   assert.equal(gets, 5);
-  assert.equal(store.pinnedIds.length, 5);
+  assert.deepEqual(store.pinnedIds, ['older', 'elsewhere', 'expired', 'archived']);
+  assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), store.pinnedIds);
+});
+
+test('a pin that disappears on poll is withheld until a new read confirms it, even across an older in-flight refresh', async t => {
+  const pending = [];
+  let records = [row('before')];
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['before']));
+  const store = setup(t, command => {
+    if (command === 'cmd_recent') return page(records);
+    return new Promise(resolve => pending.push(resolve));
+  });
+  await store.loadRecent();
+  pending.shift()(row('before'));
+  await store.refreshPins();
+  assert.equal(store.pinnedItems.length, 1);
+  const older = store.refreshPins(true);
+  records = [row('replacement')];
+  await store.loadRecent(true);
+  assert.deepEqual(store.pinnedItems, []);
+  pending.shift()(row('before'));
+  await older;
+  assert.deepEqual(store.pinnedItems, []);
+  pending.shift()(row('before', { knowledge_state: 'superseded' }));
+  await store.refreshPins();
+  assert.deepEqual(store.pinnedIds, []);
+  assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), []);
+});
+
+test('a superseded pin frees a slot at the limit and a failed lookup keeps its slot', async t => {
+  const ids = Array.from({ length: 25 }, (_, i) => String(i));
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(ids));
+  const store = setup(t, (_command, { memoryId }) => {
+    if (memoryId === '1') throw new Error('offline');
+    return row(memoryId, { knowledge_state: memoryId === '0' ? 'superseded' : 'current' });
+  });
+  await store.refreshPins();
+  assert.equal(store.pinnedCount, 24);
+  assert.ok(store.isPinned('1'));
+  store.togglePin('replacement');
+  assert.equal(store.pinnedCount, 25);
+  assert.ok(store.isPinned('replacement'));
+  assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), [...ids.slice(1), 'replacement']);
+  await store.refreshPins();
 });
 
 test('Archive rejects active entries from an older backend instead of mislabelling them', async t => {

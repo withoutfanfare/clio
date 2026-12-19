@@ -288,3 +288,77 @@ test('recording the same knowledge accepts one sighting and reloads its sibling'
   assert.deepEqual(view.items.value.map(item => item.id), ['other']);
   assert.equal(view.selected.value, null);
 });
+
+test('a failed refresh after replacement withholds every stale sibling comparison until refresh succeeds', async t => {
+  let replaced = false;
+  let offline = true;
+  const calls = [];
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_groups') {
+      if (replaced && offline) throw new Error('offline');
+      return [{
+        current: memory({ id: replaced ? 'new' : 'existing' }),
+        items: [
+          ...(!replaced ? [review({ revision: 'a' })] : []),
+          review({ id: 'other', revision: replaced ? 'fresh' : 'b', metadata: { possible_duplicate_of: 'existing' } }),
+        ],
+      }];
+    }
+    calls.push(command);
+    replaced = true;
+    return memory({ id: 'new' });
+  });
+  await view.resolveItem('supersede');
+  await view.resolveItem('supersede');
+  assert.match(view.loadError.value, /offline/);
+  assert.equal(view.selectItem(view.items.value[0]), true);
+  assert.equal(view.selectedGroup.value.current, null);
+  assert.equal(view.comparison.value, null);
+  assert.ok(!view.selected.value.revision);
+  await view.resolveItem('same');
+  await view.approve();
+  assert.deepEqual(calls, ['cmd_inbox_resolve']);
+  offline = false;
+  await view.load();
+  assert.equal(view.selectedGroup.value.current.id, 'new');
+  assert.equal(view.selected.value.revision, 'fresh');
+});
+
+test('more evidence merges by target, leaves other groups intact and reloads from the start after a decision', async t => {
+  const offsets = [];
+  let resolved = false;
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_resolve') {
+      assert.equal(args.reviewId, 'extra');
+      resolved = true;
+      return memory();
+    }
+    offsets.push(args.proposalOffset);
+    const current = memory({ id: 'target' });
+    if (args.proposalOffset) return [{ group_id: 'target', current, items: [review({ id: 'extra', revision: 'b' })] }];
+    return [review({ id: 'other' }), { group_id: 'target', current, items: [review({ revision: 'a' })], next_offset: resolved ? undefined : 1 }];
+  });
+  assert.equal(view.nextOffset.value, 1);
+  await view.load(view.nextOffset.value);
+  assert.deepEqual(view.items.value.map(item => item.id), ['other', 'review-one', 'extra']);
+  assert.equal(view.groups.value.length, 2);
+  assert.equal(view.nextOffset.value, undefined);
+  assert.equal(view.selectItem(view.items.value[2]), true);
+  await view.resolveItem('same');
+  assert.deepEqual(offsets, [0, 1, 0]);
+  assert.deepEqual(view.items.value.map(item => item.id), ['other', 'review-one']);
+});
+
+test('a changed comparison between pages cannot be presented as current', async t => {
+  const view = await setup(t, (_command, { proposalOffset }) => [{
+    group_id: 'target',
+    current: memory({ id: 'existing', updated_at: proposalOffset ? 'new' : 'old' }),
+    items: [review({ id: String(proposalOffset), revision: 'a' })],
+    next_offset: 1,
+  }]);
+  await view.load(view.nextOffset.value);
+  assert.match(view.loadError.value, /comparison changed/);
+  assert.equal(view.comparison.value, null);
+  assert.equal(view.selectedGroup.value.needsRefresh, true);
+  assert.equal(view.items.value.length, 1);
+});

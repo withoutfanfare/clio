@@ -48,6 +48,14 @@ fi
 
 notify() { # notify <text>
   if [[ -z "${CLIO_SLACK_WEBHOOK:-}" ]]; then
+    if [[ "${CLIO_MAC_NOTIFICATIONS:-0}" == 1 && "$OSTYPE" == darwin* ]]; then
+      /usr/bin/osascript - "$1" <<'APPLESCRIPT'
+on run argv
+  display notification (item 1 of argv) with title "Clio health"
+end run
+APPLESCRIPT
+      return $?
+    fi
     printf 'no webhook configured; would have sent:\n%s\n' "$1" >&2
     return 1
   fi

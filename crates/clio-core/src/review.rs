@@ -41,6 +41,11 @@ pub struct ReviewItem {
 pub struct ReviewGroup {
     pub current: Option<ReviewTarget>,
     pub items: Vec<ReviewProposal>,
+    /// Opaque key for joining pages even if the target is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,33 +185,76 @@ pub fn list_pending(conn: &Connection, limit: u32) -> Result<Vec<ReviewItem>> {
 /// Group the oldest unresolved captures before limiting the display. Preserve
 /// every proposal, including later evidence outside the first page of rows.
 pub fn list_groups(conn: &Connection, limit: u32) -> Result<Vec<ReviewGroup>> {
+    list_groups_page(conn, limit, None, 0)
+}
+
+/// Apply the same proposal window to each of the oldest groups. Walk only
+/// unambiguous chains before grouping. UNION stops cycles and a chain with
+/// no unique terminal keeps its original key for manual review.
+pub fn list_groups_page(
+    conn: &Connection,
+    limit: u32,
+    proposal_limit: Option<u32>,
+    proposal_offset: u32,
+) -> Result<Vec<ReviewGroup>> {
+    if proposal_limit == Some(0) {
+        return Err(ClioError::Validation(
+            "proposal limit must be positive".into(),
+        ));
+    }
+    let end = proposal_limit.map(|size| proposal_offset.saturating_add(size));
     let mut stmt = conn.prepare(
-        "WITH pending AS (
-           SELECT *, CASE WHEN json_type(metadata_json, '$.possible_duplicate_of') = 'text'
-             THEN json_array(suggested_namespace, suggested_kind,
-                             json_extract(metadata_json, '$.possible_duplicate_of'))
-             ELSE id END AS group_id
+        "WITH RECURSIVE candidates AS (
+           SELECT id, created_at, suggested_namespace, suggested_kind,
+             CASE WHEN json_type(metadata_json, '$.possible_duplicate_of') = 'text'
+                  THEN json_extract(metadata_json, '$.possible_duplicate_of') END AS target
            FROM review_queue WHERE status IN ('pending', 'edited')
+         ), chain(original, current_id) AS (
+           SELECT target, target FROM candidates WHERE target IS NOT NULL
+           UNION
+           SELECT c.original, s.from_memory_id FROM chain c JOIN memory_links s
+             ON s.to_memory_id = c.current_id AND s.relationship = 'supersedes'
+           WHERE NOT EXISTS (SELECT 1 FROM memory_links other
+             WHERE other.to_memory_id = c.current_id AND other.relationship = 'supersedes'
+               AND other.from_memory_id != s.from_memory_id)
+         ), terminal AS (
+           SELECT original, current_id FROM chain
+           WHERE NOT EXISTS (SELECT 1 FROM memory_links s
+             WHERE s.to_memory_id = current_id AND s.relationship = 'supersedes')
+         ), pending AS (
+           SELECT id, created_at, CASE WHEN target IS NOT NULL
+             THEN json_array(suggested_namespace, suggested_kind, COALESCE(current_id, target))
+             ELSE id END AS group_id
+           FROM candidates LEFT JOIN terminal ON target = original
          ), oldest AS (
            SELECT group_id, MIN(created_at || id) AS first_seen FROM pending
            GROUP BY group_id ORDER BY first_seen LIMIT ?1
+         ), ranked AS (
+           SELECT id, group_id, first_seen,
+                  ROW_NUMBER() OVER (PARTITION BY group_id ORDER BY created_at, id) AS position,
+                  COUNT(*) OVER (PARTITION BY group_id) AS total
+           FROM pending JOIN oldest USING (group_id)
          )
          SELECT id, content, suggested_namespace, suggested_kind, suggested_title,
                 suggested_summary, suggested_tags, suggested_importance, suggested_confidence,
-                source_route, source_ref, metadata_json, status, created_at, reviewed_at, group_id
-         FROM pending JOIN oldest USING (group_id)
-         ORDER BY first_seen, group_id, created_at, id",
+                source_route, source_ref, metadata_json, status, created_at, reviewed_at, group_id, total
+         FROM ranked JOIN review_queue USING (id)
+         WHERE position > ?2 AND (?3 IS NULL OR position <= ?3)
+         ORDER BY first_seen, group_id, position",
     )?;
     let mut groups: Vec<ReviewGroup> = Vec::new();
     let mut previous = None;
-    let mut rows = stmt.query([limit])?;
+    let mut rows = stmt.query(params![limit, proposal_offset, end])?;
     while let Some(row) = rows.next()? {
         let item = parse_review_row(row_to_review_item(row)?)?;
         let key: String = row.get(15)?;
         if previous.as_ref() != Some(&key) {
+            let total: u32 = row.get(16)?;
             groups.push(ReviewGroup {
                 current: comparison_target(conn, &item)?,
                 items: Vec::new(),
+                group_id: proposal_limit.map(|_| format!("{:x}", Sha256::digest(key.as_bytes()))),
+                next_offset: end.filter(|offset| *offset < total),
             });
             previous = Some(key);
         }
@@ -511,6 +559,7 @@ fn approve(
                 target,
                 &memory.id,
                 item.source_route.as_deref().unwrap_or("review"),
+                &memory.namespace,
             );
         }
         Ok(memory)
@@ -875,7 +924,84 @@ mod comparison_tests {
         assert_eq!(repository::get_raw(&conn, &old.id).unwrap().access_count, 0);
         let encoded = serde_json::to_value(&page).unwrap();
         assert_eq!(encoded[0]["items"][0]["id"], first.id);
+        assert!(encoded[0].get("next_offset").is_none());
+        assert!(encoded[0].get("group_id").is_none());
         serde_json::from_value::<Vec<ReviewGroup>>(encoded).unwrap();
+    }
+
+    #[test]
+    fn bounded_pages_skip_exhausted_groups_without_omitting_evidence() {
+        let (conn, old) = setup();
+        let mut expected = Vec::new();
+        for i in 0..51 {
+            let item = queue(&conn, &old, "Polling proposal", &format!("proposal-{i}"));
+            expected.push(item.id);
+            if i == 0 {
+                queue_for_review(
+                    &conn,
+                    &serde_json::from_value(json!({"content": "unrelated"})).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        assert!(list_groups_page(&conn, 2, Some(0), 0).is_err());
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        loop {
+            let page = list_groups_page(&conn, 2, Some(10), offset).unwrap();
+            assert_eq!(page.len(), if offset == 0 { 2 } else { 1 });
+            assert_eq!(page[0].current.as_ref().unwrap().id, old.id);
+            assert!(page[0].items.len() <= 10);
+            seen.extend(
+                page[0]
+                    .items
+                    .iter()
+                    .map(|proposal| proposal.item.id.clone()),
+            );
+            let Some(next) = page[0].next_offset else {
+                break;
+            };
+            assert_eq!(next, offset + 10);
+            offset = next;
+        }
+        assert_eq!(seen, expected);
+        assert!(list_groups_page(&conn, 2, Some(10), 51).unwrap().is_empty());
+    }
+
+    #[test]
+    fn approval_checks_the_final_evidence_namespace_against_the_open_target() {
+        use crate::attention::{AttentionInput, create_attention};
+        let (conn, target) = setup();
+        let attention = create_attention(
+            &conn,
+            &AttentionInput {
+                memory_id: target.id.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (namespace, valid) in [("project:other", false), ("example", true)] {
+            let input = serde_json::from_value(json!({
+                "content": format!("Work completed in {namespace}"),
+                "suggested_namespace": target.namespace,
+                "metadata": {"resolves": attention.id}
+            }))
+            .unwrap();
+            let item = queue_for_review(&conn, &input).unwrap();
+            edit_review(
+                &conn,
+                &item.id,
+                &serde_json::from_value(json!({"namespace": namespace})).unwrap(),
+            )
+            .unwrap();
+            let approved = approve_review(&conn, &item.id, &Settings::default()).unwrap();
+            assert_eq!(
+                approved.namespace,
+                crate::context::canonical_namespace(namespace)
+            );
+            let key = format!("resolution-candidate:{}:{}", target.id, approved.id);
+            assert_eq!(crate::events::event_exists(&conn, &key).unwrap(), valid);
+        }
     }
 
     #[test]
@@ -924,9 +1050,32 @@ mod comparison_tests {
             old.content
         );
         assert!(matches!(resolve(&second, 1), Err(ClioError::Conflict(_))));
+        let third = queue(&conn, &replacement, "Poll every 20 minutes.", "c");
         let remaining = list_groups(&conn, 1).unwrap();
         assert_eq!(remaining[0].current.as_ref().unwrap().id, replacement.id);
+        assert_eq!(remaining[0].items.len(), 2);
+        assert_eq!(remaining[0].items[0].item.id, second.id);
         assert_eq!(remaining[0].items[0].item.status, "pending");
+        assert_eq!(remaining[0].items[1].item.id, third.id);
+        let updated = resolve_duplicate(
+            &conn,
+            &third.id,
+            "supersede",
+            remaining[0].items[1].revision.as_deref().unwrap(),
+            &Settings::default(),
+        )
+        .unwrap();
+        queue(&conn, &updated, "Poll every 25 minutes.", "d");
+        let page = list_groups(&conn, 1).unwrap();
+        assert_eq!(page[0].current.as_ref().unwrap().id, updated.id);
+        assert_eq!(page[0].items.len(), 2);
+        assert_eq!(page[0].items[0].item.id, second.id);
+        repository::archive(&conn, &updated.id).unwrap();
+        let first = list_groups_page(&conn, 1, Some(1), 0).unwrap();
+        let next = list_groups_page(&conn, 1, Some(1), 1).unwrap();
+        assert!(first[0].current.is_none() && next[0].current.is_none());
+        assert!(first[0].group_id.is_some());
+        assert_eq!(first[0].group_id, next[0].group_id);
     }
 
     #[test]

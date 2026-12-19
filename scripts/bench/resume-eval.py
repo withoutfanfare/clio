@@ -361,6 +361,11 @@ def topic_hash(prompt):
     return hashlib.sha256(" ".join(keywords).encode()).hexdigest()[:16]
 
 
+# Collect from the shorter historical arm. Replay applies each arm's own
+# minimum to the same first prompt and subsequent turns.
+COLLECTION_MIN_CHARS = 12
+
+
 def substantive(prompt, min_chars):
     """prompt_recall.py is_substantive(), with the arm's minimum length."""
     text = prompt.strip()
@@ -410,7 +415,7 @@ def replay_followups(arm, prompt, work, base, seen, topics):
     for turn, later in enumerate(prompt.get("followups", []), 1):
         # Interrupt markers and pasted secrets are skipped here as well as at
         # collection, so turn numbers in follow-ups gathered earlier still match their labels.
-        if not substantive(later, arm.get("min_chars", 12)) or later.startswith(NOT_PROMPTS) \
+        if not substantive(later, arm.get("min_chars", COLLECTION_MIN_CHARS)) or later.startswith(NOT_PROMPTS) \
                 or SECRETISH.search(later) or topic_hash(later) in topics:
             continue
         brief, _, _ = clio_json(base + ["--query", prepare_query(arm, later)] + arm.get("extra_args", []), work, 8)
@@ -1163,8 +1168,7 @@ def cmd_prompts(args):
                         continue
                     content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
                 text = (content or "").strip()
-                # prompt_recall.py is_substantive(): the hook waits for the first prompt that passes.
-                if not substantive(text, 40):
+                if not substantive(text, COLLECTION_MIN_CHARS):
                     continue
                 cwd = entry.get("cwd") or ""
                 if not os.path.isdir(cwd) or os.path.realpath(cwd).startswith(temp_roots):
@@ -1237,6 +1241,7 @@ def cmd_selftest(_args):
     # Whole-session replay: the hook's gates, and later turns labelled under their own key.
     assert topic_hash("verify the release deployment pipeline please") == topic_hash("Please verify the deployment pipeline for the release")
     assert substantive("CLIO-42", 40) and substantive("fusion::search", 40) and not substantive("/open ABC-42", 40)
+    assert substantive("Yes, remove it", COLLECTION_MIN_CHARS)
     assert not substantive("Yes, remove it", 40) and substantive("Yes, remove it", 12) and not substantive("/help me out", 0)
     later = ["/model opus", "<local-command-stdout>x</local-command-stdout>", "token: abcdef123456", "Fix the bug"]
     assert collectable_followups(later) == ["Fix the bug"], collectable_followups(later)

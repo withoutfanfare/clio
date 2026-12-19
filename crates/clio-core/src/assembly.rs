@@ -1116,7 +1116,9 @@ fn eligible_memory(conn: &Connection, memory_id: &str, now: &str) -> Result<Opti
         Err(ClioError::NotFound(_)) => return Ok(None),
         Err(e) => return Err(e),
     };
-    if memory.archived_at.is_some() || memory.superseded_by.is_some() {
+    if memory.archived_at.is_some()
+        || memory.knowledge_state == crate::knowledge::KnowledgeState::Superseded
+    {
         return Ok(None);
     }
     if memory
@@ -1253,9 +1255,11 @@ fn resume_eligible(
     if let Some(text) = &recall_query.query {
         // Never let general praise outrank a named ticket or code symbol.
         if recall_query.scoring.as_ref().is_none_or(|s| s.identifiers_first) {
+            let mut seen = std::collections::HashSet::new();
             let terms: Vec<_> = text.split_whitespace()
                 .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()))
                 .filter(|s| repository::is_identifier(s) && !s.contains('"'))
+                .filter(|s| seen.insert(s.to_lowercase()))
                 .take(12).map(|s| format!("\"{s}\"")).collect();
             let ids: Vec<_> = found.iter().map(|(m, _)| m.id.as_str()).collect();
             named.extend(repository::term_evidence(conn, recall_query, &terms, &ids)?.into_keys());

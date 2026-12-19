@@ -4,7 +4,7 @@ use clio_core::{
     models::Memory,
     review::{ReviewEdits, ReviewGroup, ReviewItem},
 };
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 fn decode_remote_inbox(value: serde_json::Value) -> Result<Vec<ReviewItem>, CommandError> {
     #[derive(serde::Deserialize)]
@@ -44,23 +44,40 @@ pub async fn cmd_inbox_list(state: State<'_, AppState>) -> Result<Vec<ReviewItem
 
 #[tauri::command]
 pub async fn cmd_inbox_groups(
-    state: State<'_, AppState>,
+    app: AppHandle,
+    proposal_offset: Option<u32>,
 ) -> Result<Vec<ReviewGroup>, CommandError> {
-    if let Some(remote) = state.remote() {
+    const GROUPS: u32 = 100;
+    const PROPOSALS: u32 = 10;
+    let offset = proposal_offset.unwrap_or(0);
+    if let Some(remote) = app.state::<AppState>().remote() {
         return remote
             .call_json(
                 "memory_inbox",
-                serde_json::json!({"action": "groups", "limit": 100, "response_format": "json"}),
+                serde_json::json!({
+                    "action": "groups", "limit": GROUPS, "response_format": "json",
+                    "proposal_limit": PROPOSALS, "proposal_offset": offset,
+                }),
             )
             .await;
     }
-    let app = state.local()?;
-    Ok(clio_core::review::list_groups(&app.conn, 100)?)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let local = state.local()?;
+        Ok(clio_core::review::list_groups_page(
+            &local.conn,
+            GROUPS,
+            Some(PROPOSALS),
+            offset,
+        )?)
+    })
+    .await
+    .map_err(|e| CommandError::Core(format!("Inbox listing failed: {e}")))?
 }
 
 #[tauri::command]
 pub async fn cmd_inbox_resolve(
-    state: State<'_, AppState>,
+    app: AppHandle,
     review_id: String,
     decision: String,
     revision: String,
@@ -68,22 +85,27 @@ pub async fn cmd_inbox_resolve(
     if !matches!(decision.as_str(), "same" | "supersede") {
         return Err(CommandError::Core("Choose same or supersede.".into()));
     }
-    if let Some(remote) = state.remote() {
+    if let Some(remote) = app.state::<AppState>().remote() {
         return remote.call_json(
             "memory_inbox",
             serde_json::json!({"action": decision, "review_id": review_id, "revision": revision}),
         ).await;
     }
-    let app = state.local()?;
-    let memory = clio_core::review::resolve_duplicate(
-        &app.conn,
-        &review_id,
-        &decision,
-        &revision,
-        &app.settings,
-    )?;
-    app.cache.clear_all();
-    Ok(memory)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let local = state.local()?;
+        let memory = clio_core::review::resolve_duplicate(
+            &local.conn,
+            &review_id,
+            &decision,
+            &revision,
+            &local.settings,
+        )?;
+        local.cache.clear_all();
+        Ok(memory)
+    })
+    .await
+    .map_err(|e| CommandError::Core(format!("Inbox decision failed: {e}")))?
 }
 
 #[cfg(test)]

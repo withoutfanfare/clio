@@ -169,6 +169,7 @@ export const useMemoryStore = defineStore("memories", () => {
   const pinNow = ref(Date.now());
   let pinsRefreshedAt = 0;
   let pinsInFlight: Promise<void> | null = null;
+  let pinRequest = 0;
 
   function matchesCollection(memory: RecallItem) {
     return (!selectedNamespace.value || memory.namespace === selectedNamespace.value)
@@ -192,19 +193,25 @@ export const useMemoryStore = defineStore("memories", () => {
   const loadedCount = computed(() => new Set([...items.value, ...pinnedItems.value].map(item => item.id)).size);
 
   async function refreshPins(force = false) {
-    if (pinsInFlight) return pinsInFlight;
+    if (!force && pinsInFlight) return pinsInFlight;
     if (!force && Date.now() - pinsRefreshedAt < 60_000) return;
     const ids = pinnedIds.value.slice(0, MAX_PINS);
     if (!ids.length) return;
+    const request = ++pinRequest;
     pinsRefreshedAt = Date.now();
     pinsInFlight = (async () => {
       const results = await Promise.allSettled(ids.map(id => api.getMemory(id)));
+      if (request !== pinRequest) return;
       const records = new Map(pinnedRecords.value);
+      const superseded = new Set<string>();
       let failed = 0;
       results.forEach((result, index) => {
         const id = ids[index];
         if (!pinnedIds.value.includes(id)) return;
-        if (result.status === "fulfilled" && result.value) {
+        if (result.status === "fulfilled" && result.value?.knowledge_state === "superseded") {
+          records.delete(id);
+          superseded.add(id);
+        } else if (result.status === "fulfilled" && result.value) {
           records.set(id, { ...result.value, rank: null, linked_from: null });
         } else {
           records.delete(id);
@@ -212,9 +219,13 @@ export const useMemoryStore = defineStore("memories", () => {
         }
       });
       pinnedRecords.value = records;
+      if (superseded.size) {
+        pinnedIds.value = pinnedIds.value.filter(id => !superseded.has(id));
+        localStorage.setItem("clio-pinned-ids", JSON.stringify(pinnedIds.value));
+      }
       pinNow.value = Date.now();
       pinError.value = failed ? `${failed} pinned ${failed === 1 ? "memory could" : "memories could"} not be loaded. Pin preferences are kept.` : null;
-    })().finally(() => { pinsInFlight = null; });
+    })().finally(() => { if (request === pinRequest) pinsInFlight = null; });
     return pinsInFlight;
   }
 
@@ -576,6 +587,10 @@ export const useMemoryStore = defineStore("memories", () => {
       if (!current()) return;
       const nextItems = [...loaded.values()];
       if (collection.value === "active") checkForNewMemories(nextItems.slice(0, pageSize));
+      // A pin that left the list may have been replaced on another client.
+      // Withhold its cached copy until a read made after this refresh confirms it.
+      const missingPins = items.value.filter(item => isPinned(item.id) && !loaded.has(item.id));
+      for (const pin of missingPins) pinnedRecords.value.delete(pin.id);
       items.value = nextItems;
       total.value = resultTotal;
       pageEnd = offset;
@@ -583,7 +598,7 @@ export const useMemoryStore = defineStore("memories", () => {
       error.value = null;
       if (focusedIndex.value >= navigableItems.value.length) focusedIndex.value = navigableItems.value.length - 1;
       if (!notificationsInitialised) initNotificationTracking();
-      void refreshPins();
+      void refreshPins(missingPins.length > 0);
     } catch (e) {
       if (current()) error.value = String(e);
     } finally {

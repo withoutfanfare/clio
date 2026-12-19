@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -42,10 +43,25 @@ def validate(snapshot):
     # Require a self-contained file, without access to a journal or WAL.
     uri = snapshot.as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as db:
-        require(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "Integrity check failed")
-        require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Broken references")
-        require(db.execute("SELECT version FROM schema_migrations LIMIT 1").fetchone(), "Missing schema")
-        require(db.execute("SELECT id FROM memories LIMIT 1").fetchone(), "Empty Clio store")
+        validate_store(db)
+
+
+def validate_store(db):
+    require(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "Integrity check failed")
+    require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Broken references")
+    schema = db.execute("SELECT count(*), max(version) FROM schema_migrations").fetchone()
+    require(schema == (18, "018_canonical_attention_namespaces"), "Unsupported Clio schema")
+    require(db.execute("SELECT id, namespace, kind, content, updated_at FROM memories "
+                       "WHERE archived_at IS NULL LIMIT 1").fetchone(), "Empty Clio store")
+    for query in (
+        "SELECT id, content, suggested_namespace, source_ref FROM review_queue WHERE status='pending'",
+        "SELECT memory_id, tag FROM memory_tags",
+        "SELECT from_memory_id, to_memory_id, relationship FROM memory_links",
+        "SELECT memory_id, status FROM attention_items",
+        "SELECT session_id, cursor, result_json FROM session_checkpoints",
+        "SELECT rowid FROM memory_fts WHERE memory_fts MATCH 'clio'",
+    ):
+        db.execute(query + " LIMIT 1").fetchone()
 
 
 def download(remote, name, target):
@@ -53,23 +69,50 @@ def download(remote, name, target):
     require(digest(target) == SNAPSHOT.fullmatch(name)[2], "Encrypted copy differs from upload")
 
 
-def backup(remote, work):
-    recipient = os.environ["CLIO_BACKUP_RECIPIENT"]
-    require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
-    stamp = datetime.now(timezone.utc).strftime(STAMP)
-    live = Path(os.environ["CLIO_DB_PATH"]).resolve(strict=True)
-    snapshot = work / "memory.db"
-    encrypted = work / "encrypted.age"
+def online_copy(live, destination):
     deadline = time.monotonic() + 600
 
     def progress(*_):
         require(time.monotonic() < deadline, "Online backup timed out")
 
     with closing(sqlite3.connect(live.as_uri() + "?mode=ro", uri=True)) as source:
+        source.backup(destination, pages=256, progress=progress)
+
+
+def stream_backup(recipient):
+    # Atlas has no encrypted scratch mount. Keep the snapshot in SQLite memory
+    # and stream only age ciphertext over the authenticated SSH connection.
+    require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
+    live = (Path.home() / ".local/share/clio/memory.db").resolve(strict=True)
+    with closing(sqlite3.connect(":memory:")) as snapshot:
+        snapshot.execute("PRAGMA temp_store=MEMORY")
+        online_copy(live, snapshot)
+        validate_store(snapshot)
+        subprocess.run(["age", "--encrypt", "-r", recipient], input=snapshot.serialize(),
+                       timeout=1800, check=True)
+
+
+def backup(remote, work):
+    recipient = os.environ["CLIO_BACKUP_RECIPIENT"]
+    require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
+    stamp = datetime.now(timezone.utc).strftime(STAMP)
+    encrypted = work / "encrypted.age"
+    if os.environ.get("CLIO_PULL_ATLAS") == "1":
+        with encrypted.open("xb") as output:
+            subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                            "-o", "ConnectTimeout=20", "atlas", "python3",
+                            ".local/bin/clio-recovery.py", "--stream", recipient],
+                           stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                           check=True, timeout=1800)
+        # Verify the received generation before making it visible for rotation.
+        check_copy(encrypted, work / "memory.db")
+    else:
+        live = Path(os.environ["CLIO_DB_PATH"]).resolve(strict=True)
+        snapshot = work / "memory.db"
         with closing(sqlite3.connect(snapshot)) as destination:
-            source.backup(destination, pages=256, progress=progress)
-    validate(snapshot)
-    run("age", "--encrypt", "-r", recipient, "-o", encrypted, snapshot)
+            online_copy(live, destination)
+        validate(snapshot)
+        run("age", "--encrypt", "-r", recipient, "-o", encrypted, snapshot)
     name = f"clio-v1-{stamp}-{digest(encrypted)}.db.age"
     run("rclone", "copyto", "--immutable", encrypted, remote + name)
     download(remote, name, work / "readback.age")
@@ -87,9 +130,14 @@ def generations(remote):
     return snapshots
 
 
-def drill(remote, names, work, rotate):
+def check_copy(encrypted, snapshot):
     identity = Path(os.environ["CLIO_BACKUP_IDENTITY"])
     require(identity.is_file() and not identity.stat().st_mode & 0o077, "Private age identity required")
+    run("age", "--decrypt", "-i", identity, "-o", snapshot, encrypted)
+    validate(snapshot)
+
+
+def drill(remote, names, work, rotate):
     keep = int(os.environ["CLIO_BACKUP_KEEP"]) if rotate else len(names)
     require(not rotate or keep >= 2, "Keep at least two generations")
     # Check both most recent generations before removing any older ones.
@@ -98,8 +146,7 @@ def drill(remote, names, work, rotate):
             encrypted = Path(directory) / "copy.age"
             snapshot = Path(directory) / "memory.db"
             download(remote, name, encrypted)
-            run("age", "--decrypt", "-i", identity, "-o", snapshot, encrypted)
-            validate(snapshot)
+            check_copy(encrypted, snapshot)
             print(f"Drill passed for {SNAPSHOT.fullmatch(name)[1]}")
     if rotate:
         for name in names[keep:]:
@@ -133,20 +180,38 @@ def check_spool():
 
 def main(mode):
     os.umask(0o077)
+    if mode == "--stream":
+        require(sys.platform == "linux" and not sys.stdout.isatty(), "Use an Atlas SSH pipe")
+        stream_backup(sys.argv[2])
+        return
     if mode == "--check-spool":
         check_spool()
         return
     remote = os.environ["CLIO_BACKUP_REMOTE"]
     require(re.fullmatch(r"\w[\w.-]*:(?:[\w-][\w.-]*/)*[\w-][\w.-]*", remote),
             "Use a dedicated named rclone destination")
+    backend = remote.split(":", 1)[0] + ":"
+    types = {row[0]: row[1] for line in run("rclone", "listremotes", "--long").decode().splitlines()
+             if len(row := line.split(maxsplit=2)) >= 2}
+    require(backend in types, "Unknown rclone destination")
+    if os.environ.get("CLIO_PULL_ATLAS") == "1":
+        require(sys.platform == "darwin" and types[backend] == "local",
+                "Atlas pulls require a Mac recovery volume")
+    else:
+        require(types[backend] != "local" or os.environ.get("CLIO_RECOVERY_LOCAL_TEST") == "1",
+                "A local directory is not an off-host backup")
     remote += "/"
     if mode == "--check-backup":
-        generations(remote)
+        newest = generations(remote)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            download(remote, newest, Path(temp) / "copy.age")
         return
     scratch = Path(os.environ["TMPDIR"])
     require(scratch.is_absolute() and scratch.is_dir(), "Set an absolute private scratch directory")
-    # An unavailable configured volume must not redirect plaintext to /tmp.
+    expected = int(os.environ["CLIO_SCRATCH_DEVICE"])
+    require(scratch.stat().st_dev == expected, "Recovery volume is not mounted")
     with tempfile.TemporaryDirectory(prefix="clio-recovery-", dir=scratch) as temp:
+        require(Path(temp).stat().st_dev == expected, "Recovery volume changed")
         if mode == "--backup":
             backup(remote, Path(temp))
         elif mode in ("--drill", "--rotate-backups"):
@@ -155,7 +220,13 @@ def main(mode):
             raise SystemExit("Unknown recovery operation")
 
 
+def terminate(signum, frame):
+    # Unwind the private directory even if the scheduler stops a running drill.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     try:
         main(sys.argv[1])
     except Exception as exc:

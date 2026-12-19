@@ -1850,6 +1850,29 @@ pub fn remove_tag_bulk(conn: &Connection, ids: &[String], tag: &str) -> Result<u
 pub fn link(conn: &Connection, input: &LinkInput) -> Result<MemoryLink> {
     if input.relationship == "supersedes" {
         return crate::db::with_savepoint(conn, "supersede", || {
+            // A lost response can be retried even after the chain advances.
+            // Changed metadata is a new write and still needs validation.
+            let replay = conn
+                .query_row(
+                    "SELECT created_at FROM memory_links WHERE from_memory_id = ?1
+                     AND to_memory_id = ?2 AND relationship = 'supersedes' AND metadata_json = ?3",
+                    params![
+                        input.from_memory_id,
+                        input.to_memory_id,
+                        serde_json::to_string(&input.metadata)?
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(created_at) = replay {
+                return Ok(MemoryLink {
+                    from_memory_id: input.from_memory_id.clone(),
+                    to_memory_id: input.to_memory_id.clone(),
+                    relationship: input.relationship.clone(),
+                    metadata: input.metadata.clone(),
+                    created_at,
+                });
+            }
             crate::knowledge::validate_replacement(conn, input)?;
             insert_link(conn, input)
         });

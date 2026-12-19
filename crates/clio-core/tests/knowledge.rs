@@ -71,20 +71,57 @@ fn replacement_is_history_across_search_links_and_resume() {
     let hits = embeddings::semantic_search(&db, &[1., 0.], "demo", None, false, true, 10).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].memory_id, new.id);
-    assert!(
-        resume(&db, Some("release"))
-            .iter()
-            .all(|item| item.memory_id == new.id)
-    );
+    let shown = resume(&db, Some("release"));
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].memory_id, new.id);
     let latest = remember(&db, "decision", "release purple", 3);
     assert!(!link(&db, &latest, &old, "supersedes"));
     assert!(link(&db, &latest, &new, "supersedes"));
+    let before = repository::get_links(&db, &new.id).unwrap();
+    assert!(link(&db, &new, &old, "supersedes"));
+    let after = repository::get_links(&db, &new.id).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].created_at, before[0].created_at);
     assert_eq!(
         current_replacement(&db, &old.id).unwrap(),
         Some(latest.id.clone())
     );
     repository::archive(&db, &latest.id).unwrap();
     assert!(resume(&db, Some("release")).is_empty());
+}
+
+#[test]
+fn competing_legacy_replacements_are_hidden_without_choosing_a_successor() {
+    use clio_core::attention::{AttentionInput, create_attention};
+    let db = db::open_in_memory().unwrap();
+    let old = remember(&db, "fact", "obsolete route", 3);
+    let a = remember(&db, "fact", "westbound route", 3);
+    let b = remember(&db, "fact", "eastbound route", 3);
+    assert!(link(&db, &a, &old, "supersedes"));
+    // Earlier versions could write competing links.
+    db.execute(
+        "INSERT INTO memory_links (from_memory_id, to_memory_id, relationship, created_at)
+         VALUES (?1, ?2, 'supersedes', ?3)",
+        rusqlite::params![b.id, old.id, b.created_at],
+    )
+    .unwrap();
+    assert!(current_replacement(&db, &old.id).is_err());
+    let history = repository::get(&db, &old.id).unwrap();
+    assert_eq!(history.knowledge_state, KnowledgeState::Superseded);
+    assert!(history.superseded_by.is_none());
+    let shown = resume(&db, Some("route"));
+    assert_eq!(shown.len(), 2);
+    assert!(shown.iter().all(|m| m.memory_id != old.id));
+    assert!(
+        create_attention(
+            &db,
+            &AttentionInput {
+                memory_id: old.id,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -141,6 +178,9 @@ fn ticket_beats_general_feedback_and_useful_beats_stale() {
     assert_eq!(items[1].memory_id, a.id);
     assert_eq!(items[2].memory_id, b.id);
     assert!(items[2].reason.contains("Needs verification"));
+    let repeated = "RAIL-105 rail-105 ".repeat(6) + "platform RAIL-712";
+    let items = resume(&db, Some(&repeated));
+    assert_eq!(items[0].memory_id, ticket.id);
 }
 
 #[test]
