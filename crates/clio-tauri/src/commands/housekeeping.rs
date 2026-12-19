@@ -1,6 +1,6 @@
 use crate::CommandError;
 use clio_core::housekeeping::Report;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
@@ -22,18 +22,34 @@ pub async fn cmd_memory_health() -> Result<Option<Report>, CommandError> {
 fn read_preview(path: &Path) -> Result<Option<Report>, CommandError> {
     let inaccessible =
         || CommandError::Core("Cannot read the local preview. Check its permissions.".into());
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => meta,
+    let mut options = File::options();
+    options.read(true);
+    // A replaced path must not redirect the read or block on a pipe.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if path.is_symlink() {
+        return Err(inaccessible());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         _ => return Err(inaccessible()),
     };
+    let metadata = file.metadata().map_err(|_| inaccessible())?;
+    if !metadata.is_file() {
+        return Err(inaccessible());
+    }
     let too_large = || CommandError::Core("The memory health preview exceeds 16 MiB.".into());
     if metadata.len() > MAX_REPORT_BYTES {
         return Err(too_large());
     }
     let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_REPORT_BYTES + 1).read_to_end(&mut bytes))
+    file.take(MAX_REPORT_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| inaccessible())?;
     if bytes.len() as u64 > MAX_REPORT_BYTES {
         return Err(too_large());
@@ -50,6 +66,26 @@ fn read_preview(path: &Path) -> Result<Option<Report>, CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_pipe_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latest.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_preview(&path).is_err());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap());
+    }
 
     #[test]
     fn reads_an_existing_report_without_following_a_link() {

@@ -65,11 +65,14 @@ def snapshot(work):
 
 def preview(cadence, binary, review_limit=None, terra=False, scopes=None):
     scratch = Path(os.environ["TMPDIR"])
+    expected = int(os.environ["CLIO_SCRATCH_DEVICE"])
     if (not scratch.is_absolute() or not scratch.is_dir() or scratch.stat().st_mode & 0o077
-            or scratch.stat().st_dev != int(os.environ["CLIO_SCRATCH_DEVICE"])):
+            or scratch.stat().st_dev != expected):
         raise ValueError("Recovery scratch storage unavailable")
     with tempfile.TemporaryDirectory(prefix="clio-health-", dir=scratch) as directory:
         work = Path(directory)
+        if work.stat().st_dev != expected:
+            raise ValueError("Recovery volume changed")
         command = [binary, "--json", "--db-path", work / "snapshot.db",
                    "housekeeping", "preview", "--cadence", cadence]
         if cadence != "weekly":
@@ -84,6 +87,8 @@ def preview(cadence, binary, review_limit=None, terra=False, scopes=None):
                 command += ["--review-namespace", scope]
             if terra:
                 command += ["--terra"]
+        if work.stat().st_dev != expected:
+            raise ValueError("Recovery volume changed during inventory")
         snapshot(work)
         result = subprocess.run(command, capture_output=True, timeout=1800, check=True)
         if len(result.stdout) > 16 * 1024 * 1024:

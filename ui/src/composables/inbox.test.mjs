@@ -369,7 +369,7 @@ test('saving suggestions on a later page keeps that capture open for its decisio
   let title = 'Review this';
   const view = await setup(t, (command, args) => {
     if (command === 'cmd_inbox_edit') { title = args.title; return review({ ...related, id: 'later', suggested_title: title, status: 'edited' }); }
-    return [args.proposalCursor
+    return [args.proposalCursor || args.reviewId === 'later'
       ? { group_id: 'target', current, items: [review({ ...related, id: 'later', suggested_title: title, revision: 'b' })] }
       : { group_id: 'target', current, items: [review({ ...related, revision: 'a' })], next_cursor: 'after-one' }];
   });
@@ -389,4 +389,87 @@ test('a group with nothing left to load stops offering more evidence', async t =
   assert.equal(view.loadError.value, null);
   assert.equal(view.unfinishedGroup.value, undefined);
   assert.equal(view.items.value.length, 1);
+});
+
+test('comparison invalidation cancels a rejection until the group refreshes', async t => {
+  let rejected = 0;
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_reject') { rejected++; return review(); }
+    return [{
+      group_id: 'target',
+      current: memory({ id: 'target', updated_at: args.proposalCursor ? 'changed' : 'original' }),
+      items: [review({ revision: 'a' })],
+      next_cursor: 'next',
+    }];
+  });
+  await view.reject();
+  assert.equal(view.confirmingReject.value, true);
+  await view.load('next');
+  assert.equal(view.confirmingReject.value, false);
+  await view.reject();
+  await view.reject();
+  assert.equal(rejected, 0);
+  assert.match(view.error.value, /refresh/i);
+  await view.load();
+  await view.reject();
+  await view.reject();
+  assert.equal(rejected, 1);
+});
+
+test('an earlier page is checked again before acting on an externally rejected proposal', async t => {
+  let decisions = 0;
+  const view = await setup(t, (command, args) => {
+    if (command !== 'cmd_inbox_groups') { decisions++; return review(); }
+    if (args.reviewId) return [];
+    return [{
+      group_id: 'target',
+      current: memory({ id: 'target' }),
+      items: [review({ id: args.proposalCursor ? 'second' : 'first', revision: 'a' })],
+      next_cursor: args.proposalCursor ? undefined : 'after-first',
+    }];
+  });
+  await view.load('after-first');
+  assert.ok(view.selectedGroup.value.earlier.has('first'));
+  await view.approve();
+  assert.equal(decisions, 0);
+  assert.match(view.error.value, /earlier capture changed/);
+  assert.equal(view.selectedGroup.value.needsRefresh, true);
+});
+
+test('a changed earlier capture without a revision cannot overwrite somebody else’s edit', async t => {
+  let edits = 0;
+  const view = await setup(t, (command, args) => {
+    if (command !== 'cmd_inbox_groups') { edits++; return review(); }
+    return [{
+      group_id: 'target',
+      current: null,
+      items: [review({ id: args.proposalCursor ? 'second' : 'first', revision: null,
+        suggested_title: args.reviewId ? 'Changed elsewhere' : 'Initial' })],
+      next_cursor: args.proposalCursor ? undefined : 'after-first',
+    }];
+  });
+  await view.load('after-first');
+  view.draft.value.title = 'My title';
+  assert.equal(await view.saveSuggestions(), false);
+  assert.equal(edits, 0);
+  assert.equal(view.draft.value.title, 'My title');
+  assert.match(view.error.value, /earlier capture changed/);
+});
+
+test('saving a new kind keeps the edited item visible even beyond the oldest 100 groups', async t => {
+  const original = review({ metadata: { possible_duplicate_of: 'target' }, revision: 'rev' });
+  const updated = { ...original, suggested_kind: 'decision', status: 'edited', revision: null };
+  let edited = false;
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_edit') { edited = true; return updated; }
+    if (!edited) return [{ group_id: 'old', current: memory({ id: 'target' }), items: [original] }];
+    if (args.reviewId === original.id) return [{ group_id: 'new', current: null, items: [updated] }];
+    return Array.from({ length: 100 }, (_, i) => review({ id: String(i) }));
+  });
+  view.draft.value.kind = 'decision';
+  assert.equal(await view.saveSuggestions(), true);
+  assert.equal(view.selected.value.id, original.id);
+  assert.equal(view.selectedGroup.value.group_id, 'new');
+  assert.equal(view.draft.value.kind, 'decision');
+  assert.equal(view.dirty.value, false);
 });

@@ -342,6 +342,12 @@ def run(cli_binary, mcp_binary):
                 check(page[0]["items"] == comparisons[index:index + 1] and bool(cursor) == (index == 0),
                       "Paged comparisons must be complete and ordered")
             passed_check("bounded inbox evidence with continuation across CLI/MCP")
+            focused = mcp.tool("memory_inbox", action="groups", review_id=proposals[1],
+                               response_format="json")
+            check(len(focused) == 1 and focused[0]["items"] == comparisons[1:]
+                  and focused[0]["current"]["id"] == target and not focused[0].get("next_cursor"),
+                  "Refreshing a selection must keep only the requested comparison")
+            passed_check("focused inbox comparison through MCP by full proposal ID")
             sighting = cli("inbox", "resolve", proposals[0], "same", comparisons[0]["revision"])
             check(sighting["id"] == target, "An accepted sighting reuses the existing ID")
             replacement = mcp.tool("memory_inbox", action="supersede", review_id=proposals[1],

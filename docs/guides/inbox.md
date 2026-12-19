@@ -2,17 +2,19 @@
 
 Open **Review inbox** on the desktop, run `clio inbox groups` or call
 `memory_inbox` with `action: "groups"`. The oldest unresolved group appears
-first. The limit counts groups and includes all their evidence, even when
-captures from other groups arrived in between. A capture without a proposed
-match gets its own group.
+first. A capture without a proposed match gets its own group. Each reply
+contains up to 100 captures, split across the requested groups. Use **Load
+more evidence** to see further captures.
 
 Clio groups both existing and new proposals by their proposed memory ID,
 workspace and kind. It follows an unambiguous replacement chain to show the
 current version. Archived, expired, missing and out-of-scope targets cannot
 be used for a comparison. The **Evidence** selector lets you compare each
-capture separately against the stored content. A changed number, negation
-or explicit correction may be flagged as a possible conflict. These labels
-are prompts to check the wording, never automatic decisions.
+capture separately against the stored content. Check both summaries too.
+After you save an edit, Clio keeps that capture selected for a fresh
+comparison. A changed number, negation or explicit correction may be flagged
+as a possible conflict. These labels are prompts to check the wording,
+never automatic decisions.
 
 ## Choose what one capture means
 
@@ -41,7 +43,11 @@ Choose one of the two resolution commands per capture. The corresponding
 `revision` from the selected proposal. The revision covers both the
 suggestion and the existing memory. Editing either invalidates it.
 
-The JSON groups response is an array of objects with `current` and `items`.
+The JSON groups response is an array of objects with `group_id`, `current`
+and `items`. When a group has more evidence, pass its `next_cursor` to
+`clio --json inbox groups --proposal-cursor "$next_cursor"` or use `proposal_cursor` in
+`memory_inbox`. To recheck just one capture, call `memory_inbox` with
+`action: "groups"` and its `review_id` instead of a cursor.
 Each entry in `items` includes the original review fields, `reason` and
 `revision`. A missing comparison has null values for the latter two.
 The existing `list` action and `clio inbox list` still return individual

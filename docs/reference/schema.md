@@ -364,6 +364,7 @@ CREATE INDEX IF NOT EXISTS idx_review_queue_status ON review_queue(status);
 
 - Low confidence, inferred follow-ups, proposed revivals and possible changes to known facts can all trigger review.
 - `groups` groups pending and edited rows by namespace, kind and `metadata_json.possible_duplicate_of`. Other proposals stand alone. No evidence rows are merged or removed.
+- Clio reserves `metadata_json.resolution` for completed comparison decisions. It strips caller-supplied values on insertion and ordinary approval.
 - `same` records an occurrence and stores `confirmed_same_as` and `canonical_updated_at` in the approved review metadata. The approved wording applies only to that revision.
 - `supersede` stores a replacement and links it to the older memory in the approval transaction. Both comparison actions recheck the proposal and current target before acting on one item.
 - `approve` atomically converts the item to a memory via `repository::remember()` and sets status to `approved`
@@ -406,7 +407,7 @@ CREATE UNIQUE INDEX idx_session_checkpoints_identity
 | `namespace` | requested namespace context | nullable |
 | `branch` | git branch active during the session | nullable |
 | `ticket` | ticket/issue identifier | nullable |
-| `result_json` | stored result envelope: memory IDs, review-item IDs and `covered_targets`, the follow-ups it stored completion evidence for | JSON; never transcript text or secrets |
+| `result_json` | memory IDs, review-item IDs and `covered_targets` for follow-ups with completion evidence. `evidence_positions` maps each covered memory ID to the zero-based item index in its checkpoint source reference | JSON; never transcript text or secrets |
 | `created_at` | when the checkpoint committed | ISO-8601 UTC |
 | `model` | capture model that distilled this delta | nullable; added by `014_checkpoint_usage` |
 | `input_tokens` | provider-reported prompt tokens | nullable; added by `014_checkpoint_usage` |
@@ -1023,6 +1024,7 @@ The export format should be easy for:
 | `016_work_reporting_proof` | isolated `work_runs` identities and `work_reports` receipts for direct reporting |
 | `017_work_guidance` | receipt-scoped human acceptance and separately stored next-task recommendations |
 | `018_canonical_attention_namespaces` | data only: rewrites a bare `attention_items.namespace` (`Scooda`) to `project:<slug>` when memories already exist under that project namespace, without changing `updated_at`; any other bare name is left as it is |
+| `019_review_evidence_seek` | adds only `idx_review_evidence_seek` for paging pending and edited proposals with a text `possible_duplicate_of` by namespace, kind, target and creation order |
 
 ### Work guidance (migration 017)
 

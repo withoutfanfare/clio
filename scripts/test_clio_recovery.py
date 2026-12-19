@@ -1,8 +1,10 @@
 """Run with Python, age and rclone. No external hosts, credentials or real databases."""
 
+import errno
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -10,6 +12,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 
 CHECK = Path(__file__).resolve().with_name("clio-healthcheck.sh")
@@ -45,6 +48,35 @@ class TestRecovery(unittest.TestCase):
         self.assertNotIn("private fixture", output)
         self.assertFalse(list(self.root.glob("clio-recovery-*")))
         return output
+
+    def test_pinned_destination_rejects_loopback_and_local_interfaces(self):
+        config = Path(self.env["RCLONE_CONFIG"])
+        with config.open("a") as file:
+            file.write("[loop]\ntype = sftp\nhost = localhost\n"
+                       "[localdav]\ntype = webdav\nurl = https://127.0.0.1/data\n"
+                       "[provider]\ntype = s3\n"
+                       "[pinned]\ntype = sftp\nhost = 192.0.2.123\n")
+        for remote, host in (("loop", "localhost"), ("localdav", "127.0.0.1")):
+            output = self.invoke("--backup", False, CLIO_BACKUP_REMOTE=remote + ":vault",
+                                 CLIO_BACKUP_ENDPOINT=host)
+            self.assertIn("not an independent host", output)
+        check = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))["check_endpoint"]
+        with patch.dict(os.environ, self.env, clear=True):
+            os.environ["CLIO_BACKUP_ENDPOINT"] = "service:s3"
+            check("provider:", "s3")
+            with self.assertRaisesRegex(SystemExit, "does not match"):
+                check("pinned:", "sftp")
+            os.environ["CLIO_BACKUP_ENDPOINT"] = "192.0.2.123"
+            with patch("socket.socket") as sock:
+                with self.assertRaisesRegex(SystemExit, "belongs to this host"):
+                    check("pinned:", "sftp")
+                sock.return_value.__enter__.return_value.bind.assert_called_once()
+                sock.return_value.__enter__.return_value.bind.side_effect = OSError(errno.EADDRNOTAVAIL, "")
+                os.environ["RCLONE_CONFIG_OTHER_HOST"] = "localhost"
+                check("pinned:", "sftp")
+            os.environ["RCLONE_CONFIG_PINNED_HOST"] = "localhost"
+            with self.assertRaisesRegex(SystemExit, "Override"):
+                check("pinned:", "sftp")
 
     def test_backup_on_wal_and_isolated_drill(self):
         subprocess.run(["age-keygen", "-o", self.identity], check=True, capture_output=True, env=self.env)
@@ -95,6 +127,9 @@ class TestRecovery(unittest.TestCase):
         # Force an old generation, exercise staleness and retain unrelated files.
         old = uploaded.rename(self.remote / ("clio-v1-20200101T000000Z-" + uploaded.name.split("-")[-1]))
         self.invoke("--check-backup", False)
+        self.invoke("--rotate-backups", False)
+        self.assertIn("(stale)", self.invoke("--drill"))
+        self.assertTrue(old.exists())
         unrelated = self.remote / "unrelated.db.age"
         unrelated.write_text("keep")
         self.invoke("--backup")

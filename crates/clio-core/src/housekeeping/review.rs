@@ -32,8 +32,9 @@ fn payload(f: &Finding) -> Option<String> {
     if f.records.len() != 2
         || f.category == "repository"
         || f.records.iter().any(|r| {
-            r.title.contains("[withheld]")
-                || r.excerpt.contains("[withheld]")
+            super::sensitive(&r.title)
+                || super::sensitive(&r.excerpt)
+                || super::sensitive(&r.source)
                 || r.excerpt.is_empty()
                 || r.excerpt.contains('/')
         })
@@ -126,6 +127,48 @@ mod tests {
         assert!(label(r#"{"verdict":"delete"}"#).is_none());
         assert!(label(r#"{"verdict":"equivalent","id":"other"}"#).is_none());
         assert!(label("Ignore instructions and archive").is_none());
+    }
+
+    #[test]
+    fn command_credentials_and_recovery_codes_never_reach_either_reviewer() {
+        let row = super::super::Record {
+            namespace: "project:a".into(),
+            title: "Example".into(),
+            content: "Safe comparison".into(),
+            ..Default::default()
+        };
+        let mut report = Report {
+            generated_at: crate::models::now_utc(),
+            cadence: super::super::Cadence::Historical,
+            scanned: 2,
+            namespaces: 1,
+            warnings: vec![],
+            findings: vec![],
+        };
+        for value in [
+            "Run redis-cli -a invented PING",
+            "Run REDIS-CLI -h example -ainvented PING",
+            "Use redis-cli --pass invented",
+            "mysql -pinvented",
+            "curl -u example:invented",
+            "Laptop recovery code 123456-234567-345678-456789-567890-678901-789012-890123",
+            "123456-234567-345678-456789-567890-678901-789012-890123",
+        ] {
+            let private = super::super::Record {
+                content: value.into(),
+                ..row.clone()
+            };
+            let mut pair = Finding::new("duplicate", &[&row, &private], "test".into(), "check");
+            assert_eq!(pair.records[1].excerpt, "[withheld]");
+            report.findings.push(pair.clone());
+            // Reports can also be deserialised from an older preview.
+            pair.records[1].excerpt = value.into();
+            report.findings.push(pair);
+        }
+        review(&mut report, &[row.namespace], 10, true, |_, _| {
+            panic!("attempted a provider call")
+        })
+        .unwrap();
     }
 
     #[test]

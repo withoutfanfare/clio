@@ -1,10 +1,14 @@
 """Private helper for clio-healthcheck.sh. Only the backup job opens the source."""
 
+import configparser
+import errno
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -13,11 +17,11 @@ import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 STAMP = "%Y%m%dT%H%M%SZ"
-# Backends that store elsewhere by themselves. A wrapper such as alias, union or
-# crypt can lead back to this machine, and nothing in its type says so.
+# Direct backends only. Their actual endpoint is checked separately.
 OFF_HOST = {"s3", "b2", "sftp", "azureblob", "drive", "dropbox", "onedrive", "webdav"}
 DEAD_CAPTURE = 3  # exit status the healthcheck reports as its own fault
 SNAPSHOT = re.compile(r"clio-v1-(\d{8}T\d{6}Z)-([a-f0-9]{64})\.db\.age")
@@ -55,7 +59,8 @@ def validate_store(db):
     require(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "Integrity check failed")
     require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Broken references")
     schema = db.execute("SELECT count(*), max(version) FROM schema_migrations").fetchone()
-    require(schema == (18, "018_canonical_attention_namespaces"), "Unsupported Clio schema")
+    require(schema in {(18, "018_canonical_attention_namespaces"), (19, "019_review_evidence_seek")},
+            "Unsupported Clio schema")
     # Archived memories, reviews and checkpoints are all worth recovering.
     require(db.execute(
         "SELECT EXISTS(SELECT id, namespace, kind, content, updated_at FROM memories)"
@@ -132,14 +137,20 @@ def backup(remote, work):
     print(f"Verified encrypted upload from {stamp}")
 
 
-def generations(remote):
+def generations(remote, *, allow_stale=False):
     listing = json.loads(run("rclone", "lsjson", "--files-only", "--max-depth", "1", remote))
     # A filename containing a newline is one unrelated object, never two keys.
     names = (item["Path"] for item in listing)
     snapshots = sorted((n for n in names if SNAPSHOT.fullmatch(n)), reverse=True)
     require(snapshots, "No off-host backup found")
     created = datetime.strptime(SNAPSHOT.fullmatch(snapshots[0])[1], STAMP).replace(tzinfo=timezone.utc)
-    require(-300 <= time.time() - created.timestamp() <= 36 * 3600, "Backup stale or clock incorrect")
+    age = time.time() - created.timestamp()
+    require(age >= -300, "Backup clock incorrect")
+    if allow_stale:
+        print(f"Newest backup age: {max(0, age) / 3600:.1f} hours"
+              + (" (stale)" if age > 36 * 3600 else ""))
+    else:
+        require(age <= 36 * 3600, "Backup stale")
     return snapshots
 
 
@@ -195,6 +206,50 @@ def check_spool():
     require(waiting < 25, "Capture backlog")
 
 
+def check_endpoint(backend, kind):
+    """Check the selected route against a separately provisioned destination."""
+    expected = os.environ.get("CLIO_BACKUP_ENDPOINT")
+    require(kind in OFF_HOST, "Use a direct remote backend. This type may not leave the host")
+    require(expected, "Set a pinned direct backup endpoint")
+    # The named configuration must be the one rclone will actually use.
+    remote_prefix = "RCLONE_CONFIG_" + re.sub(r"[^A-Z0-9]", "_", backend[:-1].upper()) + "_"
+    require(not any(key.startswith((remote_prefix, "RCLONE_" + kind.upper() + "_"))
+                    for key in os.environ), "Override of recovery backend configuration")
+    config = configparser.ConfigParser(interpolation=None)
+    # 'redacted' hides even the SFTP hostname. Never log the configuration.
+    config.read_string(run("rclone", "config", "show", backend[:-1]).decode())
+    settings = config[backend[:-1]]
+    require(settings.get("type") == kind, "Unexpected recovery backend")
+    if kind == "sftp":
+        require(not settings.get("ssh") and not settings.get("socks_proxy"),
+                "Use a directly addressed SFTP host")
+        host = settings.get("host")
+    else:
+        endpoint = settings.get("url") or settings.get("endpoint")
+        if not endpoint and kind != "webdav":
+            require(expected == "service:" + kind, "Unexpected recovery service")
+            return
+        require(endpoint, "Missing recovery endpoint")
+        address = urlsplit(endpoint if "://" in endpoint else "//" + endpoint)
+        host = address.hostname
+    require(host and host == expected, "Recovery endpoint does not match its configured host")
+    targets = socket.getaddrinfo(host, 0, type=socket.SOCK_DGRAM)
+    require(targets, "Recovery host has no addresses")
+    for family, socktype, protocol, _, addr in targets:
+        ip = ipaddress.ip_address(addr[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        require(not (ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast),
+                "Recovery address is not an independent host")
+        # A local interface can have a public address. Binding sends no traffic.
+        with socket.socket(family, socktype, protocol) as probe:
+            try:
+                probe.bind(addr)
+            except OSError as error:
+                require(error.errno == errno.EADDRNOTAVAIL, "Cannot verify recovery address")
+            else:
+                raise SystemExit("Recovery address belongs to this host")
+
+
 def main(mode):
     os.umask(0o077)
     if mode == "--stream":
@@ -214,10 +269,8 @@ def main(mode):
     if os.environ.get("CLIO_PULL_ATLAS") == "1":
         require(sys.platform == "darwin" and types[backend] == "local",
                 "Atlas pulls require a Mac recovery volume")
-    else:
-        require(types[backend] in OFF_HOST
-                or (types[backend] == "local" and os.environ.get("CLIO_RECOVERY_LOCAL_TEST") == "1"),
-                "Use a direct remote backend. This type may not leave the host")
+    elif not (types[backend] == "local" and os.environ.get("CLIO_RECOVERY_LOCAL_TEST") == "1"):
+        check_endpoint(backend, types[backend])
     remote += "/"
     if mode == "--check-backup":
         newest = generations(remote)[0]
@@ -233,7 +286,8 @@ def main(mode):
         if mode == "--backup":
             backup(remote, Path(temp))
         elif mode in ("--drill", "--rotate-backups"):
-            drill(remote, generations(remote), Path(temp), mode == "--rotate-backups")
+            drill(remote, generations(remote, allow_stale=mode == "--drill"),
+                  Path(temp), mode == "--rotate-backups")
         else:
             raise SystemExit("Unknown recovery operation")
 

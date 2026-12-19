@@ -33,6 +33,10 @@ class IntegrationTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.db = self.root/'test.sqlite'
+        # Reporting is local. MCP startup must not depend on a model download.
+        (self.root/'clio-settings.json').write_text(json.dumps({
+            'auto_embed': False, 'embeddings': {'provider': 'disabled'}, 'remote': None,
+        }))
 
     def cli(self, *args, report=None):
         output = subprocess.run([str(CLI),'--local','--db-path',str(self.db),'--json','work',*args],

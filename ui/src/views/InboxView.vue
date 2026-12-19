@@ -9,7 +9,7 @@ import { memoryTimestamp } from "@/utils/memoryPresentation";
 import { writeDraft, removeDraft } from "@/composables/draftStorage";
 
 const store = useMemoryStore();
-type InboxGroup = ReviewGroup & { needsRefresh?: boolean };
+type InboxGroup = ReviewGroup & { needsRefresh?: boolean; earlier?: Set<string> };
 const groups = ref<InboxGroup[]>([]);
 const items = computed(() => groups.value.flatMap(group => group.items));
 const selectedId = ref<string | null>(null);
@@ -187,6 +187,10 @@ function discardRecovery(): boolean {
 function discardSuggestions() { return discardRecovery(); }
 
 function invalidateComparison(group: InboxGroup) {
+  if (group === selectedGroup.value) {
+    confirmingReject.value = false;
+    confirmingReplacement.value = false;
+  }
   group.current = null;
   group.needsRefresh = true;
   group.next_cursor = undefined;
@@ -199,15 +203,19 @@ function invalidateComparison(group: InboxGroup) {
 function appendEvidence([next]: ReviewGroup[], cursor: string) {
   return groups.value.map(group => {
     if (group.next_cursor !== cursor) return group;
-    // Nothing follows: the rest of the group was decided elsewhere.
-    if (!next) return { ...group, next_cursor: undefined };
+    // Older pages are snapshots. Recheck a capture before acting on it.
+    const earlier = new Set(group.items.map(item => item.id));
+    if (!next) return { ...group, earlier, next_cursor: undefined };
     if (next.group_id !== group.group_id || next.current?.id !== group.current?.id || next.current?.updated_at !== group.current?.updated_at) {
       invalidateComparison(group);
       throw new Error("The comparison changed. Refresh the inbox before loading more evidence.");
     }
     const proposals = new Map(group.items.map(item => [item.id, item]));
-    for (const item of next.items) proposals.set(item.id, item);
-    return { ...next, items: [...proposals.values()] };
+    for (const item of next.items) {
+      earlier.delete(item.id);
+      proposals.set(item.id, item);
+    }
+    return { ...next, earlier, items: [...proposals.values()] };
   });
 }
 
@@ -235,7 +243,11 @@ async function load(cursor?: string) {
     if (currentItem) resetDraft(currentItem);
     else selectedId.value = null;
   } catch (e) {
-    if (current === request) loadError.value = `Could not refresh the review inbox: ${e}`;
+    if (current === request) {
+      const group = cursor && groups.value.find(group => group.next_cursor === cursor);
+      if (group) invalidateComparison(group);
+      loadError.value = `Could not refresh the review inbox: ${e}`;
+    }
   } finally {
     if (current === request) loading.value = false;
   }
@@ -244,16 +256,46 @@ async function load(cursor?: string) {
 // Refresh without losing the capture under review, which may have come from a
 // later page of its group.
 async function reloadAround(id: string) {
-  const groupId = selectedGroup.value?.group_id;
   const found = () => items.value.find(item => item.id === id);
   await load();
-  let cursor: string | undefined;
-  while (active && !found() && !loadError.value
-    && (cursor = groups.value.find(group => group.group_id && group.group_id === groupId)?.next_cursor)) await load(cursor);
+  if (!active || loadError.value) return;
+  if (!found()) {
+    // Editing the kind or namespace can put the new group outside this page.
+    try {
+      const [focused] = await api.inboxGroups(undefined, id);
+      if (!active) return;
+      if (focused?.items.length !== 1 || focused.items[0].id !== id) {
+        throw new Error("This capture is no longer in the review queue.");
+      }
+      const group = groups.value.find(group => group.group_id && group.group_id === focused.group_id);
+      if (group) {
+        if (group.current?.id !== focused.current?.id || group.current?.updated_at !== focused.current?.updated_at) {
+          invalidateComparison(group);
+          throw new Error("The comparison changed. Refresh the inbox.");
+        }
+        group.items.push(focused.items[0]);
+      } else {
+        groups.value.push(focused);
+      }
+    } catch (e) {
+      if (active) loadError.value = `Suggestions saved. Could not reload this capture: ${e}`;
+      return;
+    }
+  }
   const item = found();
-  if (!active || !item) return;
+  if (!item) return;
   selectedId.value = id;
   resetDraft(item);
+}
+
+async function checkEarlier(group: InboxGroup, item: ReviewGroup["items"][number]) {
+  const [fresh] = await api.inboxGroups(undefined, item.id);
+  const proposal = fresh?.items.find(candidate => candidate.id === item.id);
+  if (!proposal || fresh.group_id !== group.group_id || proposal.revision !== item.revision
+    || (!item.revision && JSON.stringify(proposal) !== JSON.stringify(item))) {
+    invalidateComparison(group);
+    throw new Error("This earlier capture changed. Refresh the inbox.");
+  }
 }
 
 async function saveSuggestions(): Promise<boolean> {
@@ -268,6 +310,10 @@ async function saveSuggestions(): Promise<boolean> {
   error.value = null;
   saved.value = false;
   try {
+    if (selectedGroup.value?.earlier?.has(id)) {
+      await checkEarlier(selectedGroup.value, selected.value);
+      if (!active) return false;
+    }
     const updated = await api.inboxEdit(id, changes.value);
     if (!active) return true;
     // A saved suggestion invalidates any previous comparison revision.
@@ -295,7 +341,7 @@ async function saveSuggestions(): Promise<boolean> {
 
 async function resolveItem(action: Decision) {
   if (!selected.value || busy.value || loading.value) return;
-  if (selectedGroup.value?.needsRefresh && action !== "reject") {
+  if (selectedGroup.value?.needsRefresh) {
     error.value = "Refresh the comparison before deciding.";
     return;
   }
@@ -313,10 +359,15 @@ async function resolveItem(action: Decision) {
   }
   const id = selected.value.id;
   const revision = selected.value.revision;
+  const group = selectedGroup.value;
   const resolvingRecovery = recovery.value;
   busy.value = action;
   error.value = null;
   try {
+    if (group?.earlier?.has(id)) {
+      await checkEarlier(group, selected.value);
+      if (!active) return;
+    }
     if (action === "same" || action === "supersede") {
       if (!revision) throw new Error("Refresh the comparison first.");
       await api.inboxResolve(id, action, revision);
@@ -347,7 +398,8 @@ async function resolveItem(action: Decision) {
     saved.value = false;
     await load();
   } catch (e) {
-    error.value = `Could not ${action} this capture. It remains open for review: ${e}`;
+    if (group && (action === "same" || action === "supersede")) invalidateComparison(group);
+    error.value = `Could not ${action} this capture. Refresh to check its status. ${e}`;
   } finally {
     busy.value = null;
   }
@@ -367,7 +419,7 @@ onUnmounted(() => { active = false; request++; });
       <SButton variant="ghost" size="sm" :disabled="loading || !!busy || dirty" @click="load()">{{ loading ? "Refreshing…" : "Refresh" }}</SButton>
     </header>
     <p class="inbox-scope">All workspaces on {{ store.connectionStatus?.label || "the configured backend" }} · unresolved captures, oldest first</p>
-    <p class="inbox-scope">{{ items.length }} captures loaded in {{ groups.length }} groups · shows up to the oldest 100 groups. Each decision applies to one capture.</p>
+    <p class="inbox-scope">{{ items.length }} captures loaded in {{ groups.length }} groups · oldest groups and any capture just edited. Each decision applies to one capture.</p>
     <SButton v-if="unfinishedGroup" variant="ghost" size="sm" :disabled="loading || !!busy || dirty" @click="load(unfinishedGroup.next_cursor)">Load more evidence</SButton>
     <p v-if="loadError" class="inbox-error" role="alert">{{ loadError }} Loaded items are kept.</p>
     <p v-if="error" class="inbox-error" role="alert">{{ error }}</p>
@@ -399,6 +451,7 @@ onUnmounted(() => { active = false; request++; });
             </option>
           </select>
         </label>
+        <p v-if="selectedGroup?.earlier?.has(selected.id)" class="inbox-scope">Earlier evidence is a snapshot. Clio will check it again before acting.</p>
         <div class="review-meta">
           <SBadge>{{ selected.status }}</SBadge>
           <span>{{ memoryTimestamp(selected.created_at) }}</span>
@@ -408,6 +461,7 @@ onUnmounted(() => { active = false; request++; });
         </div>
         <template v-if="selectedGroup?.current && comparison">
           <h3 class="field-label">Current memory · {{ memoryTimestamp(selectedGroup.current.updated_at) }}</h3>
+          <p v-if="selectedGroup.current.summary && selectedGroup.current.summary !== selectedGroup.current.content">Summary · {{ selectedGroup.current.summary }}</p>
           <pre class="capture-content">{{ comparison.prefix }}<mark>{{ comparison.previous }}</mark>{{ comparison.suffix }}</pre>
           <strong :class="{ 'inbox-error': selected.reason === 'possible_conflict' }">{{ selected.reason === 'possible_conflict' ? 'Possible conflict' : 'Possible update' }}</strong>
         </template>
@@ -436,7 +490,7 @@ onUnmounted(() => { active = false; request++; });
         <div v-if="confirmingReject" class="reject-confirm" role="alert">
           <p>Reject this capture and remove it from the review queue?</p>
           <SButton variant="ghost" :disabled="!!busy" @click="confirmingReject = false">Keep reviewing</SButton>
-          <SButton variant="danger" :disabled="!!busy || dirty" @click="reject">{{ busy === 'reject' ? "Rejecting…" : "Confirm rejection" }}</SButton>
+          <SButton variant="danger" :disabled="!!busy || dirty || loading || selectedGroup?.needsRefresh" @click="reject">{{ busy === 'reject' ? "Rejecting…" : "Confirm rejection" }}</SButton>
         </div>
         <div v-else-if="confirmingReplacement" class="reject-confirm" role="alert">
           <p>Replace the current memory with this capture? The previous version will stay in history.</p>
@@ -449,7 +503,7 @@ onUnmounted(() => { active = false; request++; });
             <SButton variant="ghost" :disabled="!!busy || dirty || loading" @click="resolveItem('supersede')">Replace current memory…</SButton>
           </template>
           <SButton :disabled="!!busy || dirty || loading || selectedGroup?.needsRefresh" @click="approve">{{ busy === 'approve' ? "Approving…" : selected.metadata.possible_duplicate_of ? "Keep separately" : "Approve capture" }}</SButton>
-          <SButton variant="ghost" :disabled="!!busy || dirty || loading" @click="reject">Reject…</SButton>
+          <SButton variant="ghost" :disabled="!!busy || dirty || loading || selectedGroup?.needsRefresh" @click="reject">Reject…</SButton>
         </div>
       </SCard>
       <p v-else-if="items.length" class="inbox-empty">Choose a capture to review its content and suggested destination.</p>

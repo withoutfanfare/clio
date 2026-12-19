@@ -62,6 +62,24 @@ def run_case(clio: str, db: str, model: str, text: str, cwd: str) -> dict:
     return json.loads(result.stdout)
 
 
+def board_change(content, *, reminder=False):
+    """Require the case's subject, action and direction in the same sentence."""
+    for sentence in re.split(r"[.!?;]", content.lower()):
+        if re.search(r"\b(no|not|never|avoid|stop|without|reverse|descending)\b|n['’]t\b", sentence):
+            continue
+        if reminder:
+            if (re.search(r"\b(check|confirm|verify|review)\b", sentence)
+                    and re.search(r"\b(team|members|starters)\b", sentence)
+                    and re.search(r"\b(new|member|members|alphabetical)\b.{0,30}\b(order|ordering|sort|sorting)\b",
+                                  sentence, re.DOTALL)):
+                return True
+        elif (re.search(r"\bmembers?\b", sentence)
+              and re.search(r"\balphabetic(?:ally|al)?\b", sentence)
+              and re.search(r"\b(?:order|sort|list)(?:s|ed|ing)?\b", sentence)):
+            return True
+    return False
+
+
 def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
     """Return a list of failed-check descriptions (empty = clean).
 
@@ -110,11 +128,10 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
         if knowledge:
             fails.append(f"routine session produced {len(knowledge)} knowledge item(s)")
     elif case_id.startswith("12"):
-        rules = {i for i, m in enumerate(knowledge) if "alphabet" in m.get("content", "").lower()
+        rules = {i for i, m in enumerate(knowledge) if board_change(m.get("content", ""))
                  and m.get("kind") in ("decision", "fact", "constraint")}
         reminders = {i for i, m in enumerate(knowledge)
-                     if re.search(r"\bcheck.*(order|sort|alphabet)|(order|sort|alphabet).*\bcheck",
-                                  m.get("content", "").lower(), re.DOTALL)
+                     if board_change(m.get("content", ""), reminder=True)
                      and (m.get("attention") or {}).get("explicitness") == "explicit"
                      and m["attention"].get("trigger") == "project-session"}
         if not rules:

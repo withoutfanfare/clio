@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("scheduler", Path(__file__).with_name("housekeeping-preview.py"))
@@ -45,6 +46,18 @@ class PreviewScheduleTest(unittest.TestCase):
             run.return_value.stdout = json.dumps(self.report).encode()
             scheduler.main()
             return snapshot, run
+
+    def test_replacement_scratch_device_stops_before_inventory_or_decryption(self):
+        real_stat = Path.stat
+
+        def stat(path, *args, **kwargs):
+            if path.name.startswith("clio-health-"):
+                return SimpleNamespace(st_dev=-1)
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", stat), self.assertRaisesRegex(ValueError, "volume changed"):
+            self.run_job()
+        self.assertFalse(self.latest.exists())
 
     def test_scheduled_runs_cannot_use_paid_review(self):
         for flags in (["--review-limit", "1"], ["--terra"], ["--review-limit", "1", "--terra"]):

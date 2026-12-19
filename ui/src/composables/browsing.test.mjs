@@ -346,3 +346,22 @@ test('late activity cannot replace the current project activity', async t => {
   requests[0]([{namespace:'old'}]);await old;
   assert.deepEqual(store.recentActivity,[{namespace:'new'}]);
 });
+
+for (const kept of [[], ['kept']]) {
+  test(`retry a failed pin removal with ${kept.length} remaining pins`, async t => {
+    localStorage.setItem('clio-pinned-ids', JSON.stringify(['old', ...kept]));
+    const store = setup(t, (_command, { memoryId }) => row(memoryId, {
+      knowledge_state: memoryId === 'old' ? 'superseded' : 'current',
+    }));
+    const write = localStorage.setItem;
+    localStorage.setItem = () => { throw new Error('quota'); };
+    t.after(() => { localStorage.setItem = write; });
+    await store.refreshPins();
+    await store.refreshPins();
+    assert.match(store.pinError, /could not be saved/);
+    localStorage.setItem = write;
+    await store.refreshPins();
+    assert.equal(store.pinError, null);
+    assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), kept);
+  });
+}

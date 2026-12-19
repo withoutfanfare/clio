@@ -521,6 +521,7 @@ name = "clio-tauri"
 version = "0.1.0"
 dependencies = [
  "clio-core",
+ "libc",
  "rmcp",
  "rusqlite",
  "serde",

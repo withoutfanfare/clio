@@ -4,62 +4,59 @@ use crate::error::Result;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Keep the subject intact. Changing a ticket number or date alone is not a
-/// contradiction. Only abstract quantities in statements about limits.
+/// Polarity comparisons require the same subject, including any stated values.
 fn policy(text: &str) -> (String, bool) {
     let text = text.to_lowercase().replace('’', "'");
     let words = text
-        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '-' | '_' | '#'))
         .filter(|w| !w.is_empty());
-    let quantity = numbers(&text).count() == 1
-        && words.clone().any(|w| {
-            matches!(
-                w,
-                "limit" | "maximum" | "minimum" | "timeout" | "expires" | "retention" | "threshold"
-            )
-        });
     let mut negative = false;
+    let mut negate_next = false;
     let mut subject = Vec::new();
     for word in words {
-        let term = match word {
+        let (term, inverse) = match word {
             "do" | "does" | "must" | "should" | "always" | "can" | "may" | "an" | "the" | "a" => {
                 continue;
             }
             "no" | "not" | "never" | "cannot" | "don't" | "doesn't" | "mustn't" | "shouldn't"
             | "can't" => {
-                negative = true;
+                negate_next = !negate_next;
                 continue;
             }
-            "disallow" | "deny" | "forbid" | "avoid" => {
-                negative = true;
-                "allow"
-            }
-            "forbidden" | "prohibited" | "disallowed" | "denied" => {
-                negative = true;
-                "allowed"
-            }
-            "disable" => {
-                negative = true;
-                "enable"
-            }
-            "disabled" => {
-                negative = true;
-                "enabled"
-            }
-            "false" => {
-                negative = true;
-                "true"
-            }
-            "optional" => {
-                negative = true;
-                "required"
-            }
-            _ if quantity && word.chars().all(|c| c.is_ascii_digit()) => "#",
-            _ => word,
+            "disallow" | "deny" | "forbid" | "avoid" => ("allow", true),
+            "forbidden" | "prohibited" | "disallowed" | "denied" => ("allowed", true),
+            "disable" => ("enable", true),
+            "disabled" => ("enabled", true),
+            "false" => ("true", true),
+            "optional" => ("required", true),
+            _ => (word, false),
         };
+        negative |= negate_next ^ inverse;
+        negate_next = false;
         subject.push(term);
     }
     (subject.join(" "), negative)
+}
+
+/// Abstract a value only when the preceding words identify it as a limit.
+/// Ticket numbers, dates and other identifiers remain part of the subject.
+fn limit_template(subject: &str) -> Option<String> {
+    let mut words: Vec<_> = subject.split_whitespace().collect();
+    let mut expect_value = false;
+    for word in &mut words {
+        match *word {
+            "limit" | "maximum" | "minimum" | "timeout" | "expires" | "retention" | "threshold" => {
+                expect_value = true;
+            }
+            "of" | "is" | "be" | "set" | "to" | "at" | "in" | "after" => {}
+            value if expect_value && value.bytes().all(|c| c.is_ascii_digit()) => {
+                *word = "#";
+                return Some(words.join(" "));
+            }
+            _ => expect_value = false,
+        }
+    }
+    None
 }
 
 fn numbers(text: &str) -> impl Iterator<Item = &str> {
@@ -92,12 +89,22 @@ fn contradictions(
         }
     }
     let mut subjects = HashMap::new();
+    let mut limits = HashMap::new();
     for (i, row) in rows.iter().enumerate() {
         let (subject, negative) = policy(&row.content);
         if subject.split_whitespace().count() < 2 {
             continue;
         }
-        let quantity = subject.contains('#');
+        if !negative {
+            if let Some(template) = limit_template(&subject) {
+                let j = *limits.entry((&row.namespace, template)).or_insert(i);
+                if j != i && numbers(&rows[j].content).ne(numbers(&row.content)) {
+                    pairs
+                        .entry((j, i))
+                        .or_insert("The same limit appears with different values.");
+                }
+            }
+        }
         let (j, previous) = *subjects
             .entry((&row.namespace, subject))
             .or_insert((i, negative));
@@ -105,10 +112,6 @@ fn contradictions(
             pairs
                 .entry((j, i))
                 .or_insert("The same statement has opposing instructions or polarity.");
-        } else if quantity && j != i && numbers(&rows[j].content).ne(numbers(&row.content)) {
-            pairs
-                .entry((j, i))
-                .or_insert("The same limit appears with different values.");
         }
     }
     Ok(pairs)
@@ -196,7 +199,8 @@ pub(super) fn scan(conn: &Connection, rows: &[Record], deep: bool) -> Result<Vec
         }
     }
 
-    // Compare only to keepers. A~B and B~C never implies A~C.
+    // A matched vector can still be the only evidence of a conflict. Only
+    // keepers can anchor duplicate proposals, so A~B and B~C never imply A~C.
     let mut order: Vec<_> = (0..rows.len())
         .filter(|i| {
             !rows[*i].open && rows[*i].kind != "task" && !rows[*i].content.trim().is_empty()
@@ -205,15 +209,14 @@ pub(super) fn scan(conn: &Connection, rows: &[Record], deep: bool) -> Result<Vec
     order.sort_by_key(|&i| {
         std::cmp::Reverse((rows[i].importance, &rows[i].updated_at, &rows[i].id))
     });
-    let mut exact = HashMap::new();
-    let mut spaces: HashMap<_, Vec<(usize, &[f32])>> = HashMap::new();
+    let mut exact: HashMap<_, Vec<usize>> = HashMap::new();
+    let mut spaces: HashMap<_, Vec<(usize, &[f32], bool)>> = HashMap::new();
     for i in order {
         let row = &rows[i];
         let key = (&row.namespace, row.content.trim());
         let mut matched = exact
             .get(&key)
-            .copied()
-            .filter(|&j| compatible(&rows[j], row))
+            .and_then(|keepers| keepers.iter().copied().find(|&j| compatible(&rows[j], row)))
             .map(|j| {
                 (
                     j,
@@ -222,9 +225,9 @@ pub(super) fn scan(conn: &Connection, rows: &[Record], deep: bool) -> Result<Vec
             });
 
         if let Some((model, v)) = vectors.get(&i) {
-            let keepers = spaces.entry((&row.namespace, model, v.len())).or_default();
+            let candidates = spaces.entry((&row.namespace, model, v.len())).or_default();
             let mut best = if matched.is_some() { 1.0 } else { 0.0 };
-            for &(j, other) in keepers.iter() {
+            for &(j, other, keeper) in candidates.iter() {
                 let cross_kind = rows[j].kind != row.kind;
                 let threshold = if !deep || cross_kind { 0.95 } else { 0.91 };
                 let Some(score) = cosine_above(v, other, threshold) else {
@@ -234,7 +237,11 @@ pub(super) fn scan(conn: &Connection, rows: &[Record], deep: bool) -> Result<Vec
                     conflicts.entry((i.min(j), i.max(j))).or_insert(
                         "Closely matching statements differ in their instructions or polarity.",
                     );
-                } else if score > best && (!cross_kind || deep) && compatible(&rows[j], row) {
+                } else if keeper
+                    && score > best
+                    && (!cross_kind || deep)
+                    && compatible(&rows[j], row)
+                {
                     best = score;
                     let reason = format!(
                         "Same namespace and model, with a cosine similarity of {score:.3}."
@@ -242,14 +249,12 @@ pub(super) fn scan(conn: &Connection, rows: &[Record], deep: bool) -> Result<Vec
                     matched = Some((j, reason));
                 }
             }
-            if matched.is_none() {
-                keepers.push((i, v));
-            }
+            candidates.push((i, v, matched.is_none()));
         }
         if let Some((j, reason)) = matched {
             duplicates.push((j, i, reason));
         } else {
-            exact.entry(key).or_insert(i);
+            exact.entry(key).or_default().push(i);
         }
     }
 
@@ -328,6 +333,21 @@ mod tests {
         assert_eq!(found[0].category, "duplicate");
         assert_eq!(found[0].records[0].id, "m1");
         assert_eq!(found[0].records[1].id, "m0");
+    }
+
+    #[test]
+    fn an_incompatible_title_does_not_mask_later_exact_matches() {
+        let (conn, mut rows) = sample(&["Use the signed artefact."; 3]);
+        rows[0].importance = 5;
+        rows[0].title = "Release 1".into();
+        rows[1].importance = 4;
+        rows[1].title = "Release 2".into();
+        rows[2].title = "Release 2".into();
+        let found = scan(&conn, &rows, false).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].category, "duplicate");
+        assert_eq!(found[0].records[0].id, "m1");
+        assert_eq!(found[0].records[1].id, "m2");
     }
 
     #[test]
@@ -415,6 +435,79 @@ mod tests {
     }
 
     #[test]
+    fn grammatical_negation_reverses_a_negative_predicate() {
+        let (conn, rows) = sample(&[
+            "Do not disable automatic exports.",
+            "Enable automatic exports.",
+            "Automatic imports are not forbidden.",
+            "Automatic imports are allowed.",
+            "The receipt is not required.",
+            "The receipt is optional.",
+        ]);
+        assert!(scan(&conn, &rows, false).unwrap().is_empty());
+        let (conn, rows) = sample(&[
+            "Do not disable automatic exports.",
+            "Disable automatic exports.",
+        ]);
+        assert_eq!(
+            scan(&conn, &rows, false).unwrap()[0].category,
+            "contradiction"
+        );
+    }
+
+    #[test]
+    fn limits_preserve_identifiers_and_compare_polarity_on_the_actual_value() {
+        for bodies in [
+            [
+                "The timeout is not 30 seconds.",
+                "The timeout is 45 seconds.",
+            ],
+            [
+                "The timeout is not 30 seconds.",
+                "The timeout is not 45 seconds.",
+            ],
+            [
+                "Fix CLIO-42 before changing the timeout.",
+                "Fix CLIO-43 before changing the timeout.",
+            ],
+            [
+                "Check the timeout in CLIO-42.",
+                "Check the timeout in CLIO-43.",
+            ],
+            [
+                "Change the limit for tenant 42.",
+                "Change the limit for tenant 43.",
+            ],
+        ] {
+            let (conn, rows) = sample(&bodies);
+            assert!(scan(&conn, &rows, false).unwrap().is_empty());
+        }
+        let (conn, rows) = sample(&[
+            "The timeout is not 30 seconds.",
+            "The timeout is 45 seconds.",
+            "The timeout is 30 seconds.",
+            "CLIO-42 has a limit of 15 runs.",
+            "CLIO-42 has a limit of 20 runs.",
+        ]);
+        let pairs = scan(&conn, &rows, false)
+            .unwrap()
+            .into_iter()
+            .map(|item| {
+                assert_eq!(item.category, "contradiction");
+                (item.records[0].id.clone(), item.records[1].id.clone())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pairs,
+            [
+                ("m0".into(), "m2".into()),
+                ("m1".into(), "m2".into()),
+                ("m3".into(), "m4".into())
+            ]
+        );
+    }
+
+    #[test]
     fn never_combines_version_changes_or_flipped_rules_even_with_identical_vectors() {
         for bodies in [
             ["Install release v1.4.0.", "Use release v1.4.1."],
@@ -448,6 +541,24 @@ mod tests {
         let found = scan(&conn, &rows, true).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].category, "contradiction");
+    }
+
+    #[test]
+    fn a_matched_record_can_be_the_only_vector_for_a_conflict() {
+        let (conn, mut rows) = sample(&[
+            "Allow automatic production deployment during business hours.",
+            "Allow automatic production deployment during business hours.",
+            "Never allow automatic production deployment during normal business hours.",
+        ]);
+        rows[0].importance = 5;
+        rows[1].importance = 4;
+        store_embedding(&conn, "m1", "test", 2, &[1., 0.]).unwrap();
+        store_embedding(&conn, "m2", "test", 2, &[0.99, 0.1]).unwrap();
+        let found = scan(&conn, &rows, true).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].category, "contradiction");
+        assert_eq!(found[0].records[0].id, "m1");
+        assert_eq!(found[0].records[1].id, "m2");
     }
 
     #[test]

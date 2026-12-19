@@ -420,8 +420,8 @@ export async function inboxList(): Promise<ReviewItem[]> {
   return invoke<ReviewItem[]>("cmd_inbox_list");
 }
 
-export async function inboxGroups(proposalCursor?: string): Promise<ReviewGroup[]> {
-  return invoke<ReviewGroup[]>("cmd_inbox_groups", { proposalCursor });
+export async function inboxGroups(proposalCursor?: string, reviewId?: string): Promise<ReviewGroup[]> {
+  return invoke<ReviewGroup[]>("cmd_inbox_groups", { proposalCursor, reviewId });
 }
 
 export async function inboxResolve(reviewId: string, decision: "same" | "supersede", revision: string): Promise<Memory> {

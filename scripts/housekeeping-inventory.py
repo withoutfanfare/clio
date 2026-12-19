@@ -90,9 +90,11 @@ def local(home):
                     projects.update(slug(alias) for alias in aliases(path))
                 except (OSError, ValueError, subprocess.SubprocessError):
                     complete = False
+            if ".git" in markers:
                 # Linked worktrees can also sit inside a main checkout.
                 dirs[:] = [d for d in dirs if d in ("worktrees", ".worktrees")]
             else:
+                # A manifest may belong to a workspace containing separate repositories.
                 dirs[:] = [d for d in dirs if d not in SKIP and not d.startswith(".")]
             if len(path.relative_to(root).parts) >= 8:
                 dirs.clear()

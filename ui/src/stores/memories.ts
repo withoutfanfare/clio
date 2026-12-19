@@ -170,6 +170,7 @@ export const useMemoryStore = defineStore("memories", () => {
   let pinsRefreshedAt = 0;
   let pinsInFlight: Promise<void> | null = null;
   let pinRequest = 0;
+  let pendingPinWrite = false;
 
   function matchesCollection(memory: RecallItem) {
     return (!selectedNamespace.value || memory.namespace === selectedNamespace.value)
@@ -194,9 +195,9 @@ export const useMemoryStore = defineStore("memories", () => {
 
   async function refreshPins(force = false) {
     if (!force && pinsInFlight) return pinsInFlight;
-    if (!force && Date.now() - pinsRefreshedAt < 60_000) return;
+    if (!force && !pendingPinWrite && Date.now() - pinsRefreshedAt < 60_000) return;
     const ids = pinnedIds.value.slice(0, MAX_PINS);
-    if (!ids.length) return;
+    if (!ids.length && !pendingPinWrite) return;
     const request = ++pinRequest;
     pinsRefreshedAt = Date.now();
     pinsInFlight = (async () => {
@@ -223,8 +224,12 @@ export const useMemoryStore = defineStore("memories", () => {
       if (failed) problems.push(`${failed} pinned ${failed === 1 ? "memory could" : "memories could"} not be loaded. Pin preferences are kept.`);
       if (superseded.size) {
         pinnedIds.value = pinnedIds.value.filter(id => !superseded.has(id));
+        pendingPinWrite = true;
+      }
+      if (pendingPinWrite) {
         try {
           localStorage.setItem("clio-pinned-ids", JSON.stringify(pinnedIds.value));
+          pendingPinWrite = false;
         } catch {
           problems.push("A replaced memory was unpinned, but the change could not be saved on this device.");
         }
@@ -264,6 +269,7 @@ export const useMemoryStore = defineStore("memories", () => {
       pinnedIds.value = [...pinnedIds.value, memoryId];
     }
     localStorage.setItem("clio-pinned-ids", JSON.stringify(pinnedIds.value));
+    pendingPinWrite = false;
     const memory = items.value.find(item => item.id === memoryId) ?? (drawerMemory.value?.id === memoryId ? drawerMemory.value : null);
     if (memory && isPinned(memoryId)) {
       pinnedRecords.value = new Map(pinnedRecords.value).set(memoryId, { ...memory, rank: null, linked_from: null });

@@ -87,10 +87,10 @@ pub struct Report {
     pub findings: Vec<Finding>,
 }
 
-// Omit sensitive-looking material from the evidence, even in the private report.
-fn snippet(value: &str, limit: usize) -> String {
+fn sensitive(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    if [
+    [
+        "[withheld]",
         "password",
         "secret",
         "token",
@@ -107,6 +107,13 @@ fn snippet(value: &str, limit: usize) -> String {
         "api key",
         "signature=",
         "private key",
+        "recovery code",
+        "recovery-code",
+        "recovery_code",
+        "backup code",
+        "sshpass",
+        "--pass",
+        "--auth",
         "sk-",
         "ghp-",
         "github_pat_",
@@ -115,12 +122,24 @@ fn snippet(value: &str, limit: usize) -> String {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+        // Short command arguments can carry credentials even without a label.
+        || (lower.contains("redis-cli") || lower.contains("valkey-cli")) && lower.contains("-a")
+        || lower.contains("mysql") && lower.contains("-p")
+        || lower.contains("curl") && (lower.contains("-u") || lower.contains("--user"))
+        // Eight numeric groups, including a recovery key with no label.
+        || value.split(|c: char| !c.is_ascii_digit() && c != '-').any(|token| {
+            token.trim_matches('-').split('-').take_while(|s| !s.is_empty()).count() >= 8
+        })
         || value.split_whitespace().any(|word| {
             word.len() >= 28
                 && word.chars().any(|c| c.is_ascii_digit())
                 && word.chars().any(|c| c.is_ascii_alphabetic())
         })
-    {
+}
+
+// Omit sensitive-looking material from the evidence, even in the private report.
+fn snippet(value: &str, limit: usize) -> String {
+    if sensitive(value) {
         return "[withheld]".into();
     }
     let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -262,7 +281,7 @@ fn repositories(
         .hosts
         .iter()
         .filter(|h| h.complete && !h.projects.is_empty() && !h.name.trim().is_empty())
-        .map(|h| h.name.to_ascii_lowercase())
+        .map(|h| h.name.trim().to_ascii_lowercase())
         .collect();
     let complete = hosts.len() >= 2 && inv.github.complete && !inv.github.active.is_empty();
     if !complete {
@@ -378,65 +397,89 @@ fn terms(text: &str) -> HashSet<String> {
         .collect()
 }
 
-// Limit supporting evidence to later, same-project records with a meaningful
-// overlap. A match suggests where to look, never that the action was completed.
-fn corroboration<'a>(
-    record: &Record,
-    candidates: &[(&'a Record, HashSet<String>)],
-    since: &str,
-) -> Option<&'a Record> {
-    let target = terms(&format!("{} {}", record.title, record.content));
-    candidates
-        .iter()
-        .filter(|(r, _)| r.updated_at.as_str() > since && !r.open && r.kind != "task")
-        .filter_map(|(r, other)| {
-            let common = target.intersection(other).count();
-            let score = 100 * common / target.len().max(1);
-            (common >= 3 && score >= 45).then_some((score, common, *r))
-        })
-        .max_by_key(|(score, n, _)| (*score, *n))
-        .map(|(_, _, r)| r)
+#[derive(Default)]
+struct Signals<'a> {
+    records: Vec<&'a Record>,
+    by_term: HashMap<String, Vec<usize>>,
 }
 
-fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Vec<(&'a Record, HashSet<String>)> {
-    group
-        .iter()
-        .filter_map(|&r| {
-            let text = format!("{} {}", r.title, r.content).to_lowercase();
-            let words = format!(
-                " {} ",
-                text.split(|c: char| !c.is_alphanumeric())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            if [
-                " not ",
-                " never ",
-                " pending ",
-                " yet ",
-                " unverified ",
-                " unresolved ",
-                " incomplete ",
-                " hasn t ",
-                " isn t ",
-                " wasn t ",
-                " still needs ",
-                " should be ",
-                " will be ",
-                " must be ",
-            ]
-            .iter()
-            .any(|w| words.contains(w))
-            {
-                return None;
+// Count shared terms only in records reached through the namespace's index.
+// A match suggests where to look, never that the action was completed.
+fn corroboration<'a>(record: &Record, candidates: &Signals<'a>, since: &str) -> Option<&'a Record> {
+    let target = terms(&format!("{} {}", record.title, record.content));
+    if target.len() < 3 {
+        return None;
+    }
+    let mut counts = HashMap::new();
+    for term in &target {
+        if let Some(indices) = candidates.by_term.get(term) {
+            for &i in indices {
+                // The scan visits each namespace in descending update order.
+                if candidates.records[i].updated_at.as_str() <= since {
+                    break;
+                }
+                *counts.entry(i).or_insert(0usize) += 1;
             }
-            markers
-                .iter()
-                .any(|m| words.contains(&format!(" {} ", m.trim())))
-                .then(|| (r, terms(&text)))
-        })
-        .collect()
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|&(_, common)| common >= 3 && 100 * common >= 45 * target.len())
+        // Preserve the previous tie-break in scan order.
+        .max_by_key(|&(i, common)| (common, i))
+        .map(|(i, _)| candidates.records[i])
+}
+
+fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
+    let mut index = Signals::default();
+    for &r in group {
+        if r.open || r.kind == "task" {
+            continue;
+        }
+        let text = format!("{} {}", r.title, r.content).to_lowercase();
+        let words = format!(
+            " {} ",
+            text.split(|c: char| !c.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if [
+            " not ",
+            " never ",
+            " pending ",
+            " yet ",
+            " unverified ",
+            " unresolved ",
+            " incomplete ",
+            " hasn t ",
+            " isn t ",
+            " wasn t ",
+            " still needs ",
+            " should be ",
+            " will be ",
+            " must be ",
+        ]
+        .iter()
+        .any(|w| words.contains(w))
+        {
+            continue;
+        }
+        if markers
+            .iter()
+            .any(|m| words.contains(&format!(" {} ", m.trim())))
+        {
+            for term in terms(&text) {
+                index
+                    .by_term
+                    .entry(term)
+                    .or_default()
+                    .push(index.records.len());
+            }
+            index.records.push(r);
+        }
+    }
+    index
 }
 
 fn follow_ups(
@@ -515,9 +558,11 @@ fn workflows(
     groups: &BTreeMap<&str, Vec<&Record>>,
     report: &mut Report,
 ) -> Result<()> {
-    let mut stmt=conn.prepare("SELECT DISTINCT m.id FROM memory_events e JOIN memories m ON m.id=e.memory_id
-        WHERE e.event_type='feedback' AND e.reason='stale' AND e.created_at>=m.updated_at
-        AND coalesce(json_extract(e.metadata_json,'$.memory_updated_at'),m.updated_at)=m.updated_at")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT DISTINCT m.id FROM memory_events e JOIN memories m ON m.id=e.memory_id
+        WHERE e.event_type='feedback' AND e.reason='stale' AND {}",
+        crate::knowledge::FEEDBACK_FOR_REVISION
+    ))?;
     let stale: HashSet<String> = stmt
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;

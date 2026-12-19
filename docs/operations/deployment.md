@@ -565,6 +565,7 @@ only the variables for that host.
 | Variable | Where | Value |
 |---|---|---|
 | `CLIO_BACKUP_REMOTE` | Both | A dedicated prefix such as `vault:backups/clio`, without a trailing slash |
+| `CLIO_BACKUP_ENDPOINT` | Direct rclone routes only | Independently confirmed destination hostname for SFTP, WebDAV or custom endpoints. For a provider's built-in endpoint use `service:<type>`, for example `service:s3`. |
 | `CLIO_DB_PATH` | Atlas | Defaults to `$HOME/.local/share/clio/memory.db` |
 | `CLIO_BACKUP_RECIPIENT` | Atlas | Public age recipient beginning with `age1` |
 | `CLIO_BACKUP_IDENTITY` | Recovery host | Absolute path to the matching private identity |
@@ -576,6 +577,14 @@ Record the number once with `python3 -c 'import os; print(os.stat(os.environ["TM
 If the device changes after a restart, verify the mount before updating the
 recorded value. Do not calculate it inside the scheduled job. Recovery rejects
 a named local or wrapped rclone backend. Only isolated tests may set `CLIO_RECOVERY_LOCAL_TEST=1`.
+
+For direct uploads, set the endpoint on both machines from the recovery
+provisioning record. Clio compares the named configuration against that
+setting before uploading, checking or rotating backups. It refuses local
+addresses, SFTP command overrides, proxies configured on the SFTP backend
+and environment overrides of the selected remote. This check cannot prove
+where a remote provider physically stores its data. The Mac pull route below
+does not use this setting.
 
 For a Mac that can reach Atlas over SSH, set `CLIO_PULL_ATLAS=1` on the
 Mac instead of granting Atlas access to the destination. Install the helper
@@ -594,7 +603,7 @@ Run the jobs manually before scheduling. Source the corresponding environment
 file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
 
 - `--backup` takes a read-only SQLite online backup, checks the independent
-  file for integrity, references, the supported schema through migration 018,
+  file for integrity, references, a supported schema (018 or 019),
   stored knowledge (archived included) and working inbox, tag, link, attention, checkpoint and search queries, encrypts
   it, uploads just the ciphertext and checks the downloaded bytes against
   the original ciphertext digest. Settings, credentials and hooks stay out
@@ -603,12 +612,15 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   SHA-256 digest from outside Atlas. Missing or corrupt
   generations, a newest snapshot older than 36 hours or a timestamp more than
   five minutes ahead all fail. Only the drill proves that a copy decrypts.
-- `--drill` downloads the latest fresh generation, verifies the ciphertext
+- `--drill` reports the age of the newest generation and tests it even if it is
+  over 36 hours old. It still rejects an invalid future timestamp. A successful
+  drill on an older copy leaves the freshness alert in place. It verifies the ciphertext
   digest, decrypts it in a private temporary directory and repeats the
   standalone SQLite checks. It never opens the live database or writes back.
   The temporary files are removed on exit. A real restore is a separate
   human operation during a controlled outage.
-- `--rotate-backups` checks both newest generations as in the drill before
+- `--rotate-backups` requires a fresh newest generation and checks both
+  newest generations as in the drill before
   expiring older matching `clio-v1-<UTC>-<digest>.db.age` objects beyond
   `CLIO_BACKUP_KEEP`. Other names and subdirectories are ignored. Run only
   on a dedicated prefix with a confirmed retention policy.

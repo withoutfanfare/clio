@@ -75,6 +75,9 @@ mockIPC(async (command, a = {}) => {
             return action;
         case 'cmd_capture_queue_health': return { pending: 4, processing: null, dead: 2, oldest_pending_age_secs: 7500, scope: 'local', checked_at: now(), unavailable_buckets: ['processing'] };
         case 'cmd_inbox_list': return structuredClone(inbox);
+        case 'cmd_inbox_groups': return structuredClone(inbox
+            .filter(item => !a.reviewId || item.id === a.reviewId)
+            .map(item => ({ current: null, group_id: item.id, items: [item] })));
         case 'cmd_inbox_approve': {
             const i = inbox.find(i => i.id === a.reviewId);
             if (!i)

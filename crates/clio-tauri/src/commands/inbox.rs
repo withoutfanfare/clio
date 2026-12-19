@@ -46,7 +46,13 @@ pub async fn cmd_inbox_list(state: State<'_, AppState>) -> Result<Vec<ReviewItem
 pub async fn cmd_inbox_groups(
     app: AppHandle,
     proposal_cursor: Option<String>,
+    review_id: Option<String>,
 ) -> Result<Vec<ReviewGroup>, CommandError> {
+    if review_id.is_some() && proposal_cursor.is_some() {
+        return Err(CommandError::Core(
+            "Choose a capture or an evidence page.".into(),
+        ));
+    }
     const GROUPS: u32 = 100;
     const PROPOSALS: u32 = clio_core::review::DEFAULT_PROPOSAL_LIMIT;
     if let Some(remote) = app.state::<AppState>().remote() {
@@ -56,6 +62,7 @@ pub async fn cmd_inbox_groups(
                 serde_json::json!({
                     "action": "groups", "limit": GROUPS, "response_format": "json",
                     "proposal_limit": PROPOSALS, "proposal_cursor": proposal_cursor,
+                    "review_id": review_id,
                 }),
             )
             .await;
@@ -63,11 +70,12 @@ pub async fn cmd_inbox_groups(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let local = state.local()?;
-        Ok(match &proposal_cursor {
-            Some(cursor) => {
+        Ok(match (&review_id, &proposal_cursor) {
+            (Some(id), _) => clio_core::review::group_for_review(&local.conn, id)?,
+            (None, Some(cursor)) => {
                 clio_core::review::list_group_after(&local.conn, cursor, PROPOSALS)?
             }
-            None => clio_core::review::list_groups(&local.conn, GROUPS, PROPOSALS)?,
+            (None, None) => clio_core::review::list_groups(&local.conn, GROUPS, PROPOSALS)?,
         })
     })
     .await

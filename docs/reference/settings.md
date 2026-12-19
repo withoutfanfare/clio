@@ -72,8 +72,15 @@ can extend the total to five (`capture::MAX_KNOWLEDGE_ATOMS`). A session has a
 budget of five new knowledge items across checkpoints, including pending and
 edited proposals (`checkpoint::SESSION_KNOWLEDGE_BUDGET`). Repeat sightings,
 explicit commitments and the first piece of evidence per known open or
-snoozed follow-up in a session do not use this budget. Completion evidence marked as status expires after
-30 days. A person still decides whether to close the follow-up.
+snoozed follow-up in a session do not use this budget. The follow-up must
+belong to the same workspace or be global. Both checkpoints and
+`clio distill` record stored evidence as a `resolution_candidate` for human
+review. The follow-up stays open or snoozed. Completion evidence marked
+as status expires after 30 days.
+
+When `clio distill` receives a source reference, each item keeps its original
+position in the model response. Retrying the same response preserves that
+reference even if Clio now skips an earlier item.
 
 An exact repeat records a sighting. A wording variant explicitly confirmed
 as the same fact can also record a sighting while the reviewed version stays

@@ -124,6 +124,8 @@ fn a_missing_folder_requires_independent_complete_inventories() {
     inventory["hosts"][1]["complete"] = json!(true);
     inventory["hosts"][1]["name"] = json!("MBPRO");
     check(&inventory, &["project:old"], true);
+    inventory["hosts"][1]["name"] = json!(" MBPRO ");
+    check(&inventory, &["project:old"], true);
 }
 
 #[test]
@@ -251,4 +253,77 @@ fn workflow_review_needs_a_newer_instruction_in_the_same_project() {
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].records[0].id, "guide");
     assert_eq!(findings[0].records[1].id, "early");
+}
+
+#[test]
+fn workflow_evidence_uses_distinct_terms_and_preserves_the_strongest_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    for (id, content) in [
+        ("guide", "Run copper package signing script"),
+        ("weak", "Copper copper package package retired"),
+        ("related", "Copper package script deprecated"),
+        ("best", "Copper package signing script deprecated"),
+        ("negated", "Copper package signing script not retired"),
+    ] {
+        record(&db, id, "project:demo", content);
+    }
+    db.execute(
+        "UPDATE memories SET updated_at='2021-01-01T00:00:00Z' WHERE id!='guide'",
+        [],
+    )
+    .unwrap();
+    let report = preview(&path, Cadence::Monthly, None).unwrap();
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.category == "workflow" && f.records[0].id == "guide")
+        .unwrap();
+    assert_eq!(finding.records[1].id, "best");
+    db.execute(
+        "UPDATE memories SET kind='task' WHERE id IN ('best', 'related')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        preview(&path, Cadence::Monthly, None)
+            .unwrap()
+            .findings
+            .iter()
+            .all(|f| f.category != "workflow")
+    );
+}
+
+#[test]
+fn stale_workflow_feedback_uses_its_recorded_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    record(
+        &db,
+        "guide",
+        "project:demo",
+        "Run copper package signing script",
+    );
+    db.execute(
+        "INSERT INTO memory_events (id, memory_id, event_type, reason, metadata_json, created_at)
+         VALUES ('feedback', 'guide', 'feedback', 'stale', ?1, '2020-01-01T00:00:00.345Z')",
+        [json!({"memory_updated_at":"2020-01-01T00:00:00Z"}).to_string()],
+    )
+    .unwrap();
+    let report = preview(&path, Cadence::Monthly, None).unwrap();
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].category, "workflow");
+    db.execute(
+        "UPDATE memories SET updated_at='2020-01-01T00:00:00.100Z' WHERE id='guide'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        preview(&path, Cadence::Monthly, None)
+            .unwrap()
+            .findings
+            .is_empty()
+    );
 }

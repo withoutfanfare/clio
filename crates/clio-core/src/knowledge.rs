@@ -37,6 +37,12 @@ impl KnowledgeState {
 pub(crate) const CURRENT_SQL: &str = " AND NOT EXISTS (
     SELECT 1 FROM memory_links s WHERE s.to_memory_id = m.id AND s.relationship = 'supersedes')";
 
+// A recorded revision is authoritative. For legacy UTC events compare the
+// timestamps without the trailing Z so fractional seconds sort correctly.
+pub(crate) const FEEDBACK_FOR_REVISION: &str = "COALESCE(
+    json_extract(e.metadata_json, '$.memory_updated_at') = m.updated_at,
+    rtrim(e.created_at, 'Z') >= rtrim(m.updated_at, 'Z'))";
+
 /// Follow a chain of explicit replacements. Never choose between competing revisions.
 pub fn current_replacement(conn: &Connection, id: &str) -> Result<Option<String>> {
     let mut stmt = conn.prepare_cached(
@@ -94,26 +100,25 @@ pub(crate) fn annotate<'a>(
         return Ok(());
     }
     let ids: Vec<_> = page.iter().map(|m| &m.id).collect();
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT wanted.key,
            CASE WHEN COUNT(s.from_memory_id) = 1 THEN MIN(s.from_memory_id) END,
            EXISTS (SELECT 1 FROM memory_links l JOIN memories other
              ON other.id = CASE WHEN l.from_memory_id = m.id THEN l.to_memory_id ELSE l.from_memory_id END
              WHERE (l.from_memory_id = m.id OR l.to_memory_id = m.id) AND l.relationship = 'contradicts'
-               AND other.archived_at IS NULL
+               AND other.id != m.id AND other.archived_at IS NULL
                AND (other.valid_until IS NULL OR datetime(other.valid_until) > datetime('now'))
                AND NOT EXISTS (SELECT 1 FROM memory_links s WHERE s.to_memory_id = other.id
                                AND s.relationship = 'supersedes')),
            (SELECT MAX(CASE reason WHEN 'wrong' THEN 3 WHEN 'stale' THEN 2 WHEN 'useful' THEN 1 END)
             FROM memory_events e WHERE e.memory_id = m.id AND e.event_type = 'feedback'
-              AND e.created_at >= m.updated_at
-              AND COALESCE(json_extract(e.metadata_json,'$.memory_updated_at'),m.updated_at) = m.updated_at),
+              AND {FEEDBACK_FOR_REVISION}),
            m.valid_until IS NOT NULL AND datetime(m.valid_until) <= datetime('now'),
            COUNT(s.from_memory_id) > 0
          FROM json_each(?1) wanted JOIN memories m ON m.id = wanted.value
          LEFT JOIN memory_links s ON s.to_memory_id = m.id AND s.relationship = 'supersedes'
-         GROUP BY wanted.key",
-    )?;
+         GROUP BY wanted.key"
+    ))?;
     let mut rows = stmt.query([serde_json::to_string(&ids)?])?;
     while let Some(row) = rows.next()? {
         let m = &mut page[row.get::<_, usize>(0)?];
@@ -165,6 +170,56 @@ pub(crate) fn protect_history(conn: &Connection, ids: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{db, repository, settings::Settings};
+
+    #[test]
+    fn self_links_and_feedback_respect_the_reviewed_revision() {
+        let conn = db::open_in_memory().unwrap();
+        let input = serde_json::from_value(serde_json::json!({"content": "rule"})).unwrap();
+        let id = repository::remember(&conn, &input, &Settings::default())
+            .unwrap()
+            .id;
+        let state = || repository::get_raw(&conn, &id).unwrap().knowledge_state;
+        let revision = "2026-07-01T12:00:00Z";
+        conn.execute(
+            "UPDATE memories SET updated_at=?1 WHERE id=?2",
+            params![revision, id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory_links VALUES (?1, ?1, 'contradicts', '{}', ?2)",
+            params![id, revision],
+        )
+        .unwrap();
+        assert_eq!(state(), KnowledgeState::Current);
+
+        let vote = |key: &str, reason: &str, metadata: &str| {
+            conn.execute(
+                "INSERT INTO memory_events (id, memory_id, event_type, reason, metadata_json, created_at)
+                 VALUES (?1, ?2, 'feedback', ?3, ?4, '2026-07-01T12:00:00.1Z')",
+                params![key, id, reason, metadata],
+            ).unwrap();
+        };
+        vote(
+            "prior",
+            "wrong",
+            r#"{"memory_updated_at":"2026-06-01T00:00:00Z"}"#,
+        );
+        assert_eq!(state(), KnowledgeState::Current);
+        vote("old-format", "stale", "{}");
+        assert_eq!(state(), KnowledgeState::NeedsVerification);
+        vote(
+            "current",
+            "wrong",
+            r#"{"memory_updated_at":"2026-07-01T12:00:00Z"}"#,
+        );
+        assert_eq!(state(), KnowledgeState::Disputed);
+        conn.execute(
+            "UPDATE memories SET updated_at='2026-07-01T12:00:00.11Z' WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+        assert_eq!(state(), KnowledgeState::Current);
+    }
 
     #[test]
     fn deleting_one_side_of_a_fork_repairs_the_history() {

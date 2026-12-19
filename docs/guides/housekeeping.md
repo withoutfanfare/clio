@@ -55,7 +55,10 @@ GPT-4.1 mini assesses up to 10 eligible pairs here. The limit of 1–100 pairs
 applies across all selected projects combined.
 Optional `--terra` sends each uncertain pair to Terra for one more opinion.
 The model can only add a label. It cannot change a proposal or act on it.
-Filtering may miss sensitive content. Review the local preview first.
+Clio checks titles, excerpts and sources before sending a pair to either
+model. It skips pairs containing recognised credentials in command arguments
+or numeric recovery codes. Filtering may miss sensitive content. Review
+the local preview first.
 
 ## Scheduled previews on the MacBook Pro
 

@@ -597,6 +597,20 @@ const MIGRATIONS: &[Migration] = &[
               );
         "#,
     },
+    Migration {
+        version: "019_review_evidence_seek",
+        // Continuations look up the original target of each proposal, including
+        // any earlier versions of the group's current memory.
+        sql: r#"
+            CREATE INDEX IF NOT EXISTS idx_review_evidence_seek ON review_queue (
+                suggested_namespace, suggested_kind,
+                json_extract(metadata_json, '$.possible_duplicate_of'),
+                rtrim(created_at, 'Z') || ' ' || id
+            ) WHERE status IN ('pending', 'edited')
+                AND json_valid(metadata_json)
+                AND json_type(metadata_json, '$.possible_duplicate_of') = 'text';
+        "#,
+    },
 ];
 
 /// Run all pending migrations inside a transaction.

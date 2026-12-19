@@ -618,7 +618,7 @@ struct InboxParams {
     #[serde(default)]
     revision: Option<String>,
 
-    /// Review item ID (same/supersede/approve/reject/edit).
+    /// Review item ID (same/supersede/approve/reject/edit), or one pending comparison (groups).
     #[serde(default, alias = "id")]
     review_id: Option<String>,
 
@@ -626,7 +626,7 @@ struct InboxParams {
     #[serde(default = "default_inbox_limit")]
     limit: u32,
 
-    /// Proposals to return per group (groups), at most 100.
+    /// Proposals per group (groups), sharing a total budget of 100 per reply.
     #[serde(default = "default_proposal_limit")]
     proposal_limit: u32,
 
@@ -2166,6 +2166,17 @@ fn review_item_md(item: &clio_core::review::ReviewItem) -> String {
     md
 }
 
+fn comparison_md(md: &mut String, label: &str, content: &str, summary: Option<&str>) {
+    if let Some(summary) = summary.filter(|text| *text != content) {
+        md.push_str(&format!(
+            "\n**{label} summary**\n\n> {}\n",
+            summary.replace('\n', "\n> ")
+        ));
+        md.push_str(&format!("\n**{label} content**\n"));
+    }
+    md.push_str(&format!("\n> {}\n", content.replace('\n', "\n> ")));
+}
+
 /// Render a list of review items as Markdown.
 fn review_list_md(items: &[clio_core::review::ReviewItem]) -> String {
     if items.is_empty() {
@@ -3201,7 +3212,16 @@ impl ClioServer {
 
         // Validate up front (before offloading to the blocking pool).
         match action.as_str() {
-            "list" | "groups" => validate_response_format(&params.response_format)?,
+            "groups" => {
+                validate_response_format(&params.response_format)?;
+                if let Some(id) = params.review_id.as_deref() {
+                    validate_memory_id(id, "review_id")?;
+                    if params.proposal_cursor.is_some() {
+                        return Err("choose review_id or proposal_cursor, not both".into());
+                    }
+                }
+            }
+            "list" => validate_response_format(&params.response_format)?,
             "approve" | "reject" | "edit" | "same" | "supersede" => {
                 let id = params
                     .review_id
@@ -3235,15 +3255,17 @@ impl ClioServer {
             let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
             match action.as_str() {
                 "groups" => {
-                    let groups = match &params.proposal_cursor {
-                        Some(cursor) => clio_core::review::list_group_after(
+                    let groups = match (&params.review_id, &params.proposal_cursor) {
+                        (Some(id), _) => clio_core::review::group_for_review(&conn, id),
+                        (None, Some(cursor)) => clio_core::review::list_group_after(
                             &conn, cursor, params.proposal_limit,
                         ),
-                        None => clio_core::review::list_groups(
+                        (None, None) => clio_core::review::list_groups(
                             &conn, limit, params.proposal_limit,
                         ),
                     }
                     .map_err(|e| format_clio_error(&e))?;
+                    drop(conn);
                     if params.response_format != "markdown" {
                         return serde_json::to_string(&groups)
                             .map_err(|e| format!("Serialisation error: {e}"));
@@ -3255,8 +3277,13 @@ impl ClioServer {
                             md.push_str(&format!("More captures at proposal_cursor `{next}`\n"));
                         }
                         if let Some(target) = group.current {
-                            md.push_str(&format!("Current memory `{}`\n\n> {}\n", target.id,
-                                target.content.replace('\n', "\n> ")));
+                            md.push_str(&format!("Current memory `{}`\n", target.id));
+                            comparison_md(
+                                &mut md,
+                                "Current",
+                                &target.content,
+                                target.summary.as_deref(),
+                            );
                         }
                         for proposal in group.items {
                             let item = proposal.item;
@@ -3265,7 +3292,12 @@ impl ClioServer {
                             if let (Some(reason), Some(revision)) = (proposal.reason, proposal.revision) {
                                 md.push_str(&format!("{} · revision `{revision}`\n", reason.replace('_', " ")));
                             }
-                            md.push_str(&format!("\n> {}\n", item.content.replace('\n', "\n> ")));
+                            comparison_md(
+                                &mut md,
+                                "Proposed",
+                                &item.content,
+                                item.suggested_summary.as_deref(),
+                            );
                         }
                     }
                     Ok(md)
@@ -4517,6 +4549,46 @@ mod surface_tests {
         server
             .memory_recall(Parameters(serde_json::from_value(args).unwrap()))
             .await
+    }
+
+    #[tokio::test]
+    async fn inbox_shows_distinct_summaries_and_accepts_one_focused_comparison() {
+        let server = server_with(&[("project:demo", "Example", "Before")]);
+        let id = {
+            let conn = server.conn.lock().unwrap();
+            let target: String = conn
+                .query_row("SELECT id FROM memories", [], |r| r.get(0))
+                .unwrap();
+            conn.execute("UPDATE memories SET summary='Older summary'", [])
+                .unwrap();
+            let input = serde_json::from_value(json!({
+                "content": "After", "suggested_summary": "Edited summary",
+                "suggested_namespace": "project:demo", "suggested_kind": "note",
+                "metadata": { "possible_duplicate_of": target }
+            }))
+            .unwrap();
+            clio_core::review::queue_for_review(&conn, &input)
+                .unwrap()
+                .id
+        };
+        let params = |args| Parameters(serde_json::from_value(args).unwrap());
+        let md = server
+            .memory_inbox(params(json!({
+                "action":"groups", "review_id": id
+            })))
+            .await
+            .unwrap();
+        for expected in ["Older summary", "Edited summary", "Before", "After"] {
+            assert!(md.contains(expected), "{md}");
+        }
+        assert!(
+            server
+                .memory_inbox(params(json!({
+                    "action":"groups", "review_id":id, "proposal_cursor":"another"
+                })))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

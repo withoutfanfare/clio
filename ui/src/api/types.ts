@@ -141,7 +141,7 @@ export interface ReviewItem {
 }
 
 export interface ReviewGroup {
-  current: Pick<Memory, "id" | "title" | "content" | "updated_at"> | null;
+  current: Pick<Memory, "id" | "title" | "summary" | "content" | "updated_at"> | null;
   group_id?: string;
   next_cursor?: string;
   items: (ReviewItem & {

@@ -329,8 +329,10 @@ fn build_project_brief(
             crate::consolidate::CONSOLIDATED_SOURCE,
             ns_str,
         )? {
-            let consolidated = repository::get_raw(conn, &id)?;
-            if consolidated.namespace == *ns_str {
+            // The optional summary can disappear between the two reads.
+            if let Some(consolidated) = eligible_memory(conn, &id, &now_utc())?
+                .filter(|memory| memory.namespace == *ns_str)
+            {
                 sections.push(ContextSection {
                     heading: "Consolidated Memory".to_string(),
                     items: vec![consolidated],
@@ -1109,7 +1111,7 @@ fn ignored_too_long(conn: &Connection, item: &crate::attention::AttentionItem) -
     Ok(sessions >= IGNORED_SESSION_LIMIT as i64)
 }
 
-/// Load a memory for resume inclusion, applying archive/expiry eligibility.
+/// Load optional context without recording access or reviving hidden history.
 fn eligible_memory(conn: &Connection, memory_id: &str, now: &str) -> Result<Option<Memory>> {
     let memory = match repository::get_raw(conn, memory_id) {
         Ok(memory) => memory,
@@ -1513,6 +1515,21 @@ mod tests {
 
     fn test_db() -> Connection {
         db::open_in_memory().expect("failed to open in-memory DB")
+    }
+
+    #[test]
+    fn optional_context_skips_missing_records_but_reports_storage_errors() {
+        let conn = test_db();
+        assert!(
+            eligible_memory(&conn, "gone", &now_utc())
+                .unwrap()
+                .is_none()
+        );
+        let empty = Connection::open_in_memory().unwrap();
+        assert!(matches!(
+            eligible_memory(&empty, "gone", &now_utc()),
+            Err(ClioError::Storage(_))
+        ));
     }
 
     fn make_memory(conn: &Connection, ns: &str, kind: &str, content: &str) -> Memory {

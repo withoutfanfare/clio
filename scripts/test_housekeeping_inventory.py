@@ -38,6 +38,19 @@ class InventoryTest(unittest.TestCase):
             "projects": ["custom-project", "one-ticket", "original_name", "renamedrepo"],
         })
 
+    def test_manifest_only_workspace_keeps_nested_repositories(self):
+        workspace = self.herd / "team"
+        (workspace / "service/.git").mkdir(parents=True)
+        (workspace / "node_modules/copied/.git").mkdir(parents=True)
+        (workspace / "target/dependency/.git").mkdir(parents=True)
+        for marker in ("package.json", "Cargo.toml", ".clio-namespace"):
+            with self.subTest(marker=marker):
+                (workspace / marker).touch()
+                self.assertEqual(inventory.local(self.home), {
+                    "complete": True, "projects": ["service", "team"]
+                })
+                (workspace / marker).unlink()
+
     def test_pruned_worktree_still_has_an_identifiable_parent_repository(self):
         repo = self.home / "Master/.git"
         repo.mkdir(parents=True)

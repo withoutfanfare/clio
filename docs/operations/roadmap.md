@@ -31,7 +31,20 @@ model. The new desktop view is awaiting release.
 The historical scan checked a private, verified Atlas snapshot. Both Macs and
 GitHub supplied repository inventories. A separate, authorised model review
 sampled 25 pairs, including three second opinions. All five checks produced
-proposals. The reports remain private. No live records were changed.
+proposals. The reports remain private. The preview made no changes. After
+review of 517 suggestions, the operator approved 93 changes. The separate
+application step archived 32 duplicates and two outdated records and closed
+59 follow-ups. All 36,544 records remained present. A new preview produced
+425 suggestions.
+
+## Release preparation — 19 December 2026
+
+Migration 019 adds an index for paging through review evidence. On a
+disposable database upgraded from 018, the previous client could read,
+write and reject a proposal. The new client saw those changes. The
+recovery checker accepts verified snapshots of either schema. A manual
+drill can check an older generation while the hourly check and rotation
+still require a recent backup.
 
 ## Latest release — 19 December 2026
 
