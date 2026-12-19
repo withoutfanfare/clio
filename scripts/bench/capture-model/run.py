@@ -112,8 +112,11 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
     elif case_id.startswith("12"):
         rules = {i for i, m in enumerate(knowledge) if "alphabet" in m.get("content", "").lower()
                  and m.get("kind") in ("decision", "fact", "constraint")}
-        reminders = {i for i, m in enumerate(knowledge) if "check" in m.get("content", "").lower()
-                     and (m.get("attention") or {}).get("explicitness") == "explicit"}
+        reminders = {i for i, m in enumerate(knowledge)
+                     if re.search(r"\bcheck.*(order|sort|alphabet)|(order|sort|alphabet).*\bcheck",
+                                  m.get("content", "").lower(), re.DOTALL)
+                     and (m.get("attention") or {}).get("explicitness") == "explicit"
+                     and m["attention"].get("trigger") == "project-session"}
         if not rules:
             fails.append("missed the change to the ordering rule")
         if not reminders:
@@ -122,6 +125,8 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
             fails.append("combined the rule and reminder into one item")
         if len(knowledge) != 2:
             fails.append("expected the changed rule and the reminder only")
+        if any(ns != "project:boards" for ns in namespaces):
+            fails.append("board memory stored outside project:boards")
     elif case_id.startswith("08"):
         if knowledge:
             fails.append(f"restated {len(knowledge)} memory(ies) the session already stored")

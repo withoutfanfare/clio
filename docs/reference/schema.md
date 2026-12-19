@@ -406,7 +406,7 @@ CREATE UNIQUE INDEX idx_session_checkpoints_identity
 | `namespace` | requested namespace context | nullable |
 | `branch` | git branch active during the session | nullable |
 | `ticket` | ticket/issue identifier | nullable |
-| `result_json` | stored result envelope: memory IDs and review-item IDs | JSON; never transcript text or secrets |
+| `result_json` | stored result envelope: memory IDs, review-item IDs and `covered_targets`, the follow-ups it stored completion evidence for | JSON; never transcript text or secrets |
 | `created_at` | when the checkpoint committed | ISO-8601 UTC |
 | `model` | capture model that distilled this delta | nullable; added by `014_checkpoint_usage` |
 | `input_tokens` | provider-reported prompt tokens | nullable; added by `014_checkpoint_usage` |

@@ -44,8 +44,9 @@ pub struct ReviewGroup {
     /// Opaque key for joining pages even if the target is unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// Where the group's next page starts. Absent on its last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_offset: Option<u32>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,7 +170,7 @@ pub fn list_pending(conn: &Connection, limit: u32) -> Result<Vec<ReviewItem>> {
                 source_route, source_ref, metadata_json, status, created_at, reviewed_at
          FROM review_queue
          WHERE status IN ('pending', 'edited')
-         ORDER BY created_at ASC, id ASC
+         ORDER BY rtrim(created_at, 'Z') ASC, id ASC
          LIMIT ?1",
     )?;
 
@@ -182,79 +183,128 @@ pub fn list_pending(conn: &Connection, limit: u32) -> Result<Vec<ReviewItem>> {
     Ok(items)
 }
 
-/// Group the oldest unresolved captures before limiting the display. Preserve
-/// every proposal, including later evidence outside the first page of rows.
-pub fn list_groups(conn: &Connection, limit: u32) -> Result<Vec<ReviewGroup>> {
-    list_groups_page(conn, limit, None, 0)
+/// Proposals returned per group unless the caller asks for another number,
+/// and the most any caller can have in one reply.
+pub const DEFAULT_PROPOSAL_LIMIT: u32 = 10;
+pub const MAX_PROPOSAL_LIMIT: u32 = 100;
+
+/// Assign each pending proposal to its group. Walk only unambiguous chains
+/// before grouping. UNION stops cycles and a chain with no unique terminal
+/// keeps its original key for manual review. `position` sorts by creation:
+/// timestamps vary in precision, so without its `Z` the shorter of two that
+/// agree so far is the earlier, and the space keeps the ID out of the digits.
+const PENDING_GROUPS: &str = "WITH RECURSIVE candidates AS (
+   SELECT id, created_at, suggested_namespace, suggested_kind,
+     CASE WHEN json_type(metadata_json, '$.possible_duplicate_of') = 'text'
+          THEN json_extract(metadata_json, '$.possible_duplicate_of') END AS target
+   FROM review_queue WHERE status IN ('pending', 'edited')
+ ), chain(original, current_id) AS (
+   SELECT target, target FROM candidates WHERE target IS NOT NULL
+   UNION
+   SELECT c.original, s.from_memory_id FROM chain c JOIN memory_links s
+     ON s.to_memory_id = c.current_id AND s.relationship = 'supersedes'
+   WHERE NOT EXISTS (SELECT 1 FROM memory_links other
+     WHERE other.to_memory_id = c.current_id AND other.relationship = 'supersedes'
+       AND other.from_memory_id != s.from_memory_id)
+ ), terminal AS (
+   SELECT original, current_id FROM chain
+   WHERE NOT EXISTS (SELECT 1 FROM memory_links s
+     WHERE s.to_memory_id = current_id AND s.relationship = 'supersedes')
+ ), pending AS (
+   SELECT id, rtrim(created_at, 'Z') || ' ' || id AS position, CASE WHEN target IS NOT NULL
+     THEN json_array(suggested_namespace, suggested_kind, COALESCE(current_id, target))
+     ELSE id END AS group_id
+   FROM candidates LEFT JOIN terminal ON target = original
+ )";
+
+const GROUP_COLUMNS: &str = "id, content, suggested_namespace, suggested_kind, suggested_title,
+    suggested_summary, suggested_tags, suggested_importance, suggested_confidence,
+    source_route, source_ref, metadata_json, status, created_at, reviewed_at, group_id, position";
+
+/// Compare the oldest groups of unresolved captures with their current
+/// memories, returning the first proposals of each.
+pub fn list_groups(conn: &Connection, limit: u32, proposal_limit: u32) -> Result<Vec<ReviewGroup>> {
+    let size = page_size(proposal_limit)?;
+    let mut stmt = conn.prepare(&format!(
+        "{PENDING_GROUPS}, oldest AS (
+           SELECT group_id, MIN(position) AS first_seen FROM pending
+           GROUP BY group_id ORDER BY first_seen LIMIT ?1
+         ), ranked AS (
+           SELECT id, group_id, first_seen, position,
+                  ROW_NUMBER() OVER (PARTITION BY group_id ORDER BY position) AS place
+           FROM pending JOIN oldest USING (group_id)
+         )
+         SELECT {GROUP_COLUMNS} FROM ranked JOIN review_queue USING (id)
+         WHERE place <= ?2 ORDER BY first_seen, group_id, place"
+    ))?;
+    // One extra row shows whether a group continues.
+    read_groups(conn, stmt.query(params![limit, size + 1])?, size)
 }
 
-/// Apply the same proposal window to each of the oldest groups. Walk only
-/// unambiguous chains before grouping. UNION stops cycles and a chain with
-/// no unique terminal keeps its original key for manual review.
-pub fn list_groups_page(
+/// The proposals of one group that follow `cursor`, a `next_cursor` from an
+/// earlier page. It marks a place rather than a count, so a decision on an
+/// earlier proposal cannot make the next page skip one. Empty when nothing
+/// follows, and an error once the group itself has gone.
+pub fn list_group_after(
     conn: &Connection,
-    limit: u32,
-    proposal_limit: Option<u32>,
-    proposal_offset: u32,
+    cursor: &str,
+    proposal_limit: u32,
 ) -> Result<Vec<ReviewGroup>> {
-    if proposal_limit == Some(0) {
+    let size = page_size(proposal_limit)?;
+    let (key, position): (String, String) = serde_json::from_str(cursor).map_err(|_| {
+        ClioError::Validation("proposal cursor must be a next_cursor from inbox groups".into())
+    })?;
+    let mut stmt = conn.prepare(&format!(
+        "{PENDING_GROUPS}
+         SELECT {GROUP_COLUMNS} FROM pending JOIN review_queue USING (id)
+         WHERE group_id = ?1 AND position > ?2 ORDER BY position LIMIT ?3"
+    ))?;
+    let groups = read_groups(conn, stmt.query(params![key, position, size + 1])?, size)?;
+    if groups.is_empty() {
+        let exists: bool = conn.query_row(
+            &format!("{PENDING_GROUPS} SELECT EXISTS (SELECT 1 FROM pending WHERE group_id = ?1)"),
+            [&key],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(ClioError::Conflict(
+                "this group has changed. Refresh the inbox".into(),
+            ));
+        }
+    }
+    Ok(groups)
+}
+
+fn page_size(proposal_limit: u32) -> Result<usize> {
+    if proposal_limit == 0 {
         return Err(ClioError::Validation(
             "proposal limit must be positive".into(),
         ));
     }
-    let end = proposal_limit.map(|size| proposal_offset.saturating_add(size));
-    let mut stmt = conn.prepare(
-        "WITH RECURSIVE candidates AS (
-           SELECT id, created_at, suggested_namespace, suggested_kind,
-             CASE WHEN json_type(metadata_json, '$.possible_duplicate_of') = 'text'
-                  THEN json_extract(metadata_json, '$.possible_duplicate_of') END AS target
-           FROM review_queue WHERE status IN ('pending', 'edited')
-         ), chain(original, current_id) AS (
-           SELECT target, target FROM candidates WHERE target IS NOT NULL
-           UNION
-           SELECT c.original, s.from_memory_id FROM chain c JOIN memory_links s
-             ON s.to_memory_id = c.current_id AND s.relationship = 'supersedes'
-           WHERE NOT EXISTS (SELECT 1 FROM memory_links other
-             WHERE other.to_memory_id = c.current_id AND other.relationship = 'supersedes'
-               AND other.from_memory_id != s.from_memory_id)
-         ), terminal AS (
-           SELECT original, current_id FROM chain
-           WHERE NOT EXISTS (SELECT 1 FROM memory_links s
-             WHERE s.to_memory_id = current_id AND s.relationship = 'supersedes')
-         ), pending AS (
-           SELECT id, created_at, CASE WHEN target IS NOT NULL
-             THEN json_array(suggested_namespace, suggested_kind, COALESCE(current_id, target))
-             ELSE id END AS group_id
-           FROM candidates LEFT JOIN terminal ON target = original
-         ), oldest AS (
-           SELECT group_id, MIN(created_at || id) AS first_seen FROM pending
-           GROUP BY group_id ORDER BY first_seen LIMIT ?1
-         ), ranked AS (
-           SELECT id, group_id, first_seen,
-                  ROW_NUMBER() OVER (PARTITION BY group_id ORDER BY created_at, id) AS position,
-                  COUNT(*) OVER (PARTITION BY group_id) AS total
-           FROM pending JOIN oldest USING (group_id)
-         )
-         SELECT id, content, suggested_namespace, suggested_kind, suggested_title,
-                suggested_summary, suggested_tags, suggested_importance, suggested_confidence,
-                source_route, source_ref, metadata_json, status, created_at, reviewed_at, group_id, total
-         FROM ranked JOIN review_queue USING (id)
-         WHERE position > ?2 AND (?3 IS NULL OR position <= ?3)
-         ORDER BY first_seen, group_id, position",
-    )?;
+    Ok(proposal_limit.min(MAX_PROPOSAL_LIMIT) as usize)
+}
+
+fn read_groups(conn: &Connection, mut rows: rusqlite::Rows, size: usize) -> Result<Vec<ReviewGroup>> {
     let mut groups: Vec<ReviewGroup> = Vec::new();
     let mut previous = None;
-    let mut rows = stmt.query(params![limit, proposal_offset, end])?;
+    let mut last = String::new();
     while let Some(row) = rows.next()? {
-        let item = parse_review_row(row_to_review_item(row)?)?;
         let key: String = row.get(15)?;
+        if previous.as_ref() == Some(&key) {
+            let group = groups.last_mut().expect("group created on first row");
+            if group.items.len() == size {
+                group.next_cursor = Some(serde_json::to_string(&(&key, &last))?);
+                continue;
+            }
+        }
+        let item = parse_review_row(row_to_review_item(row)?)?;
+        last = row.get(16)?;
         if previous.as_ref() != Some(&key) {
-            let total: u32 = row.get(16)?;
             groups.push(ReviewGroup {
                 current: comparison_target(conn, &item)?,
                 items: Vec::new(),
-                group_id: proposal_limit.map(|_| format!("{:x}", Sha256::digest(key.as_bytes()))),
-                next_offset: end.filter(|offset| *offset < total),
+                group_id: Some(format!("{:x}", Sha256::digest(key.as_bytes()))),
+                next_cursor: None,
             });
             previous = Some(key);
         }
@@ -368,8 +418,19 @@ fn approve(
     } else {
         "SAVEPOINT approve_review"
     })?;
-    let result = (|| -> Result<Memory> {
+    // The flag says whether the approval stored text that needs an embedding.
+    let result = (|| -> Result<(Memory, bool)> {
         let item = get_review(conn, id)?;
+        // The reply to a committed decision can be lost. Repeating exactly
+        // that decision returns its result instead of reporting a conflict.
+        if let Some((decision, revision)) = resolution.filter(|_| item.status == "approved") {
+            let accepted = &item.metadata["resolution"];
+            if accepted["decision"] == decision && accepted["revision"] == revision {
+                if let Some(memory_id) = accepted["memory_id"].as_str() {
+                    return Ok((crate::repository::get_raw(conn, memory_id)?, false));
+                }
+            }
+        }
         let comparison = if let Some((_, revision)) = resolution {
             if item.metadata.get("canonical_memory_id").is_some()
                 || item.metadata.get("revive_memory_id").is_some()
@@ -430,7 +491,7 @@ fn approve(
                     params![target.id, target.updated_at, id],
                 )?;
                 open_attention_from_metadata(conn, &memory, attention_data.as_ref())?;
-                return Ok(memory);
+                return Ok((memory, false));
             }
             if crate::repository::find_content_duplicate(
                 conn,
@@ -464,7 +525,7 @@ fn approve(
             )?;
             let memory = crate::repository::unarchive(conn, archived)?;
             open_attention_from_metadata(conn, &memory, attention_data.as_ref())?;
-            return Ok(memory);
+            return Ok((memory, true));
         }
 
         // A queued suggestion whose content already had a canonical memory at
@@ -486,7 +547,7 @@ fn approve(
                 None,
             )?;
             open_attention_from_metadata(conn, &memory, attention_data.as_ref())?;
-            return Ok(memory);
+            return Ok((memory, true));
         }
 
         if !upsert {
@@ -505,7 +566,7 @@ fn approve(
                     None,
                 )?;
                 open_attention_from_metadata(conn, &memory, attention_data.as_ref())?;
-                return Ok(memory);
+                return Ok((memory, true));
             }
         }
 
@@ -549,10 +610,17 @@ fn approve(
             None,
         )?;
         open_attention_from_metadata(conn, &memory, attention_data.as_ref())?;
-        Ok(memory)
+        Ok((memory, true))
     })()
-    .and_then(|memory| {
+    .and_then(|(memory, changed)| {
         let item = get_review(conn, id)?;
+        if let Some((decision, revision)) = resolution {
+            conn.execute(
+                "UPDATE review_queue SET metadata_json = json_set(metadata_json, '$.resolution',
+                   json_object('decision', ?1, 'revision', ?2, 'memory_id', ?3)) WHERE id = ?4",
+                params![decision, revision, memory.id, id],
+            )?;
+        }
         if let Some(target) = item.metadata["resolves"].as_str() {
             crate::checkpoint::record_resolution_candidate(
                 conn,
@@ -562,13 +630,13 @@ fn approve(
                 &memory.namespace,
             );
         }
-        Ok(memory)
+        Ok((memory, changed))
     });
 
-    let memory = match result {
-        Ok(memory) => {
+    let (memory, changed) = match result {
+        Ok(outcome) => {
             crate::db::finish_transaction(conn, owns_transaction, "approve_review")?;
-            memory
+            outcome
         }
         Err(e) => {
             crate::db::rollback_transaction(conn, owns_transaction, "approve_review");
@@ -576,7 +644,7 @@ fn approve(
         }
     };
 
-    if settings.auto_embed {
+    if changed && settings.auto_embed {
         if let Ok(backend) = crate::embeddings::create_backend(&settings.embeddings) {
             if let Err(e) = crate::embeddings::embed_and_store(conn, backend.as_ref(), &memory) {
                 tracing::warn!("review approval auto-embed failed: {e}");
@@ -919,7 +987,7 @@ mod comparison_tests {
             &serde_json::from_value(json!({"importance": 4})).unwrap(),
         )
         .unwrap();
-        let page = list_groups(&conn, 1).unwrap();
+        let page = list_groups(&conn, 1, 10).unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].items.len(), 2);
         assert_eq!(page[0].current.as_ref().unwrap().id, old.id);
@@ -931,22 +999,20 @@ mod comparison_tests {
         assert_eq!(page[0].items[1].item.status, "edited");
         assert_eq!(page[0].items[1].reason.as_deref(), Some("possible_update"));
         assert_eq!(list_pending(&conn, 1).unwrap().len(), 1);
-        assert_eq!(list_groups(&conn, 10).unwrap().len(), 2);
+        assert_eq!(list_groups(&conn, 10, 10).unwrap().len(), 2);
         assert_eq!(repository::get_raw(&conn, &old.id).unwrap().access_count, 0);
         let encoded = serde_json::to_value(&page).unwrap();
         assert_eq!(encoded[0]["items"][0]["id"], first.id);
-        assert!(encoded[0].get("next_offset").is_none());
-        assert!(encoded[0].get("group_id").is_none());
+        assert!(encoded[0].get("next_cursor").is_none());
         serde_json::from_value::<Vec<ReviewGroup>>(encoded).unwrap();
     }
 
     #[test]
-    fn bounded_pages_skip_exhausted_groups_without_omitting_evidence() {
+    fn pages_of_a_group_continue_after_the_last_proposal_whatever_was_decided() {
         let (conn, old) = setup();
         let mut expected = Vec::new();
-        for i in 0..51 {
-            let item = queue(&conn, &old, "Polling proposal", &format!("proposal-{i}"));
-            expected.push(item.id);
+        for i in 0..31 {
+            expected.push(queue(&conn, &old, "Polling proposal", &format!("p-{i}")).id);
             if i == 0 {
                 queue_for_review(
                     &conn,
@@ -956,28 +1022,72 @@ mod comparison_tests {
             }
         }
         set_proposal_order(&conn);
-        assert!(list_groups_page(&conn, 2, Some(0), 0).is_err());
+        assert!(list_groups(&conn, 2, 0).is_err());
+        assert!(list_group_after(&conn, "10", 10).is_err());
+        let first = list_groups(&conn, 2, 10).unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(first[1].next_cursor.is_none());
         let mut seen = Vec::new();
-        let mut offset = 0;
+        let mut page = first;
         loop {
-            let page = list_groups_page(&conn, 2, Some(10), offset).unwrap();
-            assert_eq!(page.len(), if offset == 0 { 2 } else { 1 });
             assert_eq!(page[0].current.as_ref().unwrap().id, old.id);
-            assert!(page[0].items.len() <= 10);
-            seen.extend(
-                page[0]
-                    .items
-                    .iter()
-                    .map(|proposal| proposal.item.id.clone()),
-            );
-            let Some(next) = page[0].next_offset else {
+            seen.extend(page[0].items.iter().map(|p| p.item.id.clone()));
+            let Some(next) = page[0].next_cursor.clone() else {
                 break;
             };
-            assert_eq!(next, offset + 10);
-            offset = next;
+            assert_eq!(page[0].items.len(), 10);
+            // Deciding one that was already read must not hide one that was not.
+            reject_review(&conn, seen.last().unwrap()).unwrap();
+            let group_id = page[0].group_id.clone();
+            page = list_group_after(&conn, &next, 10).unwrap();
+            assert_eq!(page[0].group_id, group_id);
         }
         assert_eq!(seen, expected);
-        assert!(list_groups_page(&conn, 2, Some(10), 51).unwrap().is_empty());
+
+        let cursor = list_groups(&conn, 1, 27).unwrap()[0].next_cursor.clone().unwrap();
+        reject_review(&conn, expected.last().unwrap()).unwrap();
+        assert!(list_group_after(&conn, &cursor, 10).unwrap().is_empty());
+        conn.execute("UPDATE review_queue SET status = 'rejected'", []).unwrap();
+        assert!(matches!(
+            list_group_after(&conn, &cursor, 10),
+            Err(ClioError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn one_reply_never_holds_more_than_the_largest_page() {
+        let (conn, old) = setup();
+        for i in 0..=MAX_PROPOSAL_LIMIT {
+            queue(&conn, &old, "Polling proposal", &format!("p-{i}"));
+        }
+        let groups = list_groups(&conn, 1, u32::MAX).unwrap();
+        assert_eq!(groups[0].items.len(), MAX_PROPOSAL_LIMIT as usize);
+        assert!(groups[0].next_cursor.is_some());
+    }
+
+    #[test]
+    fn creation_order_survives_timestamps_of_different_precision() {
+        let (conn, _) = setup();
+        let stamps = ["00", "00.1", "00.101", "00.11", "01"];
+        let mut expected = Vec::new();
+        for stamp in stamps {
+            let item = queue_for_review(
+                &conn,
+                &serde_json::from_value(json!({"content": stamp})).unwrap(),
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE review_queue SET created_at = ?1 WHERE id = ?2",
+                params![format!("2026-01-01T00:00:{stamp}Z"), item.id],
+            )
+            .unwrap();
+            expected.push(stamp);
+        }
+        let groups = list_groups(&conn, 10, 10).unwrap();
+        let order: Vec<_> = groups.iter().map(|g| g.items[0].item.content.as_str()).collect();
+        assert_eq!(order, expected);
+        let listed = list_pending(&conn, 10).unwrap();
+        assert!(listed.iter().map(|i| i.content.as_str()).eq(expected));
     }
 
     #[test]
@@ -1020,12 +1130,19 @@ mod comparison_tests {
     fn same_records_one_sighting_and_retains_its_revision() {
         let (conn, old) = setup();
         let entry = queue(&conn, &old, "Polling runs every 5 minutes.", "a");
-        let page = list_groups(&conn, 1).unwrap();
+        let page = list_groups(&conn, 1, 10).unwrap();
         let revision = page[0].items[0].revision.as_deref().unwrap();
         let resolve =
             || resolve_duplicate(&conn, &entry.id, "same", revision, &Settings::default());
         assert_eq!(resolve().unwrap().id, old.id);
-        assert!(resolve().is_err());
+        // Exactly the same decision again is a lost reply, not a conflict.
+        assert_eq!(resolve().unwrap().id, old.id);
+        for (decision, revision) in [("supersede", revision), ("same", "other")] {
+            assert!(matches!(
+                resolve_duplicate(&conn, &entry.id, decision, revision, &Settings::default()),
+                Err(ClioError::Conflict(_) | ClioError::Validation(_))
+            ));
+        }
         assert_eq!(
             crate::occurrences::count_occurrences(&conn, &old.id).unwrap(),
             1
@@ -1045,7 +1162,7 @@ mod comparison_tests {
         let (conn, old) = setup();
         let first = queue(&conn, &old, "Poll every 10 minutes.", "a");
         let second = queue(&conn, &old, "Poll every 15 minutes.", "b");
-        let page = list_groups(&conn, 1).unwrap();
+        let page = list_groups(&conn, 1, 10).unwrap();
         let resolve = |item: &ReviewItem, index: usize| {
             resolve_duplicate(
                 &conn,
@@ -1056,6 +1173,7 @@ mod comparison_tests {
             )
         };
         let replacement = resolve(&first, 0).unwrap();
+        assert_eq!(resolve(&first, 0).unwrap().id, replacement.id);
         assert_eq!(replacement.content, first.content);
         assert_eq!(
             repository::get_raw(&conn, &old.id).unwrap().content,
@@ -1063,7 +1181,7 @@ mod comparison_tests {
         );
         assert!(matches!(resolve(&second, 1), Err(ClioError::Conflict(_))));
         let third = queue(&conn, &replacement, "Poll every 20 minutes.", "c");
-        let remaining = list_groups(&conn, 1).unwrap();
+        let remaining = list_groups(&conn, 1, 10).unwrap();
         assert_eq!(remaining[0].current.as_ref().unwrap().id, replacement.id);
         assert_eq!(remaining[0].items.len(), 2);
         assert_eq!(remaining[0].items[0].item.id, second.id);
@@ -1078,13 +1196,13 @@ mod comparison_tests {
         )
         .unwrap();
         queue(&conn, &updated, "Poll every 25 minutes.", "d");
-        let page = list_groups(&conn, 1).unwrap();
+        let page = list_groups(&conn, 1, 10).unwrap();
         assert_eq!(page[0].current.as_ref().unwrap().id, updated.id);
         assert_eq!(page[0].items.len(), 2);
         assert_eq!(page[0].items[0].item.id, second.id);
         repository::archive(&conn, &updated.id).unwrap();
-        let first = list_groups_page(&conn, 1, Some(1), 0).unwrap();
-        let next = list_groups_page(&conn, 1, Some(1), 1).unwrap();
+        let first = list_groups(&conn, 1, 1).unwrap();
+        let next = list_group_after(&conn, first[0].next_cursor.as_ref().unwrap(), 1).unwrap();
         assert!(first[0].current.is_none() && next[0].current.is_none());
         assert!(first[0].group_id.is_some());
         assert_eq!(first[0].group_id, next[0].group_id);
@@ -1094,7 +1212,7 @@ mod comparison_tests {
     fn old_follow_up_and_revival_targets_cannot_bypass_a_replacement() {
         let (conn, old) = setup();
         let entry = queue(&conn, &old, "Poll every 12 minutes.", "a");
-        let groups = list_groups(&conn, 1).unwrap();
+        let groups = list_groups(&conn, 1, 10).unwrap();
         resolve_duplicate(
             &conn,
             &entry.id,
@@ -1131,7 +1249,7 @@ mod comparison_tests {
     fn conflicting_provenance_edited_namespace_and_archive_cannot_overwrite_a_memory() {
         let (conn, old) = setup();
         let entry = queue(&conn, &old, "Poll every 10 minutes.", "original");
-        let page = list_groups(&conn, 1).unwrap();
+        let page = list_groups(&conn, 1, 10).unwrap();
         let revision = page[0].items[0].revision.as_deref().unwrap();
         let replace = || {
             resolve_duplicate(
@@ -1154,12 +1272,12 @@ mod comparison_tests {
             &serde_json::from_value(json!({"namespace": "project:other"})).unwrap(),
         )
         .unwrap();
-        assert!(list_groups(&conn, 1).unwrap()[0].current.is_none());
+        assert!(list_groups(&conn, 1, 10).unwrap()[0].current.is_none());
         assert!(matches!(replace(), Err(ClioError::Conflict(_))));
         repository::archive(&conn, &old.id).unwrap();
         queue(&conn, &old, "Should not reveal archived content.", "c");
         assert!(
-            list_groups(&conn, 5)
+            list_groups(&conn, 5, 10)
                 .unwrap()
                 .iter()
                 .all(|g| g.current.is_none())

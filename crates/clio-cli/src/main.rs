@@ -971,15 +971,15 @@ struct InboxArgs {
 enum InboxSubcommand {
     /// Compare pending proposals with their current memories, oldest group first.
     Groups {
-        /// Number of groups, including every proposal in each by default.
+        /// Number of groups.
         #[arg(long, default_value_t = 20)]
         limit: u32,
-        /// Show at most this many proposals per group.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        proposal_limit: Option<u32>,
-        /// Skip this many proposals in each group.
-        #[arg(long, default_value_t = 0)]
-        proposal_offset: u32,
+        /// Show at most this many proposals per group, up to 100.
+        #[arg(long, default_value_t = review::DEFAULT_PROPOSAL_LIMIT, value_parser = clap::value_parser!(u32).range(1..))]
+        proposal_limit: u32,
+        /// Show only the proposals after this next_cursor, in its group.
+        #[arg(long)]
+        proposal_cursor: Option<String>,
     },
 
     /// Accept one proposal as a sighting or a linked replacement.
@@ -3342,9 +3342,12 @@ fn cmd_inbox(
         InboxSubcommand::Groups {
             limit,
             proposal_limit,
-            proposal_offset,
+            proposal_cursor,
         } => {
-            let groups = review::list_groups_page(&conn, limit, proposal_limit, proposal_offset)?;
+            let groups = match proposal_cursor {
+                Some(cursor) => review::list_group_after(&conn, &cursor, proposal_limit)?,
+                None => review::list_groups(&conn, limit, proposal_limit)?,
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&groups)?);
             } else {
@@ -3363,8 +3366,8 @@ fn cmd_inbox(
                         }
                         println!("{}", item.content);
                     }
-                    if let Some(next) = group.next_offset {
-                        println!("More captures available with --proposal-offset {next}");
+                    if let Some(next) = group.next_cursor {
+                        println!("More captures available with --proposal-cursor '{}'", next.replace('\'', "'\\''"));
                     }
                 }
             }

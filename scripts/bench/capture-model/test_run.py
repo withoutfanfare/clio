@@ -20,13 +20,19 @@ class CeilingTests(unittest.TestCase):
         self.assertEqual(judge("09", [{"kind": "fact", "content": "Limit is now 20."}]), [])
 
     def test_recurring_workflow_keeps_only_changes_and_explicit_reminders(self):
-        rule = {"kind": "decision", "content": "Order members alphabetically."}
-        check = {"kind": "task", "content": "Check with team.",
-                 "attention": {"explicitness": "explicit"}}
+        rule = {"kind": "decision", "content": "Order members alphabetically.",
+                "namespace": "project:boards"}
+        check = {"kind": "task", "content": "Check the new order with the team.",
+                 "namespace": "project:boards",
+                 "attention": {"explicitness": "explicit", "trigger": "project-session"}}
         self.assertEqual(judge("11", []), [])
         self.assertTrue(judge("11", [rule]))
         self.assertTrue(judge("12", [rule]))
         self.assertEqual(judge("12", [rule, check]), [])
+        for wrong in ({"content": "Check the build logs."}, {"namespace": "global"},
+                      {"attention": {"explicitness": "explicit"}}):
+            self.assertTrue(judge("12", [rule, {**check, **wrong}]), wrong)
+        self.assertTrue(judge("12", [{**rule, "namespace": "global"}, check]))
         merged = {**rule, "content": "Sort alphabetically and check with the team.",
                   "attention": check["attention"]}
         self.assertTrue(judge("12", [merged, {"kind": "fact", "content": "Team totals changed."}]))

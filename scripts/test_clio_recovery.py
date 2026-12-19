@@ -26,7 +26,7 @@ class TestRecovery(unittest.TestCase):
         self.remote = self.root / "vault"
         self.identity = self.root / "identity"
         config = self.root / "rclone.conf"
-        config.write_text("[fixture]\ntype = local\n")
+        config.write_text("[fixture]\ntype = local\n\n[wrapped]\ntype = alias\nremote = /\n")
         self.env = dict(
             HOME=str(self.root), PATH=os.environ["PATH"], TMPDIR=str(self.root),
             RCLONE_CONFIG=str(config), CLIO_DB_PATH=str(self.source),
@@ -77,12 +77,16 @@ class TestRecovery(unittest.TestCase):
         self.invoke("--backup", False, CLIO_SCRATCH_DEVICE="-1")
         self.invoke("--backup", False, CLIO_RECOVERY_LOCAL_TEST="0")
         self.invoke("--backup", False, CLIO_BACKUP_REMOTE=str(self.root))
+        self.assertIn("may not leave the host", self.invoke(
+            "--backup", False, CLIO_BACKUP_REMOTE="wrapped:vault", CLIO_RECOVERY_LOCAL_TEST="0"))
         self.invoke("--backup", False, TMPDIR=str(self.root / "disconnected"))
         self.invoke("--backup", False, TMPDIR=".")
         scratch = self.env.pop("TMPDIR")
         self.invoke("--backup", False)
         self.env["TMPDIR"] = scratch
-        self.invoke("--backup")
+        db.execute("UPDATE memories SET archived_at = datetime('now')")
+        db.commit()
+        self.invoke("--backup")  # an archived memory is still worth recovering
         self.invoke("--check-backup")
         self.invoke("--drill")
         [uploaded] = self.remote.iterdir()
@@ -135,7 +139,7 @@ class TestRecovery(unittest.TestCase):
         self.assertFalse(self.remote.exists())
         ssh.write_text(f"""#!/bin/sh
 exec "{sys.executable}" -c 'import runpy,sys
-runpy.run_path(sys.argv[1])["stream_backup"](sys.argv[-1])' "{CHECK.with_name("clio-recovery.py")}" "$@"
+runpy.run_path(sys.argv[1])["stream_backup"](sys.argv[-1], "{self.root}")' "{CHECK.with_name("clio-recovery.py")}" "$@"
 """)
         self.invoke("--backup")
         self.invoke("--check-backup")
@@ -167,6 +171,8 @@ module['main']('--backup')
         self.invoke("--check-spool")
         queued.write_text(json.dumps({"digest": "private fixture", "created_at": "2020-01-01T00:00:00Z"}))
         self.assertIn("Stalled capture", self.invoke("--check-spool", False))
+        queued.write_text(json.dumps({"digest": "private fixture", "created_at": "2999-01-01T00:00:00Z"}))
+        self.assertIn("dated in the future", self.invoke("--check-spool", False))
         claimed = queued.rename(self.spool / "processing" / queued.name)
         os.utime(claimed, (time.time() - 2000,) * 2)
         self.assertIn("Expired processing", self.invoke("--check-spool", False))

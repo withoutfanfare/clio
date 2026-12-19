@@ -1203,7 +1203,8 @@ Each call retains at most three knowledge items. Explicit commitments take
 priority and can extend the total to five. The session budget covers five new
 knowledge items across checkpoints, including pending and edited proposals.
 Repeat sightings, explicit commitments and completion evidence for known
-open or snoozed follow-ups are exempt from the session budget.
+open or snoozed follow-ups are exempt from the session budget. Completion
+evidence takes priority within a call only if its target is open or snoozed.
 
 1. Preflight: if a checkpoint for `(source, session_id, cursor)` exists, return its stored result with `replayed: true` — the model is not called
 2. Otherwise distil `text` with the configured capture model outside both the write transaction and the shared SQLite mutex
@@ -1825,7 +1826,8 @@ with current knowledge.
 
 - `action`: required (`list` | `groups` | `same` | `supersede` | `approve` | `reject` | `edit`)
 - `limit`: `20` (items for `list`, groups for `groups`)
-- `proposal_limit` and `proposal_offset` (groups only) default to all proposals and zero respectively.
+- `proposal_limit` (groups only): `10` per group, at most `100`
+- `proposal_cursor` (groups only): absent, for the first page of every group
 - `response_format`: `markdown` (`list` or `groups`)
 - `include_status_scope`: `false` (JSON list only)
 
@@ -1833,9 +1835,9 @@ with current knowledge.
 
 - `list`: returns items with `status IN ('pending', 'edited')`, ordered by `created_at ASC, id ASC`; edited captures remain visible until approved or rejected
 - JSON lists normally return an array. With `include_status_scope: true`, the response is `{ "items": [...], "includes_edited": true }`.
-- `groups` returns complete groups by default, oldest first. Each JSON group contains `current` and `items`. Each item has its review fields plus `reason` (`possible_update` or `possible_conflict`) and `revision`. Without a valid comparison, `current`, `reason` and `revision` are null.
-- To page through large groups, set a positive `proposal_limit`. Match pages by `group_id`. Groups with more evidence include `next_offset`. Pass that value as `proposal_offset` to advance within each group. Start again at zero after a review decision.
-- `same` records a sighting of the current memory. `supersede` stores a replacement linked to the old version. Each approves only the selected proposal and returns the resulting memory as JSON.
+- `groups` returns the first proposals of each group, oldest first. Each JSON group contains `current` and `items`. Each item has its review fields plus `reason` (`possible_update` or `possible_conflict`) and `revision`. Without a valid comparison, `current`, `reason` and `revision` are null.
+- A group with more evidence includes `next_cursor`. Pass that opaque value as `proposal_cursor` to get the proposals that follow in that group alone. Match pages by `group_id`. Decisions on earlier proposals do not move the cursor. An empty array means nothing follows. A conflict means the group has changed, so request `groups` again without a cursor.
+- `same` records a sighting of the current memory. `supersede` stores a replacement linked to the old version. Each approves only the selected proposal and returns the resulting memory as JSON. Repeating a committed decision with the same revision returns the same memory, so a lost reply is safe to retry.
 - `approve`: creates a memory from the suggested fields via
   `repository::remember()`, preserving `source_route` as `source`, plus
   `source_ref` and metadata; it sets status to `approved` and `reviewed_at` to

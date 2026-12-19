@@ -330,13 +330,16 @@ def run(cli_binary, mcp_binary):
             comparisons = groups[0]["items"]
             check(len(groups) == 1 and len(comparisons) == 2 and groups[0]["current"]["id"] == target,
                   "One group includes all its evidence before pagination")
-            for offset in (0, 1):
-                page = cli("inbox", "groups", "--proposal-limit", "1", "--proposal-offset", str(offset))
+            cursor = None
+            for index in (0, 1):
+                page = cli("inbox", "groups", "--proposal-limit", "1",
+                           *(("--proposal-cursor", cursor) if cursor else ()))
                 check(page == mcp.tool("memory_inbox", action="groups", proposal_limit=1,
-                                       proposal_offset=offset, response_format="json"),
+                                       response_format="json",
+                                       **({"proposal_cursor": cursor} if cursor else {})),
                       "CLI and MCP return the same page of evidence")
-                check(page[0]["items"] == comparisons[offset:offset + 1]
-                      and page[0].get("next_offset") == (1 if offset == 0 else None),
+                cursor = page[0].get("next_cursor")
+                check(page[0]["items"] == comparisons[index:index + 1] and bool(cursor) == (index == 0),
                       "Paged comparisons must be complete and ordered")
             passed_check("bounded inbox evidence with continuation across CLI/MCP")
             sighting = cli("inbox", "resolve", proposals[0], "same", comparisons[0]["revision"])

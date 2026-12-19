@@ -98,6 +98,7 @@ An arm is a binary plus how the query is prepared. `--arms` is a JSON list:
 | `session` | `hook` arms: `true` also replays each prompt's `followups` through the hook's gates (minimum length, same topic as before, already shown) and adds the whole-session table. |
 | `snapshot` | A directory holding an altered copy of the snapshot (`memory.db`, `clio-settings.json`) for this arm, to compare stores rather than builds; for example one built by `topic-notes.py build`. Labels and descriptions look there for memories the default snapshot lacks. |
 | `min_chars` | `hook` arms: the hook's minimum prompt length. 12 before 17 Nov 2026, 40 after. Applies to the first prompt too; omit it and every first prompt is asked. |
+| `short_identifiers` | `hook` arms: `true` also asks a prompt below `min_chars` when it names an identifier such as `CLIO-42`, as the hook has since 18 Dec 2026. Default `false`. |
 
 ### Whole sessions
 

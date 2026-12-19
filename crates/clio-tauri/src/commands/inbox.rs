@@ -45,18 +45,17 @@ pub async fn cmd_inbox_list(state: State<'_, AppState>) -> Result<Vec<ReviewItem
 #[tauri::command]
 pub async fn cmd_inbox_groups(
     app: AppHandle,
-    proposal_offset: Option<u32>,
+    proposal_cursor: Option<String>,
 ) -> Result<Vec<ReviewGroup>, CommandError> {
     const GROUPS: u32 = 100;
-    const PROPOSALS: u32 = 10;
-    let offset = proposal_offset.unwrap_or(0);
+    const PROPOSALS: u32 = clio_core::review::DEFAULT_PROPOSAL_LIMIT;
     if let Some(remote) = app.state::<AppState>().remote() {
         return remote
             .call_json(
                 "memory_inbox",
                 serde_json::json!({
                     "action": "groups", "limit": GROUPS, "response_format": "json",
-                    "proposal_limit": PROPOSALS, "proposal_offset": offset,
+                    "proposal_limit": PROPOSALS, "proposal_cursor": proposal_cursor,
                 }),
             )
             .await;
@@ -64,12 +63,12 @@ pub async fn cmd_inbox_groups(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let local = state.local()?;
-        Ok(clio_core::review::list_groups_page(
-            &local.conn,
-            GROUPS,
-            Some(PROPOSALS),
-            offset,
-        )?)
+        Ok(match &proposal_cursor {
+            Some(cursor) => {
+                clio_core::review::list_group_after(&local.conn, cursor, PROPOSALS)?
+            }
+            None => clio_core::review::list_groups(&local.conn, GROUPS, PROPOSALS)?,
+        })
     })
     .await
     .map_err(|e| CommandError::Core(format!("Inbox listing failed: {e}")))?

@@ -140,12 +140,16 @@ pub(crate) fn annotate<'a>(
 }
 
 /// Cascading a link away must not return its predecessor to normal recall.
+/// Removing one side of a fork is safe: another successor still retires it.
 pub(crate) fn protect_history(conn: &Connection, ids: &[String]) -> Result<()> {
     let loses_successor: bool = conn.query_row(
         "WITH removing AS (SELECT value FROM json_each(?1))
-         SELECT EXISTS(SELECT 1 FROM memory_links
-           WHERE relationship = 'supersedes' AND from_memory_id IN removing
-             AND to_memory_id NOT IN removing)",
+         SELECT EXISTS(SELECT 1 FROM memory_links lost
+           WHERE lost.relationship = 'supersedes' AND lost.from_memory_id IN removing
+             AND lost.to_memory_id NOT IN removing
+             AND NOT EXISTS (SELECT 1 FROM memory_links kept
+               WHERE kept.relationship = 'supersedes' AND kept.to_memory_id = lost.to_memory_id
+                 AND kept.from_memory_id NOT IN removing))",
         [serde_json::to_string(ids)?],
         |row| row.get(0),
     )?;
@@ -155,4 +159,34 @@ pub(crate) fn protect_history(conn: &Connection, ids: &[String]) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db, repository, settings::Settings};
+
+    #[test]
+    fn deleting_one_side_of_a_fork_repairs_the_history() {
+        let conn = db::open_in_memory().unwrap();
+        let store = |content: &str| {
+            let input = serde_json::from_value(serde_json::json!({"content": content})).unwrap();
+            repository::remember(&conn, &input, &Settings::default()).unwrap().id
+        };
+        let (a, b, c) = (store("a"), store("b"), store("c"));
+        for from in [&b, &c] {
+            // The link guard now refuses a fork, but older data can hold one.
+            conn.execute(
+                "INSERT INTO memory_links (from_memory_id, to_memory_id, relationship,
+                   metadata_json, created_at) VALUES (?1, ?2, 'supersedes', '{}', '2026-01-01')",
+                params![from, a],
+            )
+            .unwrap();
+        }
+        assert!(current_replacement(&conn, &a).is_err());
+        assert!(repository::delete_bulk(&conn, &[b.clone(), c.clone()]).is_err());
+        repository::delete(&conn, &c).unwrap();
+        assert_eq!(current_replacement(&conn, &a).unwrap().as_deref(), Some(b.as_str()));
+        assert!(repository::delete(&conn, &b).is_err());
+    }
 }

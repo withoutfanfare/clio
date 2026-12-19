@@ -164,7 +164,7 @@ pub fn resolve_attention(conn: &Connection, id: &str) -> Result<AttentionItem> {
 /// Parse an RFC3339 timestamp and normalise it to whole-second UTC `Z` form,
 /// so later lexicographic comparisons against stored timestamps are sound
 /// regardless of the offset or precision the caller supplied.
-fn normalise_timestamp(value: &str, field: &str) -> Result<String> {
+pub(crate) fn normalise_timestamp(value: &str, field: &str) -> Result<String> {
     use time::format_description::well_known::Rfc3339;
     let parsed = time::OffsetDateTime::parse(value, &Rfc3339).map_err(|_| {
         ClioError::Validation(format!(

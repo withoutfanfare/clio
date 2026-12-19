@@ -142,6 +142,17 @@ test('a pin that disappears on poll is withheld until a new read confirms it, ev
   assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), []);
 });
 
+test('a failed preference write reports the unsaved pin change and completes the refresh', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['replaced', 'kept']));
+  const store = setup(t, (_command, { memoryId }) => row(memoryId, { knowledge_state: memoryId === 'replaced' ? 'superseded' : 'current' }));
+  const write = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('quota'); };
+  t.after(() => { localStorage.setItem = write; });
+  await store.refreshPins();
+  assert.deepEqual(store.pinnedIds, ['kept']);
+  assert.match(store.pinError, /could not be saved/);
+});
+
 test('a superseded pin frees a slot at the limit and a failed lookup keeps its slot', async t => {
   const ids = Array.from({ length: 25 }, (_, i) => String(i));
   localStorage.setItem('clio-pinned-ids', JSON.stringify(ids));

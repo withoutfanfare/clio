@@ -131,6 +131,24 @@ pub(crate) fn rollback_transaction(conn: &Connection, owns_transaction: bool, sa
     }
 }
 
+/// Run several reads against one committed state, so a write from another
+/// connection cannot land between them. Inside a transaction the caller's
+/// snapshot already applies. `operation` must not write.
+pub(crate) fn read_snapshot<T>(
+    conn: &Connection,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let tx = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let value = operation()?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(value)
+}
+
 pub(crate) fn with_savepoint<T>(
     conn: &Connection,
     savepoint: &str,
@@ -151,7 +169,26 @@ pub(crate) fn with_savepoint<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::finish_transaction;
+    use super::{finish_transaction, read_snapshot};
+
+    #[test]
+    fn reads_in_one_snapshot_ignore_a_write_committed_between_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.db");
+        let reader = super::open(&path).unwrap();
+        let writer = super::open(&path).unwrap();
+        writer.execute_batch("CREATE TABLE t (v); INSERT INTO t VALUES (1)").unwrap();
+        let read = || -> i64 { reader.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap() };
+        read_snapshot(&reader, || {
+            assert_eq!(read(), 1);
+            writer.execute("UPDATE t SET v = 2", []).unwrap();
+            assert_eq!(read(), 1);
+            Ok(())
+        })
+        .unwrap();
+        assert!(reader.is_autocommit());
+        assert_eq!(read(), 2);
+    }
 
     #[test]
     fn failed_commit_does_not_leave_the_connection_in_a_transaction() {

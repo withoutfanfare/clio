@@ -551,6 +551,9 @@ install -m 600 scripts/clio-recovery.py "$HOME/bin/clio-recovery.py"
 Install `age` and `rclone`. Provision a private, dedicated prefix on a separate
 storage provider or host. Configure a named rclone remote on each machine and
 confirm it really leaves Atlas. A name alone cannot prove physical separation.
+Use a direct `s3`, `b2`, `sftp`, `azureblob`, `drive`, `dropbox`, `onedrive` or
+`webdav` backend. Wrappers such as `alias` and `crypt` are rejected because
+they can point back to the same host.
 Give Atlas create, read and list access. Reserve deletion for the recovery
 host. Keep the age identity on the recovery host at mode 0600 with a separate
 offline copy. Only its public recipient goes to Atlas.
@@ -572,13 +575,13 @@ only the variables for that host.
 Record the number once with `python3 -c 'import os; print(os.stat(os.environ["TMPDIR"]).st_dev)'`.
 If the device changes after a restart, verify the mount before updating the
 recorded value. Do not calculate it inside the scheduled job. Recovery rejects
-a named local rclone backend. Only isolated tests may set `CLIO_RECOVERY_LOCAL_TEST=1`.
+a named local or wrapped rclone backend. Only isolated tests may set `CLIO_RECOVERY_LOCAL_TEST=1`.
 
 For a Mac that can reach Atlas over SSH, set `CLIO_PULL_ATLAS=1` on the
 Mac instead of granting Atlas access to the destination. Install the helper
-under `~/.local/bin` on Atlas with Python 3.11 or newer, SQLite serialisation
-and age. The Mac pins the existing SSH host key and supplies the public
-recipient. Atlas takes a SQLite online copy in memory, validates it and pipes
+under `~/.local/bin` on Atlas with Python 3.11 or newer and age. `/dev/shm`
+needs free space for one copy of the database. The Mac pins the existing SSH host key and supplies the public
+recipient. Atlas takes a SQLite online copy in RAM, validates it and pipes
 the encrypted bytes to the Mac. The private key stays on the Mac. This mode
 requires a Mac with a named local rclone backend on a separate encrypted
 volume. Set the working directory to a private directory on that volume
@@ -592,7 +595,7 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
 
 - `--backup` takes a read-only SQLite online backup, checks the independent
   file for integrity, references, the supported schema through migration 018,
-  live memories and working inbox, tag, link, attention, checkpoint and search queries, encrypts
+  stored knowledge (archived included) and working inbox, tag, link, attention, checkpoint and search queries, encrypts
   it, uploads just the ciphertext and checks the downloaded bytes against
   the original ciphertext digest. Settings, credentials and hooks stay out
   of the copy. Provision those separately for recovery.
@@ -630,7 +633,8 @@ in the alert file. Notification visibility depends on macOS permissions. The
 LaunchAgent checks every 15 minutes while logged in, independently of chat
 sessions. It reads the local capture spool without retrying or editing jobs.
 It flags a missing queue, dead letters, expired 30-minute processing leases,
-25 pending captures or a capture stuck for over an hour. Jobs waiting for a
+25 pending captures, a capture stuck for over an hour or one dated in the
+future. A stalled capture that becomes a dead letter alerts again. Jobs waiting for a
 transcript get their usual 24 hours. For a non-default spool, supply the same
 `CLIO_CAPTURE_SPOOL` to the LaunchAgent as to the hooks.
 

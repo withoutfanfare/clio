@@ -156,10 +156,14 @@ ok "failed off-host check alerts" $?
 run_check --check-backup
 grep -q "already alerted" <<<"$OUT"; ok "backup alert is deduplicated" $?
 mkdir -p "$WORK/no-spool"/{dead,pending,processing}
-printf 'private spool detail\n' > "$WORK/no-spool/dead/job.json"
+printf '{"digest": "private spool detail", "created_at": "2020-01-01T00:00:00Z"}\n' > "$WORK/no-spool/pending/job.json"
 run_check --check-spool
 [[ "$STATUS" -ne 0 && -s "$WORK/recovery/check-spool-state" ]]
-ok "dead job alerts independently" $?
+ok "stalled job alerts independently" $?
+mv "$WORK/no-spool/pending/job.json" "$WORK/no-spool/dead/job.json"
+run_check --check-spool
+if grep -q "already alerted" <<<"$OUT"; then false; else grep -q "dead-lettered" "$WORK/requests"; fi
+ok "a stalled job that dies alerts again" $?
 if grep -q "private spool detail" "$WORK/requests"; then false; else true; fi
 ok "capture payload is never posted" $?
 rm "$WORK/no-spool/dead/job.json"

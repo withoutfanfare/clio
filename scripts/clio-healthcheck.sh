@@ -99,9 +99,13 @@ case "${1:-}" in
     CLIO_STATE_FILE="$state_dir/${1#--}-state"
     mkdir -p "$state_dir" || problems+=("cannot create recovery alert directory")
     export CLIO_DB_PATH CLIO_SPOOL
-    if ! python3 "$(dirname "$0")/clio-recovery.py" "$1"; then
-      problems+=("$subject failed. Inspect the local job log.")
-    fi
+    python3 "$(dirname "$0")/clio-recovery.py" "$1"
+    case $? in
+      0) ;;
+      # Distinct wording, so a stalled job that dies alerts again.
+      3) problems+=("$subject failed. A capture job is dead-lettered and will not be retried. Inspect the local job log.") ;;
+      *) problems+=("$subject failed. Inspect the local job log.") ;;
+    esac
     ;;
   "") ;;
   *) echo "unknown healthcheck option" >&2; exit 2 ;;

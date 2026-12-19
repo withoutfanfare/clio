@@ -366,14 +366,15 @@ def topic_hash(prompt):
 COLLECTION_MIN_CHARS = 12
 
 
-def substantive(prompt, min_chars):
-    """prompt_recall.py is_substantive(), with the arm's minimum length."""
+def substantive(prompt, min_chars, short_identifiers=True):
+    """prompt_recall.py is_substantive(), with the arm's minimum length. Hooks
+    before 18 Dec 2026 had no exception for a short prompt naming an identifier."""
     text = prompt.strip()
     if text.startswith(("/", "!", "<")):
         return False
     if len(text) >= min_chars:
         return True
-    return bool(re.search(
+    return short_identifiers and bool(re.search(
         r"\b(?:[a-z][a-z0-9]{1,14}(?:-[a-z][a-z0-9]*)*-\d+|[a-z][a-z0-9]*(?:(?:_|::)[a-z][a-z0-9]*)+)\b",
         text, re.IGNORECASE | re.ASCII,
     ))
@@ -390,7 +391,8 @@ def run_hook(arm, prompt, work):
 
     # Arms without `min_chars` keep the old first-prompt behaviour: every prompt in the set is asked.
     query = prepare_query(arm, prompt["prompt"])
-    asked = substantive(prompt["prompt"], arm["min_chars"]) if "min_chars" in arm else True
+    asked = (substantive(prompt["prompt"], arm["min_chars"], arm.get("short_identifiers", False))
+             if "min_chars" in arm else True)
     # An unasked prompt has no latency: None keeps it out of the percentiles.
     brief, error, elapsed = (clio_json(base + ["--query", query] + arm.get("extra_args", []), work, 8)
                              if asked else ({}, None, None))
@@ -415,7 +417,7 @@ def replay_followups(arm, prompt, work, base, seen, topics):
     for turn, later in enumerate(prompt.get("followups", []), 1):
         # Interrupt markers and pasted secrets are skipped here as well as at
         # collection, so turn numbers in follow-ups gathered earlier still match their labels.
-        if not substantive(later, arm.get("min_chars", COLLECTION_MIN_CHARS)) or later.startswith(NOT_PROMPTS) \
+        if not substantive(later, arm.get("min_chars", COLLECTION_MIN_CHARS), arm.get("short_identifiers", False)) or later.startswith(NOT_PROMPTS) \
                 or SECRETISH.search(later) or topic_hash(later) in topics:
             continue
         brief, _, _ = clio_json(base + ["--query", prepare_query(arm, later)] + arm.get("extra_args", []), work, 8)
@@ -1241,6 +1243,7 @@ def cmd_selftest(_args):
     # Whole-session replay: the hook's gates, and later turns labelled under their own key.
     assert topic_hash("verify the release deployment pipeline please") == topic_hash("Please verify the deployment pipeline for the release")
     assert substantive("CLIO-42", 40) and substantive("fusion::search", 40) and not substantive("/open ABC-42", 40)
+    assert not substantive("CLIO-42", 12, short_identifiers=False)  # what an older hook skipped
     assert substantive("Yes, remove it", COLLECTION_MIN_CHARS)
     assert not substantive("Yes, remove it", 40) and substantive("Yes, remove it", 12) and not substantive("/help me out", 0)
     later = ["/model opus", "<local-command-stdout>x</local-command-stdout>", "token: abcdef123456", "Fix the bug"]

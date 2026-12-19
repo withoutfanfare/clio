@@ -478,6 +478,10 @@ pub fn find_title_duplicate(
 }
 
 pub(crate) fn get_raw(conn: &Connection, id: &str) -> Result<Memory> {
+    crate::db::read_snapshot(conn, || get_raw_rows(conn, id))
+}
+
+fn get_raw_rows(conn: &Connection, id: &str) -> Result<Memory> {
     let mut stmt = conn.prepare(
         "SELECT id, namespace, kind, title, summary, content, tags_text,
                 source, source_ref, confidence, importance, metadata_json,
@@ -643,16 +647,20 @@ pub fn recall(conn: &Connection, query: &RecallQuery) -> Result<RecallResult> {
         }
         _ => query,
     };
-    let mut result = if let Some(ref fts_query) = query.query {
-        recall_fts(conn, fts_query, query)?
-    } else {
-        recall_recent(conn, query)?
-    };
-
-    crate::knowledge::annotate(conn, result.items.iter_mut().map(|item| &mut item.memory))?;
-    if query.include_links {
-        append_linked_memories(conn, &mut result, query)?;
-    }
+    // Warnings are derived from the stored row, so they must describe the same
+    // version of it. Access tracking writes, and stays outside the snapshot.
+    let result = crate::db::read_snapshot(conn, || {
+        let mut result = if let Some(ref fts_query) = query.query {
+            recall_fts(conn, fts_query, query)?
+        } else {
+            recall_recent(conn, query)?
+        };
+        crate::knowledge::annotate(conn, result.items.iter_mut().map(|item| &mut item.memory))?;
+        if query.include_links {
+            append_linked_memories(conn, &mut result, query)?;
+        }
+        Ok(result)
+    })?;
 
     // Fire-and-forget access tracking for all returned items. Automatic
     // surfacing (resume briefs) opts out so it cannot train its own ranking.
@@ -1022,9 +1030,11 @@ pub(crate) fn recall_any_terms(
     } else {
         terms.join(" OR ")
     };
-    let mut matches = recall_fts_matching(conn, safe_query, q, exclude_kinds)?;
-    crate::knowledge::annotate(conn, matches.items.iter_mut().map(|item| &mut item.memory))?;
-    Ok((matches.items, terms))
+    crate::db::read_snapshot(conn, || {
+        let mut matches = recall_fts_matching(conn, safe_query, q, exclude_kinds)?;
+        crate::knowledge::annotate(conn, matches.items.iter_mut().map(|item| &mut item.memory))?;
+        Ok((matches.items, terms))
+    })
 }
 
 /// For each of `ids` that matches any of `terms`: how many of them it
@@ -2078,14 +2088,16 @@ pub(crate) fn get_many_eligible(
         .map(|id| -> Box<dyn rusqlite::types::ToSql> { Box::new(id.clone()) })
         .collect();
     let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(param_refs.as_slice(), row_to_memory_raw)?;
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row_to_memory(row?)?);
-    }
-    crate::knowledge::annotate(conn, &mut result)?;
-    Ok(result)
+    crate::db::read_snapshot(conn, || {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), row_to_memory_raw)?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row_to_memory(row?)?);
+        }
+        crate::knowledge::annotate(conn, &mut result)?;
+        Ok(result)
+    })
 }
 
 // ---------------------------------------------------------------------------

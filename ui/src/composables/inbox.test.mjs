@@ -325,7 +325,7 @@ test('a failed refresh after replacement withholds every stale sibling compariso
 });
 
 test('more evidence merges by target, leaves other groups intact and reloads from the start after a decision', async t => {
-  const offsets = [];
+  const cursors = [];
   let resolved = false;
   const view = await setup(t, (command, args) => {
     if (command === 'cmd_inbox_resolve') {
@@ -333,32 +333,60 @@ test('more evidence merges by target, leaves other groups intact and reloads fro
       resolved = true;
       return memory();
     }
-    offsets.push(args.proposalOffset);
+    cursors.push(args.proposalCursor);
     const current = memory({ id: 'target' });
-    if (args.proposalOffset) return [{ group_id: 'target', current, items: [review({ id: 'extra', revision: 'b' })] }];
-    return [review({ id: 'other' }), { group_id: 'target', current, items: [review({ revision: 'a' })], next_offset: resolved ? undefined : 1 }];
+    if (args.proposalCursor) return [{ group_id: 'target', current, items: [review({ id: 'extra', revision: 'b' })] }];
+    return [review({ id: 'other' }), { group_id: 'target', current, items: [review({ revision: 'a' })], next_cursor: resolved ? undefined : 'after-one' }];
   });
-  assert.equal(view.nextOffset.value, 1);
-  await view.load(view.nextOffset.value);
+  assert.equal(view.unfinishedGroup.value.next_cursor, 'after-one');
+  await view.load(view.unfinishedGroup.value.next_cursor);
   assert.deepEqual(view.items.value.map(item => item.id), ['other', 'review-one', 'extra']);
   assert.equal(view.groups.value.length, 2);
-  assert.equal(view.nextOffset.value, undefined);
+  assert.equal(view.unfinishedGroup.value, undefined);
   assert.equal(view.selectItem(view.items.value[2]), true);
   await view.resolveItem('same');
-  assert.deepEqual(offsets, [0, 1, 0]);
+  assert.deepEqual(cursors, [undefined, 'after-one', undefined]);
   assert.deepEqual(view.items.value.map(item => item.id), ['other', 'review-one']);
 });
 
 test('a changed comparison between pages cannot be presented as current', async t => {
-  const view = await setup(t, (_command, { proposalOffset }) => [{
+  const view = await setup(t, (_command, { proposalCursor }) => [{
     group_id: 'target',
-    current: memory({ id: 'existing', updated_at: proposalOffset ? 'new' : 'old' }),
-    items: [review({ id: String(proposalOffset), revision: 'a' })],
-    next_offset: 1,
+    current: memory({ id: 'existing', updated_at: proposalCursor ? 'new' : 'old' }),
+    items: [review({ id: String(proposalCursor), revision: 'a' })],
+    next_cursor: 'after-one',
   }]);
-  await view.load(view.nextOffset.value);
+  await view.load(view.unfinishedGroup.value.next_cursor);
   assert.match(view.loadError.value, /comparison changed/);
   assert.equal(view.comparison.value, null);
   assert.equal(view.selectedGroup.value.needsRefresh, true);
+  assert.equal(view.items.value.length, 1);
+});
+
+test('saving suggestions on a later page keeps that capture open for its decision', async t => {
+  const current = memory({ id: 'target' });
+  const related = { metadata: { possible_duplicate_of: 'target' } };
+  let title = 'Review this';
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_edit') { title = args.title; return review({ ...related, id: 'later', suggested_title: title, status: 'edited' }); }
+    return [args.proposalCursor
+      ? { group_id: 'target', current, items: [review({ ...related, id: 'later', suggested_title: title, revision: 'b' })] }
+      : { group_id: 'target', current, items: [review({ ...related, revision: 'a' })], next_cursor: 'after-one' }];
+  });
+  await view.load(view.unfinishedGroup.value.next_cursor);
+  assert.equal(view.selectItem(view.items.value[1]), true);
+  view.draft.value.title = 'Better title';
+  assert.equal(await view.saveSuggestions(), true);
+  assert.equal(view.selected.value?.id, 'later');
+  assert.equal(view.selected.value.revision, 'b');
+  assert.equal(view.draft.value.title, 'Better title');
+  assert.equal(view.dirty.value, false);
+});
+
+test('a group with nothing left to load stops offering more evidence', async t => {
+  const view = await setup(t, (_command, { proposalCursor }) => proposalCursor ? [] : [{ group_id: 'target', current: memory(), items: [review({ revision: 'a' })], next_cursor: 'after-one' }]);
+  await view.load(view.unfinishedGroup.value.next_cursor);
+  assert.equal(view.loadError.value, null);
+  assert.equal(view.unfinishedGroup.value, undefined);
   assert.equal(view.items.value.length, 1);
 });

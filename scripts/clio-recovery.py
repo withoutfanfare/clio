@@ -16,6 +16,10 @@ from pathlib import Path
 
 
 STAMP = "%Y%m%dT%H%M%SZ"
+# Backends that store elsewhere by themselves. A wrapper such as alias, union or
+# crypt can lead back to this machine, and nothing in its type says so.
+OFF_HOST = {"s3", "b2", "sftp", "azureblob", "drive", "dropbox", "onedrive", "webdav"}
+DEAD_CAPTURE = 3  # exit status the healthcheck reports as its own fault
 SNAPSHOT = re.compile(r"clio-v1-(\d{8}T\d{6}Z)-([a-f0-9]{64})\.db\.age")
 
 
@@ -47,12 +51,16 @@ def validate(snapshot):
 
 
 def validate_store(db):
+    db.execute("PRAGMA temp_store=MEMORY")
     require(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "Integrity check failed")
     require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Broken references")
     schema = db.execute("SELECT count(*), max(version) FROM schema_migrations").fetchone()
     require(schema == (18, "018_canonical_attention_namespaces"), "Unsupported Clio schema")
-    require(db.execute("SELECT id, namespace, kind, content, updated_at FROM memories "
-                       "WHERE archived_at IS NULL LIMIT 1").fetchone(), "Empty Clio store")
+    # Archived memories, reviews and checkpoints are all worth recovering.
+    require(db.execute(
+        "SELECT EXISTS(SELECT id, namespace, kind, content, updated_at FROM memories)"
+        " OR EXISTS(SELECT 1 FROM review_queue) OR EXISTS(SELECT 1 FROM session_checkpoints)"
+    ).fetchone() == (1,), "Empty Clio store")
     for query in (
         "SELECT id, content, suggested_namespace, source_ref FROM review_queue WHERE status='pending'",
         "SELECT memory_id, tag FROM memory_tags",
@@ -79,17 +87,22 @@ def online_copy(live, destination):
         source.backup(destination, pages=256, progress=progress)
 
 
-def stream_backup(recipient):
-    # Atlas has no encrypted scratch mount. Keep the snapshot in SQLite memory
-    # and stream only age ciphertext over the authenticated SSH connection.
+def stream_backup(recipient, memory="/dev/shm"):
+    # Atlas has no encrypted scratch mount. Keep the one plaintext snapshot in a
+    # private directory of the RAM-backed filesystem, which age reads in pieces,
+    # and send only ciphertext over the authenticated SSH connection.
     require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
     live = (Path.home() / ".local/share/clio/memory.db").resolve(strict=True)
-    with closing(sqlite3.connect(":memory:")) as snapshot:
-        snapshot.execute("PRAGMA temp_store=MEMORY")
-        online_copy(live, snapshot)
-        validate_store(snapshot)
-        subprocess.run(["age", "--encrypt", "-r", recipient], input=snapshot.serialize(),
-                       timeout=1800, check=True)
+    with tempfile.TemporaryDirectory(prefix="clio-recovery-", dir=memory) as directory:
+        snapshot = Path(directory) / "memory.db"
+        with closing(sqlite3.connect(snapshot)) as destination:
+            online_copy(live, destination)
+        validate(snapshot)
+        with snapshot.open("rb") as plaintext:
+            # Nothing needs the name now, so even a killed job leaves no file.
+            snapshot.unlink()
+            subprocess.run(["age", "--encrypt", "-r", recipient], stdin=plaintext,
+                           timeout=1800, check=True)
 
 
 def backup(remote, work):
@@ -163,7 +176,9 @@ def check_spool():
             if file.suffix != ".json":
                 continue
             try:
-                require(bucket != "dead", "Dead capture")
+                if bucket == "dead":
+                    print("Dead capture", file=sys.stderr)
+                    raise SystemExit(DEAD_CAPTURE)
                 if bucket == "processing":
                     require(now - file.stat().st_mtime <= 1800, "Expired processing lease")
                     continue
@@ -174,7 +189,9 @@ def check_spool():
             # Transcript discovery jobs may wait a day. Never log the payload.
             discovery = job["digest"] is None
             waiting += int(not discovery)
-            require(now - created.timestamp() <= (86400 if discovery else 3600), "Stalled capture")
+            age = now - created.timestamp()
+            require(age >= -300, "Capture dated in the future")
+            require(age <= (86400 if discovery else 3600), "Stalled capture")
     require(waiting < 25, "Capture backlog")
 
 
@@ -198,8 +215,9 @@ def main(mode):
         require(sys.platform == "darwin" and types[backend] == "local",
                 "Atlas pulls require a Mac recovery volume")
     else:
-        require(types[backend] != "local" or os.environ.get("CLIO_RECOVERY_LOCAL_TEST") == "1",
-                "A local directory is not an off-host backup")
+        require(types[backend] in OFF_HOST
+                or (types[backend] == "local" and os.environ.get("CLIO_RECOVERY_LOCAL_TEST") == "1"),
+                "Use a direct remote backend. This type may not leave the host")
     remote += "/"
     if mode == "--check-backup":
         newest = generations(remote)[0]
@@ -227,6 +245,7 @@ def terminate(signum, frame):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
     try:
         main(sys.argv[1])
     except Exception as exc:

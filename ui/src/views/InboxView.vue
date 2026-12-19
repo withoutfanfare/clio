@@ -11,11 +11,12 @@ import { writeDraft, removeDraft } from "@/composables/draftStorage";
 const store = useMemoryStore();
 type InboxGroup = ReviewGroup & { needsRefresh?: boolean };
 const groups = ref<InboxGroup[]>([]);
-const nextOffset = computed(() => groups.value.find(group => group.next_offset !== undefined)?.next_offset);
 const items = computed(() => groups.value.flatMap(group => group.items));
 const selectedId = ref<string | null>(null);
 const selected = computed(() => items.value.find(item => item.id === selectedId.value) ?? null);
 const selectedGroup = computed(() => groups.value.find(group => group.items.some(item => item.id === selectedId.value)));
+// The group whose next page "Load more evidence" fetches: the open one first.
+const unfinishedGroup = computed(() => selectedGroup.value?.next_cursor ? selectedGroup.value : groups.value.find(group => group.next_cursor));
 // Highlight the span between unchanged leading and trailing words. Render
 // the original text through Vue interpolation, including any markup in it.
 const comparison = computed(() => {
@@ -188,19 +189,19 @@ function discardSuggestions() { return discardRecovery(); }
 function invalidateComparison(group: InboxGroup) {
   group.current = null;
   group.needsRefresh = true;
-  group.next_offset = undefined;
+  group.next_cursor = undefined;
   for (const item of group.items) {
     item.revision = null;
     item.reason = null;
   }
 }
 
-function appendEvidence(page: ReviewGroup[], offset: number) {
-  const more = new Map(page.map(group => [group.group_id, group]));
+function appendEvidence([next]: ReviewGroup[], cursor: string) {
   return groups.value.map(group => {
-    if (group.next_offset !== offset) return group;
-    const next = group.group_id && more.get(group.group_id);
-    if (!next || next.current?.id !== group.current?.id || next.current?.updated_at !== group.current?.updated_at) {
+    if (group.next_cursor !== cursor) return group;
+    // Nothing follows: the rest of the group was decided elsewhere.
+    if (!next) return { ...group, next_cursor: undefined };
+    if (next.group_id !== group.group_id || next.current?.id !== group.current?.id || next.current?.updated_at !== group.current?.updated_at) {
       invalidateComparison(group);
       throw new Error("The comparison changed. Refresh the inbox before loading more evidence.");
     }
@@ -210,7 +211,7 @@ function appendEvidence(page: ReviewGroup[], offset: number) {
   });
 }
 
-async function load(offset = 0) {
+async function load(cursor?: string) {
   if (dirty.value) {
     error.value = "Save or discard your suggestion changes before refreshing.";
     return;
@@ -219,9 +220,9 @@ async function load(offset = 0) {
   loading.value = true;
   loadError.value = null;
   try {
-    const result = await api.inboxGroups(offset);
+    const result = await api.inboxGroups(cursor);
     if (current !== request) return;
-    groups.value = offset ? appendEvidence(result, offset) : result;
+    groups.value = cursor ? appendEvidence(result, cursor) : result;
     error.value = null;
     confirmingReject.value = false;
     confirmingReplacement.value = false;
@@ -238,6 +239,21 @@ async function load(offset = 0) {
   } finally {
     if (current === request) loading.value = false;
   }
+}
+
+// Refresh without losing the capture under review, which may have come from a
+// later page of its group.
+async function reloadAround(id: string) {
+  const groupId = selectedGroup.value?.group_id;
+  const found = () => items.value.find(item => item.id === id);
+  await load();
+  let cursor: string | undefined;
+  while (active && !found() && !loadError.value
+    && (cursor = groups.value.find(group => group.group_id && group.group_id === groupId)?.next_cursor)) await load(cursor);
+  const item = found();
+  if (!active || !item) return;
+  selectedId.value = id;
+  resetDraft(item);
 }
 
 async function saveSuggestions(): Promise<boolean> {
@@ -265,7 +281,7 @@ async function saveSuggestions(): Promise<boolean> {
     confirmingReplacement.value = false;
     if (needsComparison) {
       if (selectedGroup.value) invalidateComparison(selectedGroup.value);
-      await load();
+      await reloadAround(id);
     }
     saved.value = true;
     return true;
@@ -319,7 +335,7 @@ async function resolveItem(action: Decision) {
     // Only a confirmed decision removes the item. Never decide for its siblings.
     for (const group of groups.value) {
       if (group === selectedGroup.value) {
-        group.next_offset = undefined;
+        group.next_cursor = undefined;
         if (action === "supersede") invalidateComparison(group);
       }
       group.items = group.items.filter(item => item.id !== id);
@@ -340,7 +356,7 @@ async function resolveItem(action: Decision) {
 async function approve() { await resolveItem("approve"); }
 async function reject() { await resolveItem("reject"); }
 
-onMounted(load);
+onMounted(() => load());
 onUnmounted(() => { active = false; request++; });
 </script>
 
@@ -352,7 +368,7 @@ onUnmounted(() => { active = false; request++; });
     </header>
     <p class="inbox-scope">All workspaces on {{ store.connectionStatus?.label || "the configured backend" }} · unresolved captures, oldest first</p>
     <p class="inbox-scope">{{ items.length }} captures loaded in {{ groups.length }} groups · shows up to the oldest 100 groups. Each decision applies to one capture.</p>
-    <SButton v-if="nextOffset !== undefined" variant="ghost" size="sm" :disabled="loading || !!busy || dirty" @click="load(nextOffset)">Load more evidence</SButton>
+    <SButton v-if="unfinishedGroup" variant="ghost" size="sm" :disabled="loading || !!busy || dirty" @click="load(unfinishedGroup.next_cursor)">Load more evidence</SButton>
     <p v-if="loadError" class="inbox-error" role="alert">{{ loadError }} Loaded items are kept.</p>
     <p v-if="error" class="inbox-error" role="alert">{{ error }}</p>
     <div v-if="recoveryStatus || recoveryError" class="recovery-notice">
@@ -367,7 +383,7 @@ onUnmounted(() => { active = false; request++; });
         <button v-for="group in groups" :key="group.items[0].id" class="review-list-item" :class="{ selected: group === selectedGroup }" :aria-current="group === selectedGroup ? 'true' : undefined" :disabled="!!busy || loading" @click="selectItem(group.items[0])">
           <strong>{{ group.current?.title || group.items[0].suggested_title || group.items[0].content.slice(0, 90) }}</strong>
           <span>{{ group.items[0].suggested_namespace }} · {{ group.items[0].suggested_kind }}</span>
-          <span v-if="group.items.length > 1">{{ group.items.length }}{{ group.next_offset ? '+' : '' }} captures</span>
+          <span v-if="group.items.length > 1">{{ group.items.length }}{{ group.next_cursor ? '+' : '' }} captures</span>
           <span v-else>{{ group.items[0].status === 'edited' ? 'Edited, awaiting decision' : 'Awaiting review' }}</span>
           <span v-if="group.items.some(item => item.reason === 'possible_conflict')" class="inbox-error">Possible conflict</span>
         </button>

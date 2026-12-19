@@ -219,12 +219,18 @@ export const useMemoryStore = defineStore("memories", () => {
         }
       });
       pinnedRecords.value = records;
+      const problems: string[] = [];
+      if (failed) problems.push(`${failed} pinned ${failed === 1 ? "memory could" : "memories could"} not be loaded. Pin preferences are kept.`);
       if (superseded.size) {
         pinnedIds.value = pinnedIds.value.filter(id => !superseded.has(id));
-        localStorage.setItem("clio-pinned-ids", JSON.stringify(pinnedIds.value));
+        try {
+          localStorage.setItem("clio-pinned-ids", JSON.stringify(pinnedIds.value));
+        } catch {
+          problems.push("A replaced memory was unpinned, but the change could not be saved on this device.");
+        }
       }
       pinNow.value = Date.now();
-      pinError.value = failed ? `${failed} pinned ${failed === 1 ? "memory could" : "memories could"} not be loaded. Pin preferences are kept.` : null;
+      pinError.value = problems.join(" ") || null;
     })().finally(() => { if (request === pinRequest) pinsInFlight = null; });
     return pinsInFlight;
   }

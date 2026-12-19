@@ -626,13 +626,13 @@ struct InboxParams {
     #[serde(default = "default_inbox_limit")]
     limit: u32,
 
-    /// Optional number of proposals to return per group. Omit for complete groups.
-    #[serde(default)]
-    proposal_limit: Option<u32>,
+    /// Proposals to return per group (groups), at most 100.
+    #[serde(default = "default_proposal_limit")]
+    proposal_limit: u32,
 
-    /// Number of proposals to skip in each group.
+    /// A group's next_cursor: return only the proposals that follow in it.
     #[serde(default)]
-    proposal_offset: u32,
+    proposal_cursor: Option<String>,
 
     /// Format: markdown|json (list or groups).
     #[serde(default = "default_response_format")]
@@ -884,6 +884,10 @@ fn default_preset() -> String {
 
 fn default_max_items() -> u32 {
     20
+}
+
+fn default_proposal_limit() -> u32 {
+    clio_core::review::DEFAULT_PROPOSAL_LIMIT
 }
 
 fn default_inbox_limit() -> u32 {
@@ -3231,12 +3235,14 @@ impl ClioServer {
             let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
             match action.as_str() {
                 "groups" => {
-                    let groups = clio_core::review::list_groups_page(
-                        &conn,
-                        limit,
-                        params.proposal_limit,
-                        params.proposal_offset,
-                    )
+                    let groups = match &params.proposal_cursor {
+                        Some(cursor) => clio_core::review::list_group_after(
+                            &conn, cursor, params.proposal_limit,
+                        ),
+                        None => clio_core::review::list_groups(
+                            &conn, limit, params.proposal_limit,
+                        ),
+                    }
                     .map_err(|e| format_clio_error(&e))?;
                     if params.response_format != "markdown" {
                         return serde_json::to_string(&groups)
@@ -3245,8 +3251,8 @@ impl ClioServer {
                     let mut md = format!("**{} review groups**\n", groups.len());
                     for group in groups {
                         md.push_str(&format!("\n### {} capture(s)\n", group.items.len()));
-                        if let Some(next) = group.next_offset {
-                            md.push_str(&format!("More captures at proposal_offset `{next}`\n"));
+                        if let Some(next) = group.next_cursor {
+                            md.push_str(&format!("More captures at proposal_cursor `{next}`\n"));
                         }
                         if let Some(target) = group.current {
                             md.push_str(&format!("Current memory `{}`\n\n> {}\n", target.id,
