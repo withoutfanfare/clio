@@ -85,7 +85,8 @@ installed releases and backups are host state and must not be committed.
 
 The remaining machine provisioning is not yet automated: the Ubuntu user,
 system packages, Rust toolchain, SSH policy, firewall and ONNX Runtime are
-configured directly on Atlas. The off-host backup destination is still a gap.
+configured directly on Atlas. The MacBook Pro pulls encrypted
+snapshots using the recovery jobs below.
 Do not create a second repository merely to hold a copy of those live files.
 When Atlas must be rebuildable from scratch, a second server is added, or host
 changes become regular, capture that provisioning in the existing private
@@ -529,9 +530,9 @@ CLIO-OPS-006 covers moving Clio onto its own channel.
 
 ## Off-host backups and independent checks
 
-Deployment snapshots stay on Atlas. The following jobs are opt-in. Recovery
-remains unproven until an independent host has successfully checked a real
-off-host generation. Never synchronise the live SQLite and WAL files.
+Deployment snapshots stay on Atlas. The following jobs are opt-in. The
+[latest release](roadmap.md) records the verified MacBook Pro deployment.
+Never synchronise the live SQLite and WAL files.
 
 Install the pair together on each participating host from the same release.
 They require Bash and Python 3.9 or later with SQLite. Keep the existing alert
