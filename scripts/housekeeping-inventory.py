@@ -27,23 +27,31 @@ def run(command, *, timeout=60, source=None):
                           check=True, timeout=timeout).stdout
 
 
+def metadata(path):
+    with path.open("rb") as source:
+        data = source.read(4097)
+    if len(data) > 4096:
+        raise ValueError("Oversized checkout metadata")
+    return data.decode("utf-8")
+
+
 def aliases(path):
     yield path.name
     marker = path / ".clio-namespace"
     if marker.is_file() and not marker.is_symlink():
-        name = marker.read_text().strip()
+        name = metadata(marker).strip()
         if re.fullmatch(r"(?:project:)?[\w .-]{1,120}", name):
             yield name.split(":")[-1]
 
     common = path / ".git"
     if common.is_file():
-        prefix, _, target = common.read_text().partition(":")
+        prefix, _, target = metadata(common).partition(":")
         if prefix != "gitdir" or not target.strip():
             raise ValueError("Invalid worktree pointer")
         common = path / target.strip()
         pointer = common / "commondir"
         if pointer.is_file():
-            common = (common / pointer.read_text().strip()).resolve(strict=True)
+            common = (common / metadata(pointer).strip()).resolve(strict=True)
         elif (common.parent.name == "worktrees" and common.parent.parent.name.endswith(".git")
               and (common.parent.parent / "config").is_file()):
             # Git may have pruned the worktree entry but kept its repository.
@@ -55,6 +63,8 @@ def aliases(path):
 
     config = common / "config"
     if config.is_file() and not config.is_symlink():
+        if config.stat().st_size > 1024 * 1024:
+            raise ValueError("Oversized repository configuration")
         try:
             url = run(["git", "config", "--no-includes", "--file", str(config),
                        "--get", "remote.origin.url"], timeout=5)
@@ -63,7 +73,10 @@ def aliases(path):
                 return
             raise
         # Never expose a username, token, query string or fragment.
-        name = re.split(r"[?#]", url.strip())[0].rstrip("/").rsplit("/", 1)
+        origin = re.split(r"[?#]", url.strip())[0].rstrip("/")
+        if "/" not in origin and re.fullmatch(r"(?:[^@:]+@)?[\w.-]+:[\w.-]+", origin):
+            origin = origin.replace(":", "/", 1)
+        name = origin.rsplit("/", 1)
         if len(name) == 2 and re.fullmatch(r"[a-zA-Z0-9_.-]+", name[1]):
             yield name[1].removesuffix(".git")
 
@@ -115,7 +128,18 @@ def local(home):
                 if candidate.is_symlink() and not candidate.exists():
                     complete = False
             # A checkout can contain independent repositories and linked worktrees.
-            dirs[:] = [d for d in dirs if d not in SKIP and (d == ".worktrees" or not d.startswith("."))]
+            # A checkout named like a generated folder ("build") is still a checkout.
+            for child in list(dirs):
+                if child == ".git":
+                    dirs.remove(child)
+                elif child in SKIP:
+                    try:
+                        (path / child / ".git").stat()
+                    except FileNotFoundError:
+                        dirs.remove(child)
+                    except OSError:
+                        complete = False
+                        dirs.remove(child)
     projects.discard("")
     return {"complete": complete and bool(projects), "projects": sorted(projects)}
 

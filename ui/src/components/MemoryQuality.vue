@@ -39,15 +39,35 @@ const ratingCount = computed(() => {
   const data = report.value;
   return data ? data.useful + (data.unhelpful ?? 0) + data.wrong + data.stale : 0;
 });
+const deliveryCount = computed(() => {
+  const counts = report.value?.rated_deliveries;
+  return counts ? counts.useful + counts.unhelpful + counts.wrong + counts.stale : null;
+});
+const percentage = new Intl.NumberFormat("en-GB", { style: "percent", maximumFractionDigits: 1 });
+function repeatRate(repeats: number, shown: number) {
+  return shown ? `${percentage.format(repeats / shown)} (${fmt(repeats)} / ${fmt(shown)})` : null;
+}
 const expanded = ref(false);
 const weekStart = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" });
 const weeks = computed(() => {
   let complete = 0;
   return (report.value?.weeks ?? []).slice(-9).reverse().map(week => {
     const rated = week.useful + week.unhelpful + week.stale + week.wrong;
+    // A delivery can have an agent rating even when a desktop correction wins.
+    const agents = week.agent_rated != null && week.agent_useful != null ? {
+      coverage: `${fmt(week.agent_rated)} / ${fmt(week.shown)}`,
+      useful: week.agent_rated ? `${fmt(week.agent_useful)} / ${fmt(week.agent_rated)}` : "Unknown",
+    } : null;
+    const split = week.background_shown != null && week.background_repeats != null ? {
+      routine: repeatRate(week.background_repeats, week.background_shown),
+      other: repeatRate(week.repeats - week.background_repeats, week.shown - week.background_shown),
+    } : null;
     if (!week.partial) complete++;
     return {
       ...week,
+      agents,
+      repeatRate: repeatRate(week.repeats, week.shown),
+      split,
       date: weekStart.format(new Date(week.start)),
       label: week.partial ? "In progress" : complete === 1 ? "Last full week" : complete === 2 ? "Week before" : "",
       usefulRatio: rated ? `${fmt(week.useful)} / ${fmt(rated)}` : "Unknown",
@@ -169,14 +189,21 @@ onUnmounted(() => { request++; });
           <span v-if="report.measured < report.shown" class="note">{{ fmt(report.measured) }} of {{ fmt(report.shown) }} measured</span>
         </div>
       </dl>
+      <div v-if="report.rated_deliveries && deliveryCount !== null" class="ratings">
+        <strong>Rated suggestions · {{ fmt(deliveryCount) }} of {{ fmt(report.shown) }}</strong>
+        <template v-if="deliveryCount">
+          <span v-for="[key, label] in ratings" :key="key">{{ label }} <b>{{ fmt(report.rated_deliveries[key]) }}</b></span>
+        </template>
+        <span v-else>Usefulness is unknown.</span>
+      </div>
       <div class="ratings">
-        <strong>Explicit ratings</strong>
+        <strong>All feedback submissions · {{ fmt(ratingCount) }}</strong>
         <template v-if="ratingCount">
           <span v-for="[key, label] in ratings" :key="key">{{ label }} <b>{{ fmt(report[key] ?? 0) }}</b></span>
         </template>
         <span v-else>No ratings yet. Usefulness is unknown.</span>
       </div>
-      <p class="note">Ratings count feedback from people and agents, including revised ratings. Repeats count further showings of the same version.</p>
+      <p class="note"><template v-if="report.rated_deliveries">Each rated suggestion counts once. </template>Submissions include corrections and feedback unrelated to a suggestion.</p>
       <section class="weekly" aria-label="Weekly recall">
         <header>
           <h3>Weekly recall</h3>
@@ -202,7 +229,7 @@ onUnmounted(() => { request++; });
                 <th scope="col">Not helpful</th>
                 <th scope="col">Stale</th>
                 <th scope="col">Wrong</th>
-                <th scope="col">Repeats</th>
+                <th scope="col">Repeats / shown</th>
                 <th scope="col">Shown / session</th>
                 <th scope="col">Est. tokens</th>
               </tr></thead>
@@ -214,12 +241,16 @@ onUnmounted(() => { request++; });
                   </th>
                   <td v-if="!week.shown" colspan="8">No suggestions acknowledged</td>
                   <template v-else>
-                    <td>{{ week.usefulRatio }}</td>
-                    <td>{{ week.coverage }}</td>
+                    <td>{{ week.usefulRatio }}<span v-if="week.agents">Agents {{ week.agents.useful }}</span></td>
+                    <td>{{ week.coverage }}<span v-if="week.agents">Agents {{ week.agents.coverage }}</span></td>
                     <td>{{ week.unhelpfulCount }}</td>
                     <td>{{ week.staleCount }}</td>
                     <td>{{ week.wrongCount }}</td>
-                    <td>{{ fmt(week.repeats) }}</td>
+                    <td>
+                      {{ week.repeatRate }}
+                      <span v-if="week.split?.routine">Routine {{ week.split.routine }}</span>
+                      <span v-if="week.split?.other">Other {{ week.split.other }}</span>
+                    </td>
                     <td>{{ week.perSession }}<span>{{ fmt(week.sessions) }} {{ week.sessions === 1 ? "session" : "sessions" }}</span></td>
                     <td>{{ week.tokens }}<span>{{ fmt(week.measured) }} of {{ fmt(week.shown) }} measured</span></td>
                   </template>
@@ -227,10 +258,12 @@ onUnmounted(() => { request++; });
               </tbody>
             </table>
           </div>
-          <p class="note">A dash means no ratings. Usefulness is unknown for unrated suggestions. Ratings tied to a delivery count for up to 30 days. Other matching feedback counts for seven days. Recent weeks can still change.</p>
+          <p class="note">A dash means no ratings. Usefulness is unknown for unrated suggestions. Desktop ratings tied to a delivery count for up to 30 days. Agent ratings and other matching feedback count for seven days. Recent weeks can still change.</p>
           <details class="note">
             <summary>How weekly figures work</summary>
-            <p>Weeks start on Monday at midnight UTC. Each acknowledged suggestion counts once in the week it was shown. We use the latest qualifying rating from the app or the receiving agent for that version.</p>
+            <p>Weeks start on Monday at midnight UTC. Each acknowledged suggestion counts once in the week it was shown. We use the latest qualifying desktop rating when available. Otherwise we use the receiving agent’s rating.</p>
+            <p v-if="weeks.some(w => w.agents)">Agent coverage counts every suggestion an agent rated, even if a person later changed the verdict. The Agents figures show the agent’s judgement. Each suggestion counts once in the overall figures.</p>
+            <p v-if="weeks.some(w => w.split)">Routine includes decisions, ordinary constraints, waiting items, dormant tasks and project session reminders. Other includes task matches, protected reminders and items with unknown priority. Each repeat rate uses the number shown in that group.</p>
             <p>Repeats count further showings of the same version within a week. Per-session figures include only sessions with suggestions. Token estimates cover measured suggestions only.</p>
           </details>
         </template>

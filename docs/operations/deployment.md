@@ -568,6 +568,8 @@ configuration private and use a dedicated Clio webhook. Each job reports a
 failure and recovery independently, with retry on the next run if delivery fails.
 Each recovery check holds a lock from sampling through notification and
 alert state publication. Its state and lock live under `~/.local/state/clio`.
+If a check cannot acquire its lock, it attempts to send a warning and exits
+without updating state.
 
 ```sh
 install -d -m 700 "$HOME/bin"
@@ -617,11 +619,24 @@ does not use this setting.
 
 For a Mac that can reach Atlas over SSH, set `CLIO_PULL_ATLAS=1` on the
 Mac instead of granting Atlas access to the destination. Install the helper
-under `~/.local/bin` on Atlas with Python 3.11 or newer and age. `/dev/shm`
-needs free space for one copy of the database. The Mac pins the existing SSH host key and supplies the public
-recipient. Atlas takes a SQLite online copy in RAM, validates it and pipes
-the encrypted bytes to the Mac. The private key stays on the Mac. This mode
-requires a Mac with a named local rclone backend on a separate encrypted
+under `~/.local/bin` on Atlas with Python 3.11 or newer, SQLite
+serialisation support and age. The Mac pins the existing SSH host key and
+supplies the public recipient. Atlas takes the online copy in locked
+process memory, validates it and pipes the bytes to age for encryption.
+The SSH account's locked memory limit must allow four times the database
+size plus 128 MiB. The helper checks the limit before copying and during
+growth. It refuses a database above 1 GiB or a failed memory lock. Check
+`ulimit -l` in a non-interactive SSH session before deploying. The helper
+keeps its lock in `/dev/shm` and removes old interrupted snapshots there.
+
+If Atlas uses swap, its SSH account also needs a running user systemd
+manager with the cgroup v2 memory controller delegated. The helper runs
+age in a temporary user scope with `MemorySwapMax=0` and checks the
+effective limit before age reads plaintext. The backup fails if that
+protection is unavailable. Hosts without active swap run age directly.
+Use a recipient supported by the installed version of age on Atlas.
+
+The private key stays on the Mac. This mode requires a Mac with a named local rclone backend on a separate encrypted
 volume. Use an absolute destination such as
 `vault:/Users/dannyharding/.local/share/clio-recovery/generations`. Update
 the helpers on both hosts together. The destination folder must already
@@ -632,10 +647,8 @@ with a trailing newline. Do this once at provisioning. Never recreate a
 missing marker in a scheduled job. The Mac checks the marker, folder and
 device before and after each rclone operation. The Mac sends its configured
 database path over SSH and Atlas verifies that it matches the active database.
-The next locked stream removes an interrupted copy from its private RAM
-directory before starting. Set both the
-recipient and identity on the Mac. It verifies decryption before publishing
-each generation. Schedule all four jobs there, with no backup cron on Atlas.
+Set both the recipient and identity on the Mac. It verifies decryption
+before publishing each generation. Schedule all four jobs there, with no backup cron on Atlas.
 Use a separate offline copy of the identity for disaster recovery.
 
 Run the jobs manually before scheduling. Source the corresponding environment
@@ -648,14 +661,15 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   the original ciphertext digest. A transient readback failure keeps the
   ciphertext in a private `.clio-upload-*` directory for that route under
   scratch. A retry verifies the same generation. If the recovered copy is
-  stale, the same job takes a fresh snapshot. A completed readback with
-  mismatched bytes quarantines the local ciphertext for inspection and
-  triggers one fresh attempt. Earlier remote copies remain untouched.
+  stale, the same job takes a fresh snapshot. A damaged pending file or
+  a completed readback with mismatched bytes quarantines the local
+  ciphertext for inspection and triggers one fresh attempt. Each route
+  keeps at most two quarantined files. Earlier remote copies remain untouched.
   Generation timestamps include microseconds. Older names remain valid.
   Settings, credentials and hooks stay out
   of the copy. Provision those separately for recovery.
-- `--check-backup` downloads and checks the newest ciphertext against its
-  SHA-256 digest from outside Atlas. Missing or corrupt
+- `--check-backup` uses the same locked private scratch directory to download
+  and check the newest ciphertext against its SHA-256 digest from outside Atlas. Missing or corrupt
   generations, a newest snapshot older than 36 hours or a timestamp more than
   five minutes ahead all fail. Only the drill proves that a copy decrypts.
 - `--drill` reports the age of the newest generation and tests it even if it is
@@ -664,7 +678,7 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   digest, decrypts it in a private temporary directory and repeats the
   standalone SQLite checks. It never opens the live database or writes back.
   Temporary files are removed on exit. After a hard stop the next locked
-  backup, drill or rotation clears abandoned work under `.clio-recovery-scratch`.
+  backup, check, drill or rotation clears abandoned work under `.clio-recovery-scratch`.
   The preview scheduler does the same under `.clio-health-scratch`.
   Reserve these two directories for the helpers. A real restore is a separate
   human operation during a controlled outage. To test a previous copy
@@ -672,7 +686,8 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   with the exact encrypted filename. Only that generation's clock is checked.
   The healthcheck wrapper keeps separate alert state for each named drill.
   A successful drill does not clear a failed freshness check.
-- `--rotate-backups` requires a fresh newest generation and checks both
+- `--rotate-backups` refuses duplicate generation names before any deletion.
+  It requires a fresh newest generation and checks both
   newest generations as in the drill before
   expiring older matching `clio-v1-<UTC>-<digest>.db.age` objects beyond
   `CLIO_BACKUP_KEEP`. Other names and subdirectories are ignored. Run only

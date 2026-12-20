@@ -298,10 +298,24 @@ def prepare_query(arm, prompt):
     return query[: arm["query_chars"]] if arm.get("query_chars") else query
 
 
+
+def rating_context(brief):
+    """Keep original positions when a hook drops already-seen items."""
+    receipt = brief.get("feedback_ref")
+    if not isinstance(receipt, str) or not re.fullmatch("[0-9a-f]{24}", receipt) or not brief.get("pending_delivery"):
+        return {}, ""
+    ids = [item.get("memory_id") for section in brief.get("sections", []) for item in section.get("items", [])]
+    if not 1 <= len(ids) <= 5 or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        return {}, ""
+    labels = {item: f"[{n}] " for n, item in enumerate(ids, 1)}
+    return labels, f'Call memory_rate_suggestions({receipt})\n'
+
+
 def render(brief, seen, start=False):
     """The injected markdown, the items in it, and how many of its characters
     are the task-matched section. `seen` drops what session start already showed."""
     blocks, items, matched_chars = [], [], 0
+    labels, instruction = rating_context(brief)
     for section in brief.get("sections", []):
         heading = section.get("heading", "Context")
         kept = [i for i in section.get("items", []) if start or (i.get("memory_id") and i["memory_id"] not in seen)]
@@ -312,7 +326,7 @@ def render(brief, seen, start=False):
             title = item.get("title") or "(untitled)"
             suffix = "" if start else f" ({item['memory_id']})"
             dated = f" · {item['created_at'][:10]}" if item.get("created_at") else ""
-            lines.append(f"- [{item.get('kind', 'note')}{dated}] **{title}**{suffix}")
+            lines.append(f"- {labels.get(item.get('memory_id'), '')}[{item.get('kind', 'note')}{dated}] **{title}**{suffix}")
             if item.get("reason"):
                 lines.append(f"  why: {item['reason']}")
             if item.get("content"):
@@ -326,7 +340,7 @@ def render(brief, seen, start=False):
     if not items:
         return "", [], 0
     header = "## Resume\n\n" if start else "# Clio — relevant to this task\n"
-    return (header + "\n\n".join(blocks)).strip(), items, matched_chars
+    return (header + instruction + "\n\n".join(blocks)).strip(), items, matched_chars
 
 
 def clio_json(command, work, timeout):

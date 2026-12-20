@@ -34,7 +34,10 @@ pub(crate) const EVENT_SUGGESTION: &str = "suggestion_preference";
 
 pub(crate) const EVENT_SUGGESTION_RATING: &str = "suggestion_rating";
 
+pub(crate) const EVENT_SUGGESTION_REFERENCE: &str = "suggestion_reference";
+
 const KNOWN_EVENT_TYPES: &[&str] = &[
+    EVENT_SUGGESTION_REFERENCE,
     EVENT_SUGGESTION_RATING,
     EVENT_SUGGESTION,
     EVENT_ATTENTION_OPENED,

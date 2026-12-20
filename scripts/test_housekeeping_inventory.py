@@ -32,6 +32,36 @@ class InventoryTest(unittest.TestCase):
         (self.herd / "Missing").symlink_to(self.home / "absent")
         self.assertFalse(inventory.local(self.home)["complete"])
 
+    def test_hidden_checkout_includes_scp_alias_without_slash(self):
+        repo = self.herd / ".github/.git"
+        repo.mkdir(parents=True)
+        (repo / "config").write_text('[remote "origin"]\nurl = git@host:canonical.git\n')
+        self.assertEqual(inventory.local(self.home), {
+            "complete": True, "projects": ["canonical", "github"],
+        })
+
+    def test_oversized_metadata_is_incomplete_without_losing_other_projects(self):
+        (self.herd / "Valid/.git").mkdir(parents=True)
+        broken = self.herd / "Broken"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: ../common")
+        common = self.herd / "common"
+        common.mkdir()
+        for path in (broken / ".clio-namespace", common / "commondir", broken / ".git"):
+            path.write_bytes(b"a" * 4097)
+            result = inventory.local(self.home)
+            self.assertFalse(result["complete"])
+            self.assertIn("valid", result["projects"])
+            path.unlink()
+
+    def test_oversized_config_never_reaches_git(self):
+        repo = self.herd / "Local/.git"
+        repo.mkdir(parents=True)
+        (repo / "config").write_bytes(b"a" * (1024 * 1024 + 1))
+        with patch.object(inventory, "run") as run:
+            self.assertFalse(inventory.local(self.home)["complete"])
+            run.assert_not_called()
+
     def test_nested_worktree_has_directory_repository_namespace_and_origin(self):
         path = self.herd / "sample-worktrees/One.Ticket"
         path.mkdir(parents=True)
@@ -57,6 +87,26 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(inventory.local(self.home), {
             "complete": True, "projects": ["child", "linked", "parent"]
         })
+
+    def test_checkout_named_like_a_generated_folder_is_included(self):
+        (self.home / "Development/Code/build/.git").mkdir(parents=True)
+        (self.herd / "other/.git").mkdir(parents=True)
+        self.assertEqual(inventory.local(self.home), {"complete": True, "projects": ["build", "other"]})
+
+    def test_hidden_parent_and_unreadable_generated_directory(self):
+        (self.herd / ".clients/sample/.git").mkdir(parents=True)
+        blocked = self.herd / "build"
+        blocked.mkdir()
+        original = Path.stat
+
+        def guarded(path, *args, **kwargs):
+            if path == blocked / ".git":
+                raise PermissionError
+            return original(path, *args, **kwargs)
+
+        self.assertEqual(inventory.local(self.home), {"complete": True, "projects": ["sample"]})
+        with patch.object(Path, "stat", guarded):
+            self.assertEqual(inventory.local(self.home), {"complete": False, "projects": ["sample"]})
 
     def test_repository_below_eight_levels_is_included(self):
         (self.herd / ("nested/" * 8) / "example/.git").mkdir(parents=True)

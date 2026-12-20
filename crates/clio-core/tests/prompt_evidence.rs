@@ -322,3 +322,149 @@ fn wording_does_not_revive_old_evidence_or_hide_the_current_revision() {
     assert!(automatic(&db, "Check the Moonrise sailing timetable before boarding").is_empty());
     assert!(automatic(&db, "Check the Moonrise sailing timetable").is_empty());
 }
+
+#[test]
+fn deployment_targets_outrank_generic_app_terms_and_source_authority() {
+    let db = db::open_in_memory().unwrap();
+    put(
+        &db,
+        "fact",
+        "Android app version 5",
+        "runtime",
+        NOW,
+        "android",
+    );
+    assert!(automatic(&db, "Which iOS app version is deployed now?").is_empty());
+    assert!(automatic(&db, "Which Parcel iOS app version is deployed now?").is_empty());
+    let ios = put(
+        &db,
+        "fact",
+        "iOS app version 4",
+        "documentation",
+        NOW,
+        "ios",
+    );
+    for q in [
+        "Which iOS app version is deployed now?",
+        "Which Parcel iOS app version is deployed now?",
+    ] {
+        let got = automatic(&db, q);
+        assert_eq!(got.len(), 1, "{q}");
+        assert_eq!(got[0].memory_id, ios);
+    }
+    assert_eq!(
+        automatic(&db, "Which app version is deployed now?").len(),
+        2
+    );
+}
+
+#[test]
+fn introductory_past_tense_does_not_override_the_deployment_question() {
+    let db = db::open_in_memory().unwrap();
+    put(
+        &db,
+        "fact",
+        "version blue",
+        "runtime",
+        "2025-01-01T12:00:00Z",
+        "build",
+    );
+    assert!(automatic(&db, "I was asked which Parcel version is deployed").is_empty());
+    assert_eq!(
+        automatic(&db, "I was asked which Parcel version was deployed").len(),
+        1
+    );
+    let new = put(&db, "fact", "version green", "runtime", NOW, "build");
+    assert_eq!(
+        automatic(&db, "I was asked which Parcel version is deployed")[0].memory_id,
+        new
+    );
+    db.execute(
+        "UPDATE memories SET content=replace(content, 'version ', '')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        automatic(
+            &db,
+            "Compare the Parcel version deployed in 2025 with the version deployed in 2026"
+        )
+        .len(),
+        2
+    );
+}
+
+#[test]
+fn a_build_error_question_is_debugging_not_a_runtime_question() {
+    let db = db::open_in_memory().unwrap();
+    let cause = put(
+        &db,
+        "fact",
+        "lockfile mismatch causes the build error",
+        "config",
+        "2026-08-15T12:00:00Z",
+        "build-error",
+    );
+    let items = automatic(&db, "What causes the parcel build error?");
+    assert!(items.iter().any(|i| i.memory_id == cause));
+}
+
+#[test]
+fn deployment_questions_keep_their_tense_despite_incidental_failures_or_follow_ups() {
+    let db = db::open_in_memory().unwrap();
+    let old = put(
+        &db,
+        "fact",
+        "version 42 build",
+        "runtime",
+        "2026-09-30T12:00:00Z",
+        "build",
+    );
+    for query in [
+        "Which Parcel build is deployed with the invoice fix?",
+        "Which build is deployed on the failing Parcel service?",
+    ] {
+        assert!(automatic(&db, query).is_empty(), "{query}");
+    }
+    for query in [
+        "Which Parcel version was deployed and how long did it run?",
+        "Which Parcel build was deployed and when?",
+    ] {
+        assert!(
+            automatic(&db, query).iter().any(|m| m.memory_id == old),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn coordinated_platforms_keep_evidence_for_each_requested_app() {
+    let db = db::open_in_memory().unwrap();
+    let ios = put(&db, "fact", "iOS app version 4", "runtime", NOW, "ios");
+    let android = put(
+        &db,
+        "fact",
+        "Android app version 5",
+        "runtime",
+        NOW,
+        "android",
+    );
+    put(
+        &db,
+        "fact",
+        "Windows app version 6",
+        "runtime",
+        NOW,
+        "windows",
+    );
+    for query in [
+        "Which iOS and Android app versions are deployed now?",
+        "Which iOS app and Android app versions are deployed now?",
+    ] {
+        let got = automatic(&db, query);
+        assert_eq!(got.len(), 2, "{query}");
+        for expected in [&ios, &android] {
+            assert!(got.iter().any(|item| item.memory_id == *expected));
+        }
+    }
+}

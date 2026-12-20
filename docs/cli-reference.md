@@ -421,9 +421,16 @@ Prompt requests skip knowledge already acknowledged at the same revision.
 After the first delivery, unrelated prompts leave the rest of the startup
 backlog alone. Urgent reminders and changed safeguards remain eligible.
 Constraints, overdue items and due reminders can exceed that session allowance
-within the request limits. An unchanged dated reminder normally waits 24 hours
-after delivery before appearing in another session. A new deadline or an
-attention update can bring it back sooner. Short confirmations such as
+within the request limits. An unchanged follow-up normally waits 24 hours
+after acknowledged delivery, including undated project reminders, dormant tasks and waits.
+A named ticket or a match on multiple task terms can still appear as relevant
+knowledge. Global constraints can also answer a direct project question.
+Edits or a newly due deadline can bring it back sooner. Muting hides routine
+follow-ups while preserving due reminders and overdue work.
+
+Unsolicited decisions and constraints of importance 1–4 also pause for 24 hours
+across sessions after acknowledgement. An edit, a direct task match or an
+explicit useful flag bypasses that pause. Importance 5 remains eligible. Short confirmations such as
 “yes please” skip background knowledge. Attention can still appear.
 
 Automatic task matches use the wording and type of work to rank candidates.

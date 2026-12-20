@@ -396,6 +396,18 @@ struct QualityFeedbackParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct SuggestionRatings {
+    /// Opaque reference printed with this set of Clio suggestions.
+    receipt: String,
+    /// Numbers that materially helped with this task.
+    #[serde(default)]
+    useful: Vec<u8>,
+    /// Numbers that were clearly irrelevant to this task. Skip uncertain items.
+    #[serde(default)]
+    unhelpful: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct FeedbackParams {
     /// Memory ID.
     memory_id: String,
@@ -1353,7 +1365,7 @@ const TOOLS_ENV: &str = "CLIO_MCP_TOOLS";
 /// The everyday tools: find, read, store, brief and follow up. Offered alone
 /// when `CLIO_MCP_TOOLS=core`, for clients that load every tool definition
 /// into context.
-const CORE_TOOLS: [&str; 11] = [
+const CORE_TOOLS: [&str; 12] = [
     "memory_recall",
     "memory_search",
     "memory_get",
@@ -1363,6 +1375,7 @@ const CORE_TOOLS: [&str; 11] = [
     "memory_context",
     "memory_action",
     "memory_feedback",
+    "memory_rate_suggestions",
     "memory_archive",
     // The undo for `memory_archive`: a profile that can hide must be able to restore.
     "memory_unarchive",
@@ -1396,7 +1409,7 @@ impl ClioServer {
     /// Server instructions: how to scope a call and which tool to pick. Only
     /// tools this process offers are described.
     fn instructions(&self) -> String {
-        const TOOL_NOTES: [(&str, &str); 13] = [
+        const TOOL_NOTES: [(&str, &str); 14] = [
             (
                 "memory_resume",
                 "start here when beginning or resuming work: open follow-ups, blockers, \
@@ -1456,6 +1469,10 @@ impl ClioServer {
                  memory_action(add) — do not wait for end-of-session distillation, which is \
                  only the safety net. Complete with evidence when done. action:eligible \
                  reports what needs attention now and why.",
+            ),
+            (
+                "memory_rate_suggestions",
+                "rate numbered Clio suggestions using the supplied receipt. Omit uncertain items.",
             ),
             (
                 "memory_feedback",
@@ -2612,6 +2629,20 @@ impl ClioServer {
         .map_err(|e| format!("Internal error: task failed: {e}"))?
     }
 
+    #[tool(description = "After using a numbered Clio brief, rate the suggestions once before finishing. Omit uncertain items. No effect on memory ranking.")]
+    async fn memory_rate_suggestions(
+        &self,
+        Parameters(params): Parameters<SuggestionRatings>,
+    ) -> Result<String, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            clio_core::quality::rate_suggestions(&conn, &params.receipt, &params.useful, &params.unhelpful)
+                .map(|count| serde_json::json!({"recorded":count}).to_string())
+                .map_err(|e| format_clio_error(&e))
+        }).await.map_err(|e| format!("Internal error: task failed: {e}"))?
+    }
+
     /// Record whether a memory helped.
     #[tool(
         description = "Mark a recalled or injected memory as useful, wrong or stale. Call it when a memory changed what you did (useful) or misled you (wrong/stale)."
@@ -3467,9 +3498,9 @@ impl ClioServer {
                 }
                 "reject" | "reject_checked" => {
                     let id = params.review_id.as_deref().expect("validated present");
-                    let item = if action == "reject_checked" {
+                    let item = if let Some(revision) = params.revision.as_deref() {
                         clio_core::review::reject_review_checked(
-                            &conn, id, params.revision.as_deref().expect("validated present"),
+                            &conn, id, revision,
                         )
                     } else {
                         clio_core::review::reject_review(&conn, id)
@@ -5385,7 +5416,8 @@ mod surface_tests {
 
         // The default is unchanged: every tool, every instruction line.
         let full = server_with(&[]);
-        assert_eq!(full.tool_router.list_all().len(), 31);
+        assert_eq!(full.tool_router.list_all().len(), 32);
+        assert!(full.tool_router.has_route("memory_rate_suggestions"));
         assert!(full.tool_router.has_route("memory_quality"));
         assert!(full.tool_router.has_route("memory_quality_feedback"));
         assert!(full.instructions().contains("- memory_inbox:"));

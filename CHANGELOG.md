@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Numbered suggestions let agents report what helped. Memory health separates
+  agent ratings from manual reviews and counts each corrected delivery once.
+- Unchanged routine suggestions pause for a day across sessions. Direct
+  matches and critical constraints remain available.
+- Partial hosted reviews can resume at the interrupted pair with earlier verdicts intact. Recovery locks
+  the Atlas snapshot in memory and rejects ambiguous backup generations.
+
 - [Weekly recall](docs/guides/housekeeping.md#weekly-recall) shows nine weeks
   of suggestions, ratings, repeats and estimated token use by workspace.
   Choose **Not helpful** for an accurate suggestion that missed the point.

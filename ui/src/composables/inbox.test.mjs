@@ -603,3 +603,84 @@ test('refresh retains a selected capture beyond the first evidence page', async 
   assert.equal(view.selected.value.id, 'later');
   assert.equal(view.items.value.length, 2);
 });
+
+test('a capture moved to a different group is reloaded once and focused on its new revision', async t => {
+  let moved = false;
+  const incoming = review({ id: 'moving', revision: 'current', suggested_title: 'Latest' });
+  const view = await setup(t, (command, args) => {
+    assert.equal(command, 'cmd_inbox_groups');
+    if (args.proposalCursor) {
+      moved = true;
+      return [{ group_id: 'b', current: null, items: [incoming] }];
+    }
+    if (args.reviewId) {
+      assert.equal(args.reviewId, 'moving');
+      return [{ group_id: 'b', current: null, items: [incoming] }];
+    }
+    return [
+      { group_id: 'a', current: null, items: [review({ id: 'first' }), ...(moved ? [] : [review({ id: 'moving', revision: 'old' })])] },
+      { group_id: 'b', current: null, items: [review({ id: 'second' })], next_cursor: 'next' },
+    ];
+  });
+  view.selectItem(view.items.value.find(item => item.id === 'moving'));
+  await view.load('next');
+  assert.equal(view.items.value.filter(item => item.id === 'moving').length, 1);
+  assert.equal(view.selectedGroup.value.group_id, 'b');
+  assert.equal(view.selected.value.revision, 'current');
+  assert.equal(view.draft.value.title, 'Latest');
+});
+
+test('conflicting target snapshots cancel replacement confirmation on a focused refresh', async t => {
+  let decisions = 0;
+  let changed = true;
+  const view = await setup(t, (command, args) => {
+    if (command !== 'cmd_inbox_groups') { decisions++; return memory(); }
+    const later = args.proposalCursor || args.reviewId;
+    return [{
+      group_id: 'b',
+      current: memory({ id: 'target', updated_at: args.reviewId && changed ? 'new' : 'old' }),
+      items: [review({ id: later ? 'later' : 'first', revision: 'revision' })],
+      next_cursor: later ? undefined : 'next',
+    }];
+  });
+  await view.load('next');
+  view.selectItem(view.items.value[1]);
+  await view.resolveItem('supersede');
+  assert.equal(view.confirmingReplacement.value, true);
+  await view.load();
+  assert.equal(view.confirmingReplacement.value, false);
+  assert.equal(view.selectedGroup.value.needsRefresh, true);
+  await view.resolveItem('supersede');
+  await view.resolveItem('supersede');
+  assert.equal(decisions, 0);
+  changed = false;
+  await view.load();
+  assert.equal(view.selected.value.id, 'later');
+  assert.ok(!view.selectedGroup.value.needsRefresh);
+});
+
+for (const pending of [true, false]) {
+  test(`moving a sibling never selects it when the current capture is ${pending ? 'pending' : 'resolved'}`, async t => {
+    let moved = false;
+    const sibling = review({ id: 'moving' });
+    const view = await setup(t, (command, args) => {
+      assert.equal(command, 'cmd_inbox_groups');
+      if (args.proposalCursor) {
+        moved = true;
+        return [{ group_id: 'b', current: null, items: [sibling] }];
+      }
+      if (args.reviewId) return [];
+      if (moved) return [
+        ...(pending ? [{ group_id: 'a', current: null, items: [review()] }] : []),
+        { group_id: 'b', current: null, items: [sibling] },
+      ];
+      return [
+        { group_id: 'a', current: null, items: [review(), sibling] },
+        { group_id: 'b', current: null, items: [review({ id: 'other' })], next_cursor: 'next' },
+      ];
+    });
+    await view.load('next');
+    assert.equal(view.selected.value?.id ?? null, pending ? 'review-one' : null);
+    assert.equal(view.items.value.filter(item => item.id === 'moving').length, 1);
+  });
+}

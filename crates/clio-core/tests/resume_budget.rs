@@ -287,7 +287,8 @@ fn deferred_restarts_skip_an_acknowledged_decision_until_edited() {
     assert_eq!(deferred(&db, &req).total_items, 1);
     acknowledge_resume(&db, &brief, std::slice::from_ref(&id)).unwrap();
     assert_eq!(deferred(&db, &req).total_items, 0);
-    assert_eq!(deferred(&db, &request("b", None)).total_items, 1);
+    assert_eq!(deferred(&db, &request("b", None)).total_items, 0);
+    assert_eq!(deferred(&db, &request("b", Some("depot"))).total_items, 1);
     db.execute(
         "UPDATE memories SET content='Use ferry',updated_at='2025-01-01T00:00:00Z' WHERE id=?1",
         [id],
@@ -346,4 +347,134 @@ fn waiting_can_use_an_unfunded_priority_slot() {
     let brief = deferred(&db, &req);
     assert_eq!(brief.total_items, 1);
     assert_eq!(brief.sections[0].items[0].memory_id, id);
+}
+
+#[test]
+fn a_new_critical_constraint_reaches_an_active_session() {
+    let db = db::open_in_memory().unwrap();
+    let fact = put(&db, "fact", "Parcel route", None);
+    let first = deferred(&db, &request("a", Some("parcel")));
+    acknowledge_resume(&db, &first, std::slice::from_ref(&fact)).unwrap();
+    let ordinary = put(&db, "constraint", "Label every crate", None);
+    let critical = put(&db, "constraint", "Never ship lithium by air", None);
+    db.execute(
+        "UPDATE memories SET importance = 5 WHERE id = ?1",
+        [&critical],
+    )
+    .unwrap();
+    let ids: Vec<_> = deferred(&db, &request("a", Some("invoice totals")))
+        .sections
+        .into_iter()
+        .flat_map(|s| s.items)
+        .map(|i| i.memory_id)
+        .collect();
+    assert!(ids.contains(&critical));
+    assert!(!ids.contains(&ordinary));
+}
+
+#[test]
+fn a_restarted_critical_rule_can_be_rated_at_its_new_position_without_double_counting() {
+    let db = db::open_in_memory().unwrap();
+    let rule = put(&db, "constraint", "Prevent unverified dispatch", None);
+    db.execute("UPDATE memories SET importance=5 WHERE id=?1", [&rule])
+        .unwrap();
+    let first = deferred(&db, &request("same", None));
+    acknowledge_resume(&db, &first, std::slice::from_ref(&rule)).unwrap();
+    reminder(&db);
+    let next = deferred(&db, &request("same", None));
+    assert_ne!(first.feedback_ref, next.feedback_ref);
+    assert_eq!(
+        next.sections
+            .iter()
+            .flat_map(|s| &s.items)
+            .nth(1)
+            .unwrap()
+            .memory_id,
+        rule
+    );
+    for _ in 0..2 {
+        acknowledge_resume(&db, &next, std::slice::from_ref(&rule)).unwrap();
+    }
+    let rate = |b: &ResumeBrief, n: u8| {
+        clio_core::quality::rate_suggestions(&db, b.feedback_ref.as_deref().unwrap(), &[n], &[])
+    };
+    assert!(rate(&next, 1).is_err());
+    assert_eq!(rate(&next, 2).unwrap(), 1);
+    assert_eq!(rate(&first, 1).unwrap(), 0);
+    let report = clio_core::quality::report(&db, Some(NS), true).unwrap();
+    assert_eq!(
+        (report.shown, report.weeks.last().unwrap().agent_useful),
+        (1, Some(1))
+    );
+}
+
+#[test]
+fn a_global_constraint_can_be_requested_during_its_background_pause() {
+    let db = db::open_in_memory().unwrap();
+    let rule = put(&db, "constraint", "Require windbreak inspection", None);
+    db.execute(
+        "UPDATE memories SET namespace='global', importance=4 WHERE id=?1",
+        [&rule],
+    )
+    .unwrap();
+    let first = deferred(&db, &request("one", None));
+    acknowledge_resume(&db, &first, std::slice::from_ref(&rule)).unwrap();
+    assert_eq!(deferred(&db, &request("two", None)).total_items, 0);
+    assert_eq!(
+        deferred(
+            &db,
+            &request("two", Some("Which windbreak inspection is required?"))
+        )
+        .total_items,
+        1
+    );
+}
+
+#[test]
+fn dated_reminders_can_still_answer_a_ticket_or_specific_task_question() {
+    let db = db::open_in_memory().unwrap();
+    let id = put(&db, "task", "Check parcel tracking SHIP-421", None);
+    attention::create_attention(
+        &db,
+        &attention::AttentionInput {
+            memory_id: id.clone(),
+            due_at: Some("2000-01-01T00:00:00Z".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let first = deferred(&db, &request("one", None));
+    acknowledge_resume(&db, &first, &[id]).unwrap();
+    for query in ["SHIP-421", "Which parcel tracking should I check?"] {
+        let result = deferred(&db, &request("two", Some(query)));
+        assert_eq!(result.total_items, 1);
+        assert_eq!(result.sections[0].heading, "Relevant knowledge");
+    }
+    assert_eq!(deferred(&db, &request("two", None)).total_items, 0);
+}
+
+#[test]
+fn untouched_dormant_tasks_have_a_daily_pause() {
+    let db = db::open_in_memory().unwrap();
+    let id = put(&db, "task", "Renew shipping account", None);
+    attention::create_attention(
+        &db,
+        &attention::AttentionInput {
+            memory_id: id.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE attention_items SET updated_at=datetime('now','-4 days') WHERE memory_id=?1",
+        [&id],
+    )
+    .unwrap();
+    let mut req = request("one", None);
+    req.dormant_days = 1;
+    let first = deferred(&db, &req);
+    assert_eq!(first.pending_delivery[0].reason, "dormant");
+    acknowledge_resume(&db, &first, &[id]).unwrap();
+    req.session_id = Some("two".into());
+    assert_eq!(deferred(&db, &req).total_items, 0);
 }

@@ -201,3 +201,155 @@ fn redaction_requires_a_matching_document_and_sharing_context() {
         "Cannot infer which policy applies"
     );
 }
+
+#[test]
+fn personal_information_rules_must_match_the_group_field_and_recipient() {
+    let passenger = "Obscure passenger surnames on every manifest photograph before sharing it with volunteers.";
+    let staff =
+        "Mask employee email addresses in a directory screenshot before sending it to payroll.";
+    let traveller = "I took a picture of the list of travellers. What do I need to blur before I send it to the helpers?";
+    let staff_query =
+        "What should I redact in a staff directory image before I share it with payroll?";
+    for (policy, question) in [
+        (passenger, staff_query),
+        (staff, traveller),
+        (
+            passenger,
+            "What do I need to blur in a picture of the list of travellers before I send it to payroll?",
+        ),
+        (
+            passenger,
+            "Should I mask passenger emails on a manifest photograph before sharing it with volunteers?",
+        ),
+        (
+            "Hide names on a photo of the register before sharing it with external auditors.",
+            "Should I hide names before sharing a register photo with external volunteers?",
+        ),
+    ] {
+        let conn = db::open_in_memory().unwrap();
+        let input = serde_json::from_value(json!({
+            "namespace":"project:travel", "kind":"fact", "content":policy,
+        }))
+        .unwrap();
+        repository::remember(&conn, &input, &Default::default()).unwrap();
+        let brief = assembly::build_resume_brief_unrecorded(
+            &conn,
+            &assembly::ResumeRequest {
+                namespace: Some("project:travel".into()),
+                session_id: Some("event".into()),
+                query: Some(question.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(brief.total_items, 0, "{question}");
+    }
+}
+
+#[test]
+fn a_purpose_clause_is_not_a_recipient() {
+    let conn = db::open_in_memory().unwrap();
+    let input = serde_json::from_value(json!({
+        "namespace":"project:travel", "kind":"fact",
+        "content":"Redact names before sharing a photo of the register to protect privacy.",
+    }))
+    .unwrap();
+    let id = repository::remember(&conn, &input, &Default::default())
+        .unwrap()
+        .id;
+    let brief = assembly::build_resume_brief_unrecorded(
+        &conn,
+        &assembly::ResumeRequest {
+            namespace: Some("project:travel".into()),
+            session_id: Some("event".into()),
+            query: Some(
+                "Should I redact names before I share a register photo with volunteers?".into(),
+            ),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ids: Vec<_> = brief
+        .sections
+        .into_iter()
+        .flat_map(|s| s.items.into_iter().map(|i| i.memory_id))
+        .collect();
+    assert_eq!(ids, vec![id]);
+}
+
+#[test]
+fn a_note_mentioning_the_register_does_not_block_the_rule_retry() {
+    let conn = db::open_in_memory().unwrap();
+    let mut ids = Vec::new();
+    for content in [
+        "The names in the register photo are sorted by arrival time.",
+        "Mask surnames before you forward an image of the roster.",
+    ] {
+        let input = serde_json::from_value(json!({
+            "namespace":"project:travel", "kind":"fact", "content":content,
+        }))
+        .unwrap();
+        ids.push(
+            repository::remember(&conn, &input, &Default::default())
+                .unwrap()
+                .id,
+        );
+    }
+    let brief = assembly::build_resume_brief_unrecorded(
+        &conn,
+        &assembly::ResumeRequest {
+            namespace: Some("project:travel".into()),
+            session_id: Some("event".into()),
+            query: Some("Should I hide names before sending a register photo?".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let got: Vec<_> = brief
+        .sections
+        .into_iter()
+        .flat_map(|s| s.items.into_iter().map(|i| i.memory_id))
+        .collect();
+    assert!(got.contains(&ids[1]), "{got:?}");
+}
+
+#[test]
+fn disclosure_checks_all_fields_and_skips_prepositions_inside_purpose_clauses() {
+    for (rule, question) in [
+        (
+            "Redact names and emails in a staff directory screenshot before sharing it with payroll.",
+            "Should I redact emails in a staff directory screenshot before sharing it with payroll?",
+        ),
+        (
+            "Redact names before sharing a register photo to comply with privacy rules.",
+            "Should I redact names before sharing a register photo with volunteers?",
+        ),
+    ] {
+        let conn = db::open_in_memory().unwrap();
+        let input = serde_json::from_value(json!({
+            "namespace":"project:travel", "kind":"fact", "content":rule,
+        }))
+        .unwrap();
+        let id = repository::remember(&conn, &input, &Default::default())
+            .unwrap()
+            .id;
+        let brief = assembly::build_resume_brief_unrecorded(
+            &conn,
+            &assembly::ResumeRequest {
+                namespace: Some("project:travel".into()),
+                session_id: Some("event".into()),
+                query: Some(question.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            brief
+                .sections
+                .iter()
+                .flat_map(|s| &s.items)
+                .any(|m| m.memory_id == id),
+            "{question}"
+        );
+    }
+}

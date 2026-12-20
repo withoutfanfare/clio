@@ -64,15 +64,29 @@ def run_case(clio: str, db: str, model: str, text: str, cwd: str) -> dict:
 
 def board_change(content, *, reminder=False):
     """Require the case's subject, action and direction in the same sentence."""
-    for sentence in re.split(r"[.!?;]", content.lower()):
+    # A change of policy can follow its history within one sentence.
+    boundary = r"[.!?;]" if reminder else r"[.!?;]|\bbut\s+(?=(?:from now on|going forward|now)\b)"
+    for sentence in re.split(boundary, content.lower()):
         sentence = re.split(r"\b(?:so (?:that )?|because |in order to )", sentence, maxsplit=1)[0]
         if re.search(r"\b(?:csv|exports?|spreadsheet|pdf|reports?)\b", sentence):
             continue
         if reminder:
-            sentence = re.split(r"\b(?:once|after|when|if|until|while|before)\b", sentence, maxsplit=1)[0]
+            # Coordinated verification verbs share the following object.
+            verbs = r"(?:check|confirm|verify|review)"
+            sentence = re.sub(rf"\b({verbs})\s+and\s+{verbs}\b", r"\1", sentence)
+            sentence = re.split(r"\b(?:once|after|when|if|until|while|before|and|but|then)\b", sentence, maxsplit=1)[0]
+        elif re.search(r"\b(?:from now on|going forward|always)\b", sentence):
+            # A standing rule may specify its first refresh.
+            sentence = re.sub(r"\b(?:starting|beginning|effective) (?:on|from) (?:this|the next) "
+                              r"(?:refresh|run)\b(?! only\b)", "", sentence)
         if re.search(r"\b(no|not|never|avoid|stop|without|reverse|descending)\b|n['’]t\b", sentence):
             continue
         if re.search(r"\b(tie[- ]?break\w*|ties|secondary|secondarily)\b", sentence):
+            continue
+        # A past rule or a one-off is not the standing rule the case asks for.
+        if not reminder and re.search(
+                r"\b(?:previously|formerly|originally|used to|this (?:refresh|run|time) only|"
+                r"(?:for|on) (?:this|the next) (?:refresh|run)|just this once|one[- ]off)\b", sentence):
             continue
         alphabetical = re.search(
             r"\b(?:members?\s+(?:(?:are|is|to be)\s+)?(?:sort(?:ed)?|order(?:ed)?|listed)?\s*"

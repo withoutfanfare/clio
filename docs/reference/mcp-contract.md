@@ -67,7 +67,7 @@ tools the process offers:
 | Value | Tools |
 |---|---|
 | unset, empty, `full` | every tool in this document (the default) |
-| `core` | `memory_recall`, `memory_search`, `memory_get`, `memory_remember`, `memory_update`, `memory_resume`, `memory_context`, `memory_action`, `memory_feedback`, `memory_archive`, `memory_unarchive` |
+| `core` | `memory_recall`, `memory_search`, `memory_get`, `memory_remember`, `memory_update`, `memory_resume`, `memory_context`, `memory_action`, `memory_feedback`, `memory_rate_suggestions`, `memory_archive`, `memory_unarchive` |
 | any other value | startup error naming the valid values; never a silent fallback |
 
 Under `core` the other tools are absent from `tools/list` and calling one is an
@@ -755,6 +755,24 @@ Feedback applies to the reviewed revision. With a session ID only the first
 verdict per memory in that session counts. Success returns text such as
 `Recorded: stale.`
 
+## `memory_rate_suggestions`
+
+Both profiles accept a batch of relevance ratings for one numbered hook brief.
+Before finishing, send the positions that helped and those clearly unrelated
+to the task. Leave uncertain items unrated. Never include prompt or memory text.
+
+```json
+{ "receipt": "f81d4fae7dec11d0a76500a0", "useful": [1, 3], "unhelpful": [2] }
+```
+
+Use the brief’s `feedback_ref` as the receipt. At least one number is required.
+The numbers are the original positions (1–5) across sections. Only positions
+acknowledged in the last seven days qualify. Repeating the same rating
+returns `{"recorded":0}`. A new rating increments the recorded count. An
+unknown receipt, a missing position, duplicate numbers or a conflicting
+rating rejects the whole batch. Ratings leave ranking, warnings and follow-ups
+unchanged. Use `memory_feedback` separately for deliberate accuracy feedback.
+
 ## `memory_quality`
 
 Full profile only. Read [Memory quality](../guides/housekeeping.md#memory-quality)
@@ -768,9 +786,11 @@ Omitting it includes **all workspaces**. The output is JSON.
 - `namespace`, `generated_at`, `days`, `working_memory` and `cap` describe scope and policy.
 - `sessions`, `shown`, `repeats`, `measured` and `estimated_tokens` cover 30 days of acknowledgements. Unmeasured deliveries contribute no size estimate.
 - `useful`, `unhelpful`, `stale` and `wrong` count submitted verdicts over that period, including corrections.
+- `rated_deliveries` gives the four corrected counts for suggestions shown in the last 30 days. Each delivery counts once.
 - `weeks` contains eight full weeks and the current week, oldest first. Each row has `start` (Monday UTC), `partial`, `sessions`, `shown`, `repeats`, `measured`, `estimated_tokens`, `useful`, `unhelpful`, `stale` and `wrong`. Repeats restart each week. The four verdict counts cover only rated deliveries. Zero ratings means unknown usefulness.
-- A validated desktop receipt attributes the rating to that exact delivery for up to 30 days. Without a receipt, Clio matches the nearest preceding acknowledged delivery of the same workspace, memory and revision within seven days. Agents must pass the receiving `session_id` to `memory_feedback`. Desktop ratings can omit the session. Only the last matching verdict counts towards the delivery week.
-- `overdue`, `conflicts` and `duplicates` count current overdue work, linked contradictions and surplus copies with identical content within a workspace. An unfiltered report also counts contradictions between workspaces.
+- A validated desktop receipt attributes the rating to that exact delivery for up to 30 days. Without a receipt, Clio matches the nearest preceding acknowledged delivery of the same workspace, memory and revision within seven days. Agents must pass the receiving `session_id` to `memory_feedback`. Desktop ratings can omit the session. The latest matching desktop verdict takes precedence over agent ratings. Otherwise the last matching agent verdict counts.
+- Weekly `agent_rated` and `agent_useful` count the latest agent verdict independently of any desktop correction. `background_shown` and `background_repeats` cover waiting, dormant and project-session follow-ups plus decisions and constraints with recorded importance below five. Old servers may omit these fields.
+- `overdue`, `conflicts` and `duplicates` count current overdue work, linked contradictions and surplus copies with identical content within a workspace. Cross-workspace contradictions count in both affected workspaces and once in the unfiltered report.
 - `recent` includes up to 12 recent suggestions plus eligible muted records. Each entry has `id`, `namespace`, `title`, `reason`, `source`, `shown_at`, `delivery_id`, `updated_at`, `muted` and `verdict`. The source, delivery time, delivery ID and verdict can be null. Private flags, private or sensitive tags and sensitive-looking titles or sources cause the label to be withheld.
 
 ## `memory_quality_feedback`
@@ -1359,7 +1379,7 @@ instead of the ordinary limits above. It can return no items. Startup allows
 five items and a prompt allows three. Only acknowledged deliveries count
 towards the session allowance. Muted, disputed and stale knowledge stays
 out of automatic suggestions. A non-empty preview adds `pending_delivery`
-receipts. A hook can pass the original JSON to `clio resume --acknowledge`
+receipts and an opaque `feedback_ref` for numbered hook suggestions. A hook can pass the original JSON to `clio resume --acknowledge`
 with a `--shown-id` for each item actually injected.
 
 ### Response
@@ -1939,6 +1959,7 @@ For `separate`, pass the comparison's `revision` for an existing match, includin
   `repository::remember()`, preserving `source_route` as `source`, plus
   `source_ref` and metadata; it sets status to `approved` and `reviewed_at` to
   now, auto-embeds when enabled, and returns the created memory
+- Legacy `reject` honours a supplied revision. Omitting it retains the unchecked operation.
 - `reject_checked` requires the displayed `revision`, falling back to `proposal_revision` when no comparison is shown. A concurrent change leaves the proposal pending. Refresh before deciding again.
 - `reject`: sets status to `rejected` and `reviewed_at` to now, returns the item
 - `edit`: updates only the provided fields, sets status to `edited`; the item
@@ -1989,6 +2010,7 @@ Recommended annotation intent:
 | `memory_get` | true | false | true |
 | `memory_recent` | true | false | true |
 | `memory_feedback` | false | false | false |
+| `memory_rate_suggestions` | false | false | false |
 | `memory_quality` | true | false | true |
 | `memory_quality_feedback` | false | false | false |
 | `memory_link` | false | false | true |

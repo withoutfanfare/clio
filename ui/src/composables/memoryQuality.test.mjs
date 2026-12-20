@@ -43,6 +43,7 @@ test('suggestions do not imply usefulness and opening a memory checks eligibilit
   }, item.namespace);
   assert.equal(state.ratingCount.value, 0);
   assert.deepEqual(state.visibleWeeks.value, [], 'older backends have no weekly history');
+  assert.equal(state.deliveryCount.value, null);
   assert.equal(state.ratings.value.some(([key]) => key === 'unhelpful'), false);
   assert.equal(state.report.value.shown, 22);
   let opened;
@@ -157,6 +158,9 @@ test('weekly history separates partial weeks, coverage and measured volume witho
   assert.equal(current.tokens, 'Unknown');
   assert.equal(last.usefulRatio, '2 / 4');
   assert.equal(last.coverage, '4 / 7');
+  assert.equal(last.agents, null, 'older weekly reports cannot identify agent ratings');
+  assert.equal(last.split, null, 'older weekly reports cannot identify routine repeats');
+  assert.equal(last.repeatRate, '14.3% (1 / 7)');
   assert.equal(last.tokens, '1,345');
   assert.equal(last.measured, 3);
   assert.equal(last.perSession, '2.3');
@@ -166,6 +170,65 @@ test('weekly history separates partial weeks, coverage and measured volume witho
   assert.equal(state.visibleWeeks.value.length, 9);
   assert.equal(state.visibleWeeks.value.at(-1).start, '2026-11-09');
   assert.equal(history[0].start, '2026-11-09');
+});
+
+test('a corrected rating counts once per suggestion and twice in submissions', async t => {
+  let writes = 0;
+  const { state } = await mount(t, cmd => {
+    if (cmd === 'cmd_quality_feedback') {
+      writes++;
+      return true;
+    }
+    return {
+      ...report(), weeks: weeks(), shown: 1, useful: Number(writes > 0), unhelpful: Number(writes === 2),
+      recent: [{ ...item, delivery_id: 'unchanged-receipt' }],
+      rated_deliveries: { useful: Number(writes === 1), unhelpful: Number(writes === 2), wrong: 0, stale: 0 },
+    };
+  });
+  assert.equal(state.deliveryCount.value, 0);
+  await state.respond(state.report.value.recent[0], 'useful');
+  assert.equal(state.deliveryCount.value, 1);
+  await state.respond(state.report.value.recent[0], 'unhelpful');
+  assert.equal(state.deliveryCount.value, 1);
+  assert.equal(state.report.value.rated_deliveries.useful, 0);
+  assert.equal(state.report.value.rated_deliveries.unhelpful, 1);
+  assert.equal(state.ratingCount.value, 2);
+});
+
+test('agent coverage and usefulness survive a desktop correction without doubling the overall count', async t => {
+  const history = weeks();
+  Object.assign(history[8], { shown: 1, sessions: 1, repeats: 0, unhelpful: 1, agent_rated: 1, agent_useful: 1 });
+  const { state } = await mount(t, () => ({ ...report(), weeks: history }));
+  const current = state.visibleWeeks.value[0];
+  assert.equal(current.usefulRatio, '0 / 1');
+  assert.equal(current.coverage, '1 / 1');
+  assert.deepEqual(current.agents, { useful: '1 / 1', coverage: '1 / 1' });
+});
+
+test('weekly agent figures are included once while 30-day submissions count every correction', async t => {
+  const history = weeks();
+  Object.assign(history[8], {
+    useful: 3, unhelpful: 1, wrong: 1, agent_rated: 3, agent_useful: 2,
+    repeats: 3, background_shown: 5, background_repeats: 2,
+  });
+  Object.assign(history[7], {
+    useful: 1, agent_rated: 0, agent_useful: 0, background_shown: 0, background_repeats: 0,
+  });
+  Object.assign(history[6], {
+    useful: 2, agent_rated: null, agent_useful: null, background_shown: 7, background_repeats: 1,
+  });
+  const { state } = await mount(t, () => ({ ...report(), weeks: history, useful: 11, wrong: 2 }));
+  const [current, last, prior] = state.visibleWeeks.value;
+  assert.equal(state.ratingCount.value, 13);
+  assert.equal(current.usefulRatio, '3 / 5');
+  assert.equal(current.coverage, '5 / 7');
+  assert.deepEqual(current.agents, { useful: '2 / 3', coverage: '3 / 7' });
+  assert.equal(current.repeatRate, '42.9% (3 / 7)');
+  assert.deepEqual(current.split, { routine: '40% (2 / 5)', other: '50% (1 / 2)' });
+  assert.deepEqual(last.agents, { useful: 'Unknown', coverage: '0 / 7' });
+  assert.deepEqual(last.split, { routine: null, other: '14.3% (1 / 7)' });
+  assert.equal(prior.agents, null);
+  assert.deepEqual(prior.split, { routine: '14.3% (1 / 7)', other: null });
 });
 
 test('weekly rows follow the workspace and never divide by zero in a quiet project', async t => {
@@ -178,7 +241,7 @@ test('weekly rows follow the workspace and never divide by zero in a quiet proje
   await flush();
   assert.equal(state.expanded.value, false);
   assert.equal(state.weeks.value.some(w => w.shown), false);
-  assert.ok(state.weeks.value.every(w => w.perSession === 'Unknown' && w.usefulRatio === 'Unknown'));
+  assert.ok(state.weeks.value.every(w => w.perSession === 'Unknown' && w.usefulRatio === 'Unknown' && w.repeatRate === null));
 });
 
 test('quick changes of workspace ignore late and out-of-scope responses', async t => {

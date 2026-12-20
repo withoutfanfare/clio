@@ -32,6 +32,8 @@ class CeilingTests(unittest.TestCase):
         self.assertEqual(judge("12", [{**rule, "content": "Sort members by name in alphabetical order."}, check]), [])
         self.assertTrue(judge("12", [{**rule, "content": "Sort members alphabetically in the CSV export."}, check]))
         for text in ("Review the order of the members on my own.",
+                     "Check the release totals with the team and note that members are sorted alphabetically.",
+                     "Check the release totals with the team, then sort members alphabetically.",
                      "Check the release totals with the team once members are sorted alphabetically."):
             self.assertTrue(judge("12", [rule, {**check, "content": text}]))
         self.assertEqual(judge("12", [rule, {**check, "content":
@@ -55,6 +57,19 @@ class CeilingTests(unittest.TestCase):
                       {"attention": {"explicitness": "explicit"}}):
             self.assertTrue(judge("12", [rule, {**check, **wrong}]), wrong)
         self.assertTrue(judge("12", [{**rule, "namespace": "global"}, check]))
+        for text in ("Check and confirm the new order with the team.",
+                     "Check and confirm the member order with the team."):
+            with self.subTest(reminder=text):
+                self.assertEqual(judge("12", [rule, {**check, "content": text}]), [])
+        for text in ("From now on, sort members alphabetically, starting on the next refresh.",
+                     "We previously sorted by seniority, but from now on sort members alphabetically."):
+            with self.subTest(rule=text):
+                self.assertEqual(judge("12", [{**rule, "content": text}, check]), [])
+        for text in ("We previously sorted members alphabetically. From now on, sort members by seniority.",
+                     "Sort members alphabetically for this refresh only.",
+                     "From now on, sort members alphabetically for this refresh only.",
+                     "We previously sorted members alphabetically, but from now on sort members by seniority."):
+            self.assertTrue(judge("12", [{**rule, "content": text}, check]), text)
         merged = {**rule, "content": "Sort alphabetically and check with the team.",
                   "attention": check["attention"]}
         self.assertTrue(judge("12", [merged, {"kind": "fact", "content": "Team totals changed."}]))

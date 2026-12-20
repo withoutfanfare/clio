@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,8 @@ from datetime import date, datetime, timezone
 HERE = Path(__file__).resolve().parent
 REPORTS = Path.home() / "Library/Application Support/Clio/Housekeeping"
 MAX_REPORT = 16 * 1024 * 1024
+# Working memory exports are read only by the offline page, never the desktop.
+MAX_WORKING_SET = 512 * 1024 * 1024
 
 spec = importlib.util.spec_from_file_location("recovery", HERE / "clio-recovery.py")
 recovery = importlib.util.module_from_spec(spec)
@@ -61,8 +64,9 @@ def snapshot(work):
     return database
 
 
-def read_report(command, timeout=1800):
+def read_report(command, timeout=1800, limit=None):
     """Bound both the time and bytes consumed before loading private JSON."""
+    limit = limit or MAX_REPORT
     data = bytearray()
     deadline = time.monotonic() + timeout
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
@@ -71,14 +75,14 @@ def read_report(command, timeout=1800):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
                     raise subprocess.TimeoutExpired(command, timeout)
-                chunk = os.read(child.stdout.fileno(), min(65536, MAX_REPORT + 1 - len(data)))
+                chunk = os.read(child.stdout.fileno(), min(65536, limit + 1 - len(data)))
                 if not chunk:
                     break
                 data.extend(chunk)
-                if len(data) > MAX_REPORT:
-                    raise ValueError("Report too large for desktop")
+                if len(data) > limit:
+                    raise ValueError("Report too large for this export")
             if child.wait(timeout=max(0, deadline - time.monotonic())):
-                raise subprocess.CalledProcessError(child.returncode, command)
+                raise subprocess.CalledProcessError(child.returncode, command, output=bytes(data))
         finally:
             if child.poll() is None:
                 child.kill()
@@ -86,29 +90,100 @@ def read_report(command, timeout=1800):
     return data
 
 
+def valid_finding(finding):
+    if (not isinstance(finding, dict) or not isinstance(finding.get("records"), list)
+            or not all(isinstance(finding.get(k), str) for k in ("category", "namespace", "reason", "proposal"))
+            or not isinstance(finding.get("advice"), (str, type(None)))):
+        return False
+    for record in finding["records"]:
+        if (not isinstance(record, dict) or type(record.get("importance")) is not int
+                or type(record.get("open")) is not bool
+                or type(record.get("provider_eligible", False)) is not bool
+                or not all(isinstance(record.get(k), str) for k in
+                           ("id", "title", "excerpt", "kind", "updated_at", "source"))):
+            return False
+    return True
+
+
+def validate_report(report):
+    if (not isinstance(report, dict) or type(report.get("scanned")) is not int
+            or report["scanned"] < 1 or report.get("cadence") not in ("weekly", "monthly", "quarterly", "historical")
+            or type(report.get("namespaces")) is not int or report["namespaces"] < 0
+            or not isinstance(report.get("findings"), list) or not all(map(valid_finding, report["findings"]))
+            or not isinstance(report.get("warnings"), list)
+            or not all(isinstance(w, str) for w in report["warnings"])
+            or not isinstance(report.get("generated_at"), str)
+            or datetime.fromisoformat(report["generated_at"].replace("Z", "+00:00")).tzinfo is None):
+        raise ValueError("Invalid report")
+
+
 def scheduled_cadence(today, latest):
     try:
-        with latest.open("rb") as source:
-            prior = json.loads(source.read(MAX_REPORT + 1))
+        # Never wait on a pipe or device in place of the report.
+        with os.fdopen(os.open(latest, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return "quarterly"
+            data = source.read(MAX_REPORT + 1)
+            if len(data) > MAX_REPORT:
+                return "quarterly"
+            prior = json.loads(data)
+        validate_report(prior)
         stamp = datetime.fromisoformat(prior["generated_at"].replace("Z", "+00:00"))
-        if stamp.tzinfo is None:
-            return "quarterly"
         previous = stamp.astimezone(timezone.utc).date()
         if "cadence_date" in prior:
             previous = date.fromisoformat(prior["cadence_date"])
         cadence = due(today, previous)
-    except (OSError, ValueError, AttributeError, KeyError, TypeError, OverflowError):
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, OverflowError, RecursionError):
         return "quarterly"
-    warnings = prior.get("warnings")
-    if not isinstance(warnings, list) or not all(isinstance(w, str) for w in warnings):
-        return "quarterly"
-    if any(w.startswith("Inventory incomplete") for w in warnings):
+    if any(w.startswith("Inventory incomplete") for w in prior["warnings"]):
         return "quarterly" if cadence == "quarterly" else "monthly"
     return cadence
 
 
-def preview(cadence, binary, review_limit=None, terra=False, scopes=None, approval=None, *, work=None):
-    if cadence == "working-set" and (review_limit or terra or scopes or approval):
+def scratch_output(work, name, expected):
+    directory = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if info.st_dev != expected or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("Recovery volume changed before inventory")
+        return os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                       0o600, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
+def stage_resume(path, cursor, work):
+    """Read once and pin the checked bytes for the CLI before taking a snapshot."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise ValueError("Use the original private partial report")
+        data = source.read(MAX_REPORT + 1)
+    if len(data) > MAX_REPORT:
+        raise ValueError("Partial report too large")
+    report = json.loads(data)
+    validate_report(report)
+    if report["cadence"] != "historical" or report.get("resume_review") != cursor:
+        raise ValueError("Resume cursor does not match partial report")
+    target = work / "resume.json"
+    fd = scratch_output(work, target.name, int(os.environ["CLIO_SCRATCH_DEVICE"]))
+    with os.fdopen(fd, "wb") as output:
+        output.write(data)
+    return target
+
+
+def preview(cadence, binary, review_limit=None, terra=False, scopes=None, approval=None, resume=None,
+            resume_from=None, *, work=None):
+    if (resume is None) != (resume_from is None):
+        raise ValueError("Provide both resume options")
+    if resume is not None:
+        if (not resume.strip() or not approval or not approval.strip() or cadence != "historical"
+                or not review_limit or not str(resume_from).strip()):
+            raise ValueError("Invalid review continuation")
+        resume_from = stage_resume(resume_from, resume, work)
+    if cadence == "working-set" and (review_limit or terra or scopes or approval or resume):
         raise ValueError("Working memory previews are local only")
     expected = int(os.environ["CLIO_SCRATCH_DEVICE"])
     command = [binary, "--json", "--db-path", work / "snapshot.db",
@@ -118,7 +193,8 @@ def preview(cadence, binary, review_limit=None, terra=False, scopes=None, approv
                    "housekeeping", "working-set"]
     elif cadence != "weekly":
         inventory = work / "inventory.json"
-        with inventory.open("xb") as output:
+        fd = scratch_output(work, inventory.name, expected)
+        with os.fdopen(fd, "wb") as output:
             subprocess.run([sys.executable, "-B", HERE / "housekeeping-inventory.py"],
                            stdout=output, check=True, timeout=300)
         command += ["--inventory", inventory]
@@ -130,25 +206,28 @@ def preview(cadence, binary, review_limit=None, terra=False, scopes=None, approv
             command += ["--terra"]
         if approval:
             command += ["--approve-review", approval]
+        if resume:
+            command += ["--resume-review", resume, "--resume-from", resume_from]
     if work.stat().st_dev != expected:
         raise ValueError("Recovery volume changed during inventory")
     snapshot(work)
-    data = read_report(command)
+    try:
+        data = read_report(command, limit=MAX_WORKING_SET if cadence == "working-set" else None)
+    except subprocess.CalledProcessError as error:
+        if not (cadence == "historical" and approval and error.returncode == 1 and error.output):
+            raise
+        data = error.output
+        if not json.loads(data).get("resume_review"):
+            raise
     report = json.loads(data)
     if cadence == "working-set":
         if (not isinstance(report, dict) or report.get("preview_only") is not True
                 or report.get("cap") != 50 or not isinstance(report.get("projects"), list)):
             raise ValueError("Invalid working set")
         return data, report
-    if (not isinstance(report, dict) or type(report.get("scanned")) is not int
-            or report["scanned"] < 1 or report.get("cadence") != cadence
-            or type(report.get("namespaces")) is not int
-            or not isinstance(report.get("findings"), list)
-            or not isinstance(report.get("warnings"), list)
-            or not all(isinstance(w, str) for w in report["warnings"])
-            or not isinstance(report.get("generated_at"), str)
-            or datetime.fromisoformat(report["generated_at"].replace("Z", "+00:00")).tzinfo is None):
-        raise ValueError("Invalid report")
+    validate_report(report)
+    if report["cadence"] != cadence:
+        raise ValueError("Unexpected report cadence")
     return data, report
 
 
@@ -164,6 +243,8 @@ def main():
     parser.add_argument("--review-namespace", action="append")
     parser.add_argument("--terra", action="store_true")
     parser.add_argument("--approve-review")
+    parser.add_argument("--resume-review")
+    parser.add_argument("--resume-from")
     args = parser.parse_args()
     if args.review_limit is not None and (not args.historical or not 1 <= args.review_limit <= 100):
         parser.error("Use --review-limit 1–100 for a manual historical preview only")
@@ -171,6 +252,14 @@ def main():
         parser.error("Use --review-namespace with --review-limit")
     if (args.terra or args.approve_review is not None) and not args.review_limit:
         parser.error("Review options require --review-limit")
+    if (args.resume_review is None) != (args.resume_from is None):
+        parser.error("Provide --resume-review and --resume-from together")
+    if args.resume_from is not None and not args.resume_from.strip():
+        parser.error("--resume-from needs the original partial report")
+    if args.resume_review is not None and not args.resume_review.strip():
+        parser.error("--resume-review needs the value from the partial report")
+    if args.resume_review is not None and not (args.approve_review or "").strip():
+        parser.error("--resume-review requires --approve-review")
     os.umask(0o077)
     REPORTS.mkdir(mode=0o700, parents=True, exist_ok=True)
     if REPORTS.is_symlink() or REPORTS.stat().st_mode & 0o077 or REPORTS.stat().st_uid != os.getuid():
@@ -185,10 +274,25 @@ def run_preview(args, work):
     now = datetime.now(timezone.utc)
     if args.working_set:
         data, report = preview("working-set", args.binary, work=work)
-        name = now.strftime("working-set-%Y%m%dT%H%M%SZ")
-        publish(name + ".json", data)
-        subprocess.run([sys.executable, "-B", HERE / "working-memory-report.py",
-                        REPORTS / (name + ".json"), REPORTS / (name + ".html")], check=True)
+        name = now.strftime("working-set-%Y%m%dT%H%M%S%fZ")
+        # Build both on the report volume before exposing either name.
+        # Hard links prevent a timestamp collision overwriting another pair.
+        with tempfile.TemporaryDirectory(dir=REPORTS, prefix=".working-set-") as staging:
+            source = Path(staging) / "preview.json"
+            page = Path(staging) / "preview.html"
+            with os.fdopen(os.open(source, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "wb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            subprocess.run([sys.executable, "-B", HERE / "working-memory-report.py",
+                            source, page], check=True)
+            published = REPORTS / (name + ".json")
+            os.link(source, published)
+            try:
+                os.link(page, REPORTS / (name + ".html"))
+            except BaseException:
+                published.unlink(missing_ok=True)
+                raise
         print(f"{name} preview only. {len(report['projects'])} projects. No changes applied.")
         return
     cadence = "historical"
@@ -199,13 +303,19 @@ def run_preview(args, work):
             print("No housekeeping due")
             return
     data, report = preview(cadence, args.binary, args.review_limit, args.terra,
-                           args.review_namespace, args.approve_review, work=work)
+                           args.review_namespace, args.approve_review, args.resume_review, args.resume_from, work=work)
     # The scan may have crossed a calendar boundary after selecting its scope.
     report["cadence_date"] = now.date().isoformat()
     data = json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode()
     if len(data) > MAX_REPORT:
         raise ValueError("Report too large for desktop")
     name = now.strftime("historical-%Y%m%dT%H%M%SZ") if args.historical else cadence
+    if report.get("resume_review"):
+        if not (args.historical and args.approve_review):
+            raise ValueError("Unexpected incomplete review")
+        partial = now.strftime("historical-%Y%m%dT%H%M%S%fZ-partial.json")
+        publish(partial, data)
+        sys.exit(f"Paid review incomplete. Keep {partial} and retry with --resume-from and its --resume-review value.")
     publish(name + ".json", data)
     publish("latest.json", data)
     print(f"{name} preview only. {report['scanned']} memories, "

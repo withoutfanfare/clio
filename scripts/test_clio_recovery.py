@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -47,7 +48,7 @@ class TestRecovery(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode == 0, success, output)
         self.assertNotIn("private fixture", output)
-        self.assertFalse(list(self.root.glob("clio-recovery-*")))
+        self.assertFalse(list(self.root.glob(".clio-recovery-scratch/clio-recovery-*")))
         return output
 
     def test_pending_upload_is_bound_to_route_and_replaced_after_damage_or_staleness(self):
@@ -103,6 +104,107 @@ class TestRecovery(unittest.TestCase):
             self.assertEqual(uploaded[damaged], b"mismatch")
             self.assertEqual(len(list(self.root.glob(".clio-upload-*/*.quarantined"))), 1)
             self.assertFalse(list(self.root.glob(".clio-upload-*/*.age")))
+
+            with patch.dict(backup.__globals__, download=interrupted), self.assertRaises(TimeoutError):
+                backup(destination, self.root)
+            pending, = self.root.glob(".clio-upload-*/*.age")
+            pending.write_bytes(b"truncated")
+            backup(destination, self.root)
+            self.assertEqual(len(uploaded), 6)
+            self.assertEqual(len(list(self.root.glob(".clio-upload-*/*.quarantined"))), 2)
+            self.assertFalse(list(self.root.glob(".clio-upload-*/*.age")))
+
+            with patch.dict(backup.__globals__, download=interrupted), self.assertRaises(TimeoutError):
+                backup(destination, self.root)
+            pending, = self.root.glob(".clio-upload-*/*.age")
+            pending.unlink()
+            pending.symlink_to(self.root / "missing")
+            backup(destination, self.root)
+            self.assertEqual(len(uploaded), 8)
+            self.assertFalse(list(self.root.glob(".clio-upload-*/*.age")))
+            self.assertEqual(len(list(self.root.glob(".clio-upload-*/*.quarantined"))), 2)
+
+    def test_quarantine_keeps_only_the_newest_copies(self):
+        prune = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))["prune_quarantine"]
+        for n in range(4):
+            path = self.root / f"copy-{n}.quarantined"
+            path.write_text(str(n))
+            os.utime(path, ns=(n * 10**9, n * 10**9))
+        (self.root / "pending.age").write_text("kept")
+        prune(self.root)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir() if p.suffix in (".quarantined", ".age")),
+                         ["copy-2.quarantined", "copy-3.quarantined", "pending.age"])
+
+    def test_duplicate_names_block_rotation_before_any_transfer(self):
+        drill = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))["drill"]
+        with patch.dict(os.environ, self.env, clear=True), patch("subprocess.run") as run:
+            with self.assertRaisesRegex(SystemExit, "Ambiguous recovery"):
+                drill("fixture:", ["new", "new", "old"], self.root, rotate=True)
+            run.assert_not_called()
+
+    def test_encryptor_checks_effective_swap_limit_before_reading(self):
+        recovery = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))
+        with patch.object(sys, "platform", "linux"), patch("os.execlp") as start, \
+                patch.object(Path, "read_text") as read:
+            for limit in ("max", "1234"):
+                read.side_effect = ["0::/user.slice/test.scope\n", limit]
+                with self.assertRaisesRegex(SystemExit, "can swap"):
+                    recovery["encrypt_locked"]("age1fixture")
+            start.assert_not_called()
+            read.side_effect = ["0::/user.slice/test.scope\n", "0\n"]
+            recovery["encrypt_locked"]("age1fixture")
+            start.assert_called_once_with("age", "age", "--encrypt", "-r", "age1fixture")
+
+    def test_encryptor_never_retries_without_protection_on_scope_failure(self):
+        encrypt = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))["encrypt_snapshot"]
+        with patch.object(Path, "read_text") as read, patch("subprocess.run") as run:
+            read.return_value = "Filename Type Size Used Priority\n"
+            encrypt("age1fixture", b"fixture")
+            self.assertEqual(run.call_args.args[0][0], "age")
+            read.return_value += "/dev/example partition 1 0 -2\n"
+            run.reset_mock()
+            run.side_effect = subprocess.CalledProcessError(1, [])
+            with self.assertRaises(subprocess.CalledProcessError):
+                encrypt("age1fixture", b"fixture")
+            run.assert_called_once()
+            self.assertIn("--property=MemorySwapMax=0", run.call_args.args[0])
+
+    def test_lock_failure_and_insufficient_memory_do_not_allow_snapshot(self):
+        lock = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))["lock_snapshot_memory"]
+        with patch.object(sys, "platform", "linux"), patch("resource.setrlimit"), \
+                patch("resource.getrlimit") as limits, patch("ctypes.CDLL") as libc:
+            limits.return_value = (1024, 1024)
+            with self.assertRaisesRegex(SystemExit, "Insufficient locked memory"):
+                lock()
+            libc.assert_not_called()
+            limits.return_value = (512 * 1024 ** 2, 512 * 1024 ** 2)
+            libc.return_value.mlockall.return_value = -1
+            with self.assertRaisesRegex(SystemExit, "Cannot lock"):
+                lock()
+            libc.return_value.mlockall.assert_called_once_with(3)
+
+    def test_snapshot_checks_lock_before_reading_and_preserves_wal(self):
+        recovery = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))
+        with closing(sqlite3.connect(self.source)) as source, closing(sqlite3.connect(":memory:")) as snapshot:
+            source.execute("PRAGMA page_size = 8192")
+            self.assertEqual(source.execute("PRAGMA journal_mode = WAL").fetchone(), ("wal",))
+            source.execute("CREATE TABLE fixture(value INTEGER)")
+            source.execute("INSERT INTO fixture VALUES(77)")
+            source.commit()
+            with self.assertRaisesRegex(SystemExit, "locked memory budget"):
+                recovery["online_copy"](self.source, snapshot, max_bytes=1)
+            recovery["online_copy"](self.source, snapshot, max_bytes=1024 * 1024)
+            output = self.root / "standalone.db"
+            output.write_bytes(snapshot.serialize())
+            with closing(sqlite3.connect(output.as_uri() + "?mode=ro&immutable=1", uri=True)) as check:
+                self.assertEqual(check.execute("SELECT * FROM fixture").fetchall(), [(77,)])
+            with patch.dict(os.environ, self.env, clear=True), \
+                    patch.dict(recovery["stream_backup"].__globals__,
+                               lock_snapshot_memory=lambda: sys.exit("Cannot lock snapshot memory")), \
+                    patch("subprocess.run") as run:
+                with self.assertRaisesRegex(SystemExit, "Cannot lock"):
+                    recovery["stream_backup"]("age1test", self.source, self.root)
+                run.assert_not_called()
 
     def test_replacement_recovery_marker_disallows_credit_for_transfer(self):
         recovery = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))
@@ -246,6 +348,7 @@ module['main']('--backup')
         [pending] = self.remote.iterdir()
         self.invoke("--backup")
         self.assertEqual(list(self.remote.iterdir()), [pending])
+        self.invoke("--check-backup", False, CLIO_SCRATCH_DEVICE="-1")
         self.invoke("--check-backup")
         self.invoke("--drill")
         self.invoke("--drill", True, pending.name)
@@ -333,7 +436,10 @@ module['main']('--backup')
 export CLIO_DB_PATH="$FAKE_ATLAS_DB"
 exec "{sys.executable}" -c 'import runpy,sys,pathlib
 assert sys.argv[-2]=="--stream-configured"
-runpy.run_path(sys.argv[1])["stream_backup"](sys.argv[-1], pathlib.Path(sys.stdin.read()), "{self.root}")' "{CHECK.with_name("clio-recovery.py")}" "$@"
+stream = runpy.run_path(sys.argv[1])["stream_backup"]
+stream.__globals__["lock_snapshot_memory"] = lambda: 128 * 1024 ** 2
+stream.__globals__["swap_active"] = lambda: False
+stream(sys.argv[-1], pathlib.Path(sys.stdin.read()), "{self.root}")' "{CHECK.with_name("clio-recovery.py")}" "$@"
 """)
         self.source.touch()
         self.invoke("--backup", False, FAKE_ATLAS_DB=str(self.source))  # disagreement
@@ -367,7 +473,7 @@ module['main']('--backup')
 """
         result = subprocess.run([sys.executable, "-c", code, script], cwd=self.root, env=self.env)
         self.assertEqual(result.returncode, 143)
-        self.assertFalse(list(self.root.glob("clio-recovery-*")))
+        self.assertFalse(list(self.root.glob(".clio-recovery-scratch/clio-recovery-*")))
 
     def test_spool_health_without_a_session(self):
         self.invoke("--check-spool", False)

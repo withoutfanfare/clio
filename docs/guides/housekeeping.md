@@ -16,9 +16,9 @@ fails with an uncertain outcome, refresh before deciding whether to retry it.
   revision and attention state. Multiple reasons for one delivery count once.
 - **Estimated tokens** divides measured bytes by four, rounded up. Older
   deliveries may have no size measurement.
-- **Explicit ratings** counts feedback events, including changed ratings from
-  people and agents. A delivery alone says nothing about usefulness.
-- **Current checks** counts overdue follow-ups, linked contradictions and
+- **Rated suggestions** counts each rated delivery once. **All feedback submissions**
+  includes corrections and separate feedback from people and agents. A delivery alone says nothing about usefulness.
+- **Current checks** counts overdue follow-ups, linked contradictions involving this workspace and
   extra copies of identical content within a workspace. These counts can
   differ from the broader checks in a saved preview.
 
@@ -26,12 +26,20 @@ Expand **Review recent and muted suggestions** and open a title to inspect
 its source. **Useful**, **Wrong** and **Stale** rate the displayed version.
 A new desktop rating replaces your previous one for ranking. Separate
 warnings can remain. **Don’t suggest automatically** mutes a memory across
-edits. **Unmute suggestions** reverses this. Deliberate search and reminders
-remain available.
+edits. **Unmute suggestions** reverses this. Deliberate search, overdue
+items and due reminders remain available.
 
 ### Weekly recall
 
-Use **Rate suggestions** to review recent deliveries. Choose **Not helpful**
+The session and prompt hooks ask the receiving agent to rate numbered
+suggestions with `memory_rate_suggestions`. The agent can skip uncertain items.
+No response means unknown. An agent rating affects this report only.
+The Agents figures count their ratings independently, even after a desktop
+review. Routine repeats cover waits, project and dormant reminders and
+ordinary decisions and constraints. Other repeats include task matches
+and critical rules.
+
+Use **Rate suggestions** for optional manual review. Choose **Not helpful**
 when a memory was accurate but irrelevant. It counts towards usefulness
 without changing the memory's ranking or clearing an accuracy warning.
 If the same version arrives again while the panel is open, refresh before
@@ -40,10 +48,10 @@ rating the new suggestion.
 Clio builds the table from existing delivery receipts and explicit ratings.
 It records no extra prompt text and needs no scheduled job or model call.
 **Show all 9 weeks** includes eight complete weeks and the current week.
-Weeks begin on Monday at midnight UTC. Ratings with a matching receipt
-count towards the week of delivery for up to 30 days. Without a receipt
-Clio can infer a match for up to seven days. Past figures can change.
-Only the latest matching verdict counts for each delivery.
+Weeks begin on Monday at midnight UTC. Desktop ratings with a matching
+receipt count towards the delivery week for up to 30 days. Agent ratings
+and inferred matches have a seven-day window. The latest matching desktop
+rating takes precedence. Otherwise the latest matching agent rating counts.
 
 Compare **Useful / rated** alongside **Rated / shown** in the same workspace.
 For example, two useful ratings from two reviews tell us little about a
@@ -241,6 +249,16 @@ repeat the command with `--approve-review` followed by the exact digest
 in the report warning. Write the result to a different private file.
 The approval covers the selected pairs, provider, model and escalation
 choice. If these change, review a fresh local preview first.
+
+A partial paid review exits with an error and includes a `resume_review`
+value in the JSON. Keep that output. Repeat the approved command against
+the same snapshot with `--resume-review` and the exact value, plus
+`--resume-from` and the private partial JSON file. Write to a new file. For example, `2@<digest>` resumes at the second pair and
+`2:terra@<digest>` retries only its second opinion before continuing. The
+value names its approved batch, so it cannot be reused with another one. A changed selection fails the
+approval check. The resumed result includes previously completed labels. A provider may
+charge for a failed request. The preview wrapper saves partial results as
+`historical-<UTC>-partial.json` and leaves the latest completed preview intact.
 
 Supply one `--review-namespace project:slug` flag per approved project.
 This restricts hosted review. The local scan still covers all workspaces.

@@ -274,6 +274,25 @@ async function load(cursor?: string, focusId?: string) {
   try {
     const result = await api.inboxGroups(cursor);
     if (current !== request) return;
+    if (cursor && result[0]) {
+      // A capture may have moved since its previous group was loaded.
+      const incoming = new Set(result[0].items.map(item => item.id));
+      let moved = false;
+      for (const group of groups.value) {
+        if (group.next_cursor === cursor) continue;
+        if (group.items.some(item => incoming.has(item.id))) {
+          moved = true;
+          invalidateComparison(group);
+        }
+      }
+      if (moved) {
+        const destination = groups.value.find(group => group.next_cursor === cursor);
+        if (destination) invalidateComparison(destination);
+        // Preserve the reviewer's selection, even if a different capture moved.
+        await load();
+        return;
+      }
+    }
     const focus = recovery.value?.reviewId ?? focusId ?? selectedId.value;
     if (!cursor && focus) {
       await includeFocused(result, focus);
@@ -294,7 +313,11 @@ async function load(cursor?: string, focusId?: string) {
     else if (focusId) loadError.value = "This capture is no longer in the review queue.";
   } catch (e) {
     if (current === request) {
-      const group = cursor && groups.value.find(group => group.next_cursor === cursor);
+      // A failed focused refresh can mean that the comparison changed
+      // between the first page and the focused read.
+      const group = cursor
+        ? groups.value.find(group => group.next_cursor === cursor)
+        : selectedGroup.value;
       if (group) invalidateComparison(group);
       loadError.value = `Could not refresh the review inbox: ${e}`;
     }

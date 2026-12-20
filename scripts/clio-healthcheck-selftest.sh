@@ -149,6 +149,14 @@ ok "auto-link log content is not sent to Slack" $?
 grep -Fq "$WORK/auto-link.log" "$WORK/requests"
 ok "the alert points the operator to the local log" $?
 
+# A lock failure prevents sampling, so alert without writing state.
+mkdir -p "$WORK/recovery/check-spool-state.lock"
+run_check --check-spool
+[[ "$STATUS" -ne 0 && ! -e "$WORK/recovery/check-spool-state" ]] &&
+  grep -q "could not lock its alert state" "$WORK/requests"
+ok "failed alert lock reports the fault without changing state" $?
+rmdir "$WORK/recovery/check-spool-state.lock"
+
 # Recovery checks have independent fault states and never send payloads.
 run_check --check-backup
 [[ "$STATUS" -ne 0 && -s "$WORK/recovery/check-backup-state" ]]

@@ -91,17 +91,28 @@ fn numbers(text: &str) -> impl Iterator<Item = &str> {
 
 // A dense dispute can generate quadratically many pairs. Retain a bounded
 // sample but exclude every disputed record from duplicate proposals.
-const MAX_CONFLICTS: usize = 1000;
+pub(super) const MAX_CONFLICTS: usize = 1000;
+
+pub(super) fn limit_warning() -> String {
+    format!(
+        "Only {MAX_CONFLICTS} contradiction pairs are shown. Other disputed records still cannot be proposed as duplicates."
+    )
+}
+
+enum Conflict {
+    Link,
+    Inferred(&'static str),
+}
 
 #[derive(Default)]
 struct Conflicts {
-    pairs: BTreeMap<(usize, usize), &'static str>,
+    pairs: BTreeMap<(usize, usize), Conflict>,
     blocked: HashSet<usize>,
     omitted: bool,
 }
 
 impl Conflicts {
-    fn record(&mut self, (a, b): (usize, usize), reason: &'static str) {
+    fn record(&mut self, (a, b): (usize, usize), reason: Conflict) {
         self.blocked.extend([a, b]);
         if self.pairs.len() < MAX_CONFLICTS {
             self.pairs.entry((a, b)).or_insert(reason);
@@ -119,9 +130,11 @@ fn contradictions(
 ) -> Result<Conflicts> {
     let mut pairs = Conflicts::default();
     let mut links = conn.prepare(
-        "SELECT from_memory_id, to_memory_id FROM memory_links WHERE relationship = 'contradicts'",
+        "SELECT from_memory_id, to_memory_id FROM json_each(?1) i CROSS JOIN memory_links l
+         ON l.from_memory_id=i.value WHERE relationship = 'contradicts'
+         ORDER BY l.from_memory_id, l.to_memory_id",
     )?;
-    let mut links = links.query([])?;
+    let mut links = links.query([serde_json::to_string(&ids.keys().collect::<Vec<_>>())?])?;
     while let Some(link) = links.next()? {
         if let (Some(&a), Some(&b)) = (
             ids.get(link.get::<_, String>(0)?.as_str()),
@@ -131,10 +144,7 @@ fn contradictions(
                 // Keep cross-project evidence out of the scoped findings.
                 pairs.blocked.extend([a, b]);
             } else if a != b {
-                pairs.record(
-                    (a.min(b), a.max(b)),
-                    "The records have an explicit contradiction link.",
-                );
+                pairs.record((a.min(b), a.max(b)), Conflict::Link);
             }
         }
     }
@@ -152,7 +162,10 @@ fn contradictions(
                 let j = *limits.entry((&row.namespace, template)).or_insert(i);
                 if j != i && numbers(&rows[j].content).ne(numbers(&row.content)) {
                     disputed.insert(j);
-                    pairs.record((j, i), "The same limit appears with different values.");
+                    pairs.record(
+                        (j, i),
+                        Conflict::Inferred("The same limit appears with different values."),
+                    );
                 }
             }
         }
@@ -163,7 +176,7 @@ fn contradictions(
             disputed.insert(*j);
             pairs.record(
                 (*j, i),
-                "The same statement has opposing instructions or polarity.",
+                Conflict::Inferred("The same statement has opposing instructions or polarity."),
             );
         }
     }
@@ -318,11 +331,11 @@ pub(super) fn scan(
 
     let mut vectors = HashMap::new();
     let mut stmt = conn.prepare(
-        "SELECT memory_id, model, embedding FROM memory_embeddings
+        "SELECT memory_id, model, embedding FROM json_each(?1) i CROSS JOIN memory_embeddings e ON e.memory_id=i.value
          WHERE typeof(model) = 'text' AND trim(model) != '' AND typeof(embedding) = 'blob'
            AND dimensions > 0 AND typeof(dimensions) = 'integer' AND length(embedding) = dimensions * 4"
     )?;
-    let mut embeddings = stmt.query([])?;
+    let mut embeddings = stmt.query([serde_json::to_string(&ids.keys().collect::<Vec<_>>())?])?;
     while let Some(row) = embeddings.next()? {
         if let Some(&i) = ids.get(row.get::<_, String>(0)?.as_str()) {
             if let Some(v) = normalise(&row.get::<_, Vec<u8>>(2)?) {
@@ -397,7 +410,9 @@ pub(super) fn scan(
                 if opposite(&row.content, &rows[j].content) {
                     conflicts.record(
                         (i.min(j), i.max(j)),
-                        "Closely matching statements differ in their instructions or polarity.",
+                        Conflict::Inferred(
+                            "Closely matching statements differ in their instructions or polarity.",
+                        ),
                     );
                 } else if eligible
                     && keeper
@@ -427,18 +442,22 @@ pub(super) fn scan(
     // A later comparison can uncover a conflict involving an earlier match.
     let mut findings = Vec::new();
     if conflicts.omitted {
-        warnings.push(format!(
-            "Only {MAX_CONFLICTS} contradiction pairs are shown. Other disputed records still cannot be proposed as duplicates."
-        ));
+        warnings.push(limit_warning());
     }
     let blocked = conflicts.blocked;
     for ((a, b), reason) in conflicts.pairs {
-        findings.push(Finding::new(
+        let mut finding = Finding::new(
             "contradiction",
             &[&rows[a], &rows[b]],
-            reason.into(),
+            match reason {
+                Conflict::Link => "The records have an explicit contradiction link.",
+                Conflict::Inferred(text) => text,
+            }
+            .into(),
             "Check both sources and their scope. Keep both until a correction is confirmed.",
-        ));
+        );
+        finding.explicit_contradiction = matches!(reason, Conflict::Link);
+        findings.push(finding);
     }
     for (j, i, reason) in duplicates {
         if !blocked.contains(&j) && !blocked.contains(&i) {

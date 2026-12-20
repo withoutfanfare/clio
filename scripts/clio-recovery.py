@@ -1,6 +1,7 @@
 """Private helper for clio-healthcheck.sh. Only the backup job opens the source."""
 
 import configparser
+import ctypes
 import errno
 import fcntl
 from functools import lru_cache
@@ -9,6 +10,7 @@ import ipaddress
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -130,13 +132,21 @@ def download(remote, name, target):
         raise DamagedCopy("Encrypted copy differs from upload")
 
 
-def online_copy(live, destination):
+def online_copy(live, destination, *, max_bytes=None):
     deadline = time.monotonic() + 600
 
-    def progress(*_):
+    def progress(status, remaining, total):
         require(time.monotonic() < deadline, "Online backup timed out")
+        if max_bytes is not None:
+            require(total * page_size <= max_bytes, "Snapshot exceeded locked memory budget")
 
     with closing(sqlite3.connect(live.as_uri() + "?mode=ro", uri=True)) as source:
+        if max_bytes is not None:
+            page_size = source.execute("PRAGMA page_size").fetchone()[0]
+            pages = source.execute("PRAGMA page_count").fetchone()[0]
+            require(pages * page_size <= max_bytes, "Snapshot exceeds locked memory budget")
+            destination.execute(f"PRAGMA page_size={page_size}")
+            destination.execute(f"PRAGMA max_page_count={max_bytes // page_size}")
         source.backup(destination, pages=256, progress=progress)
 
 
@@ -163,10 +173,52 @@ def pull_snapshot(recipient, output, route=None):
                    check=True, timeout=1800)
 
 
+def lock_snapshot_memory():
+    """Pin the dedicated Linux helper's current and future pages until exit."""
+    require(sys.platform == "linux" and hasattr(sqlite3.Connection, "serialize"),
+            "Linux with SQLite serialisation is required")
+    limit, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    # SQLite holds the copy, its serialisation buffer and the Python bytes.
+    # Reserve an extra copy for page overhead plus space for the interpreter.
+    ceiling = 1024 ** 3
+    if limit != resource.RLIM_INFINITY:
+        ceiling = min(ceiling, (limit - 128 * 1024 ** 2) // 4)
+    require(ceiling > 0, "Insufficient locked memory")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    current, future = 1, 2  # Linux MCL_CURRENT and MCL_FUTURE
+    require(ctypes.CDLL(None).mlockall(current | future) == 0, "Cannot lock snapshot memory")
+    return ceiling
+
+
+def swap_active():
+    lines = Path("/proc/swaps").read_text().splitlines()
+    require(lines and lines[0].startswith("Filename"), "Cannot inspect active swap")
+    return len(lines) > 1
+
+
+def encrypt_snapshot(recipient, plaintext):
+    # The helper's memory lock does not survive exec. When swap is active,
+    # put the encryptor in its own swap-free cgroup before it reads stdin.
+    command = ["age", "--encrypt", "-r", recipient]
+    if swap_active():
+        command = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                   "--property=MemorySwapMax=0", sys.executable, "-I", "-B",
+                   str(Path(__file__).resolve()), "--encrypt-locked", recipient]
+    subprocess.run(command, input=plaintext, timeout=1800, check=True)
+
+
+def encrypt_locked(recipient):
+    require(sys.platform == "linux" and re.fullmatch(r"age1[a-z0-9]+", recipient),
+            "Expected a Linux encryption scope and an age recipient")
+    scopes = Path("/proc/self/cgroup").read_text().splitlines()
+    scope, = [row[4:] for row in scopes if row.startswith("0::/")]
+    require(".." not in Path(scope).parts, "Invalid encryption scope")
+    maximum = Path("/sys/fs/cgroup") / scope / "memory.swap.max"
+    require(maximum.read_text().strip() == "0", "Encryption scope can swap")
+    os.execlp("age", "age", "--encrypt", "-r", recipient)
+
+
 def stream_backup(recipient, expected, memory="/dev/shm"):
-    # Atlas has no encrypted scratch mount. Keep the one plaintext snapshot in a
-    # private directory of the RAM-backed filesystem, which age reads in pieces,
-    # and send only ciphertext over the authenticated SSH connection.
     require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
     data = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
     live = Path(os.getenv("CLIO_DB_PATH") or data / "clio/memory.db")
@@ -184,16 +236,15 @@ def stream_backup(recipient, expected, memory="/dev/shm"):
         snapshot = directory / "snapshot.db"
         for suffix in ("", "-journal", "-shm", "-wal"):
             (directory / (snapshot.name + suffix)).unlink(missing_ok=True)
-        try:
-            with closing(sqlite3.connect(snapshot)) as destination:
-                online_copy(live, destination)
-            validate(snapshot)
-            with snapshot.open("rb") as plaintext:
-                snapshot.unlink()
-                subprocess.run(["age", "--encrypt", "-r", recipient], stdin=plaintext,
-                               timeout=1800, check=True)
-        finally:
-            snapshot.unlink(missing_ok=True)
+        # tmpfs can swap to disk. Its only remaining purpose is the lock
+        # and reclaiming any abandoned files from older releases.
+        budget = lock_snapshot_memory()
+        with closing(sqlite3.connect(":memory:")) as destination:
+            destination.execute("PRAGMA temp_store=MEMORY")
+            online_copy(live, destination, max_bytes=budget)
+            validate_store(destination)
+            plaintext = destination.serialize()
+        encrypt_snapshot(recipient, plaintext)
 
 
 def prepare_backup(work, atlas):
@@ -217,6 +268,13 @@ def prepare_backup(work, atlas):
     return encrypted, name
 
 
+def prune_quarantine(pending, keep=2):
+    """Keep only the newest quarantined copies, so repeated failures cannot fill scratch."""
+    old = sorted(pending.glob("*.quarantined"), key=lambda path: path.lstat().st_mtime_ns)
+    for path in old[:-keep]:
+        path.unlink()
+
+
 def backup(remote, work):
     # Keep only verified ciphertext in private scratch between attempts. A
     # transient readback failure retries the same object after a restart.
@@ -232,15 +290,27 @@ def backup(remote, work):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         copies = list(pending.glob("*.age"))
         require(len(copies) <= 1, "Multiple pending uploads")
+        if copies:
+            encrypted, = copies
+            match = SNAPSHOT.fullmatch(encrypted.name)
+            try:
+                valid = (match and not encrypted.is_symlink() and encrypted.is_file()
+                         and digest(encrypted) == match[2])
+                if valid:
+                    created_at(encrypted.name)
+            except (OSError, ValueError):
+                valid = False
+            if not valid:
+                encrypted.rename(pending / f"invalid-{time.time_ns()}.quarantined")
+                prune_quarantine(pending)
+                print("Quarantined damaged local ciphertext. Taking a fresh snapshot.")
+                copies = []
         for attempt in range(2):
             with tempfile.TemporaryDirectory(dir=work) as directory:
                 stage = Path(directory)
                 if copies:
                     encrypted, = copies
                     name = encrypted.name
-                    match = SNAPSHOT.fullmatch(name)
-                    require(match and not encrypted.is_symlink() and encrypted.is_file()
-                            and digest(encrypted) == match[2], "Invalid pending ciphertext")
                 else:
                     staged, name = prepare_backup(stage, atlas)
                     encrypted = staged.rename(pending / name)
@@ -252,6 +322,7 @@ def backup(remote, work):
                     download(remote, name, stage / "readback.age")
                 except DamagedCopy:
                     encrypted.rename(encrypted.with_suffix(".quarantined"))
+                    prune_quarantine(pending)
                     if attempt:
                         raise
                     print("Damaged remote generation. Retained local ciphertext for inspection.")
@@ -309,6 +380,7 @@ def check_copy(encrypted, snapshot):
 def drill(remote, names, work, rotate):
     keep = int(os.environ["CLIO_BACKUP_KEEP"]) if rotate else len(names)
     require(not rotate or keep >= 2, "Keep at least two generations")
+    require(not rotate or len(set(names)) == len(names), "Ambiguous recovery generation names")
     # Check both most recent generations before removing any older ones.
     for name in names[:2 if rotate else 1]:
         with tempfile.TemporaryDirectory(dir=work) as directory:
@@ -457,6 +529,9 @@ def workspace(job):
 
 def main(mode, generation=None):
     os.umask(0o077)
+    if mode == "--encrypt-locked":
+        encrypt_locked(generation)
+        return
     if mode == "--stream-configured":
         require(sys.platform == "linux" and not sys.stdout.isatty(), "Use an Atlas SSH pipe")
         stream_backup(generation, Path(sys.stdin.buffer.read(4097).decode()))
@@ -465,15 +540,11 @@ def main(mode, generation=None):
     if mode == "--check-spool":
         check_spool()
         return
-    if mode == "--check-backup":
-        remote = checked_remote()
-        newest = generations(remote)[0]
-        with tempfile.TemporaryDirectory() as temp:
-            download(remote, newest, Path(temp) / "copy.age")
-        return
     with workspace("recovery") as work:
         remote = checked_remote()
-        if mode == "--backup":
+        if mode == "--check-backup":
+            download(remote, generations(remote)[0], work / "copy.age")
+        elif mode == "--backup":
             backup(remote, work)
         elif mode in ("--drill", "--rotate-backups"):
             names = generations(remote, allow_stale=mode == "--drill", selected=generation)

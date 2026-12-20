@@ -580,6 +580,8 @@ export const useMemoryStore = defineStore("memories", () => {
     listInFlight = true;
     replacedDuringList = false;
     if (!silent && !items.value.length) loading.value = true;
+    // Foreground loads revalidate pins immediately, independently of the list.
+    void refreshPins(!silent);
     const params = {
       namespace: selectedNamespace.value ?? undefined,
       kind: filterKind.value ?? undefined,
@@ -629,13 +631,9 @@ export const useMemoryStore = defineStore("memories", () => {
       error.value = null;
       if (focusedIndex.value >= navigableItems.value.length) focusedIndex.value = navigableItems.value.length - 1;
       if (!notificationsInitialised) initNotificationTracking();
-      void refreshPins(!silent || missingPins.length > 0);
+      if (missingPins.length) void refreshPins(true);
     } catch (e) {
-      if (current()) {
-        error.value = String(e);
-        // Individual pin lookups may still succeed if the list failed.
-        void refreshPins();
-      }
+      if (current()) error.value = String(e);
     } finally {
       if (current()) {
         loading.value = false;

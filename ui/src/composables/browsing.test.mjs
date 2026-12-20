@@ -470,3 +470,65 @@ test('saved pins load even when the recent list request fails', async t => {
   assert.deepEqual(store.pinnedItems.map(item => item.id), ['older']);
   assert.equal(gets, 1);
 });
+
+test('cold startup resolves saved pins before the list without a second pin lookup', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['saved']));
+  let finish;
+  let gets = 0;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') { gets++; return row(args.memoryId); }
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const loading = store.loadRecent();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.loading, true);
+  assert.deepEqual(store.pinnedItems.map(item => item.id), ['saved']);
+  finish(page([row('recent')]));
+  await loading;
+  assert.equal(gets, 1);
+});
+
+test('returning to Active inside the cooldown still detects a replaced pin', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['saved']));
+  let replaced = false;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') return row(args.memoryId, { knowledge_state: replaced ? 'superseded' : 'current' });
+    return { ...page([]), archived_only: args.archivedOnly };
+  });
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.equal(store.pinnedItems.length, 1);
+  await store.setCollection('archive');
+  await store.refreshPins();
+  replaced = true;
+  await store.setCollection('active');
+  await store.refreshPins();
+  assert.deepEqual(store.pinnedIds, []);
+  assert.deepEqual(store.pinnedItems, []);
+});
+
+test('a warm Home refresh starts a single pin lookup before the list returns', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['saved']));
+  let reads = 0;
+  let finish;
+  let hold = false;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') {
+      reads++;
+      return row(args.memoryId, { title: 'Version ' + reads });
+    }
+    if (hold) return new Promise(resolve => { finish = resolve; });
+    return page([row('first')]);
+  });
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.equal(reads, 1);
+  hold = true;
+  const pending = store.loadRecent();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.pinnedItems[0].title, 'Version 2');
+  finish(page([row('first')]));
+  await pending;
+  await store.refreshPins();
+  assert.equal(reads, 2);
+});

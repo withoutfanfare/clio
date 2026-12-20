@@ -459,3 +459,66 @@ fn repeated_delivery_needs_distinct_sessions_since_the_last_action() {
     event("acted", "other", "user", "acted", "-1 day");
     assert!(findings().is_empty());
 }
+
+#[test]
+fn streaming_workspaces_preserves_cross_project_disputes_and_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("preview.db");
+    let db = db::open(&path).unwrap();
+    for ns in ["one", "two", "three"] {
+        for id in ["a", "b"] {
+            record(
+                &db,
+                &format!("{ns}-{id}"),
+                &format!("project:{ns}"),
+                "Keep encrypted backups",
+            );
+        }
+    }
+    db.execute(
+        "INSERT INTO memory_links(from_memory_id,to_memory_id,relationship,created_at)
+        VALUES ('one-a','two-a','contradicts','2020-01-01')",
+        [],
+    )
+    .unwrap();
+    let report = preview(&path, Cadence::Weekly, None).unwrap();
+    assert_eq!((report.scanned, report.namespaces), (6, 3));
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].namespace, "project:three");
+    assert_eq!(report.findings[0].category, "duplicate");
+}
+
+#[test]
+fn explicit_links_take_priority_over_earlier_workspaces_in_a_full_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("preview.db");
+    let db = db::open(&path).unwrap();
+    db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001)
+        INSERT INTO memories(id,namespace,kind,content,created_at,updated_at)
+        SELECT printf('fact-%04d',i),'project:early','fact',
+          CASE WHEN i=1 THEN 'Enable exports' ELSE 'Disable exports' END,datetime('now'),datetime('now') FROM n;").unwrap();
+    record(&db, "left", "project:late", "Use the first option");
+    record(&db, "right", "project:late", "Use the second option");
+    db.execute(
+        "INSERT INTO memory_links(from_memory_id,to_memory_id,relationship,created_at)
+        VALUES ('left','right','contradicts','2020-01-01')",
+        [],
+    )
+    .unwrap();
+    let report = preview(&path, Cadence::Weekly, None).unwrap();
+    assert_eq!(report.findings.len(), 1000);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.namespace == "project:late" && f.category == "contradiction")
+    );
+    assert_eq!(
+        report
+            .warnings
+            .iter()
+            .filter(|s| s.contains("contradiction pairs"))
+            .count(),
+        1
+    );
+}

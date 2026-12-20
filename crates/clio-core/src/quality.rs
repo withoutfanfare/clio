@@ -26,6 +26,8 @@ pub struct Report {
     pub conflicts: usize,
     pub duplicates: usize,
     pub recent: Vec<Suggestion>,
+    #[serde(default)]
+    pub rated_deliveries: Option<RatedDeliveries>,
     // Older servers can still supply the original 30-day report.
     #[serde(default)]
     pub weeks: Vec<Week>,
@@ -152,12 +154,113 @@ pub fn feedback_for_delivery(
     })
 }
 
+/// Rate only acknowledged positions. Agent relevance is observational and
+/// cannot promote a memory, clear a warning or change an attention item.
+pub fn rate_suggestions(
+    conn: &Connection,
+    receipt: &str,
+    useful: &[u8],
+    unhelpful: &[u8],
+) -> Result<usize> {
+    let mut requested = std::collections::BTreeMap::new();
+    let invalid = || {
+        ClioError::Validation(
+            "Use the supplied receipt and distinct shown positions 1 to 5.".into(),
+        )
+    };
+    if receipt.len() != 24 || !receipt.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    for (positions, verdict) in [(useful, "useful"), (unhelpful, "unhelpful")] {
+        for &position in positions {
+            if !(1..=5).contains(&position) || requested.insert(position, verdict).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    if requested.is_empty() {
+        return Err(invalid());
+    }
+    db::with_savepoint(conn, "rate_suggestions", || {
+        let now = crate::models::now_utc();
+        let mut query = conn.prepare_cached(
+            "SELECT d.id,d.memory_id,d.namespace,d.session_id,json_extract(ref.metadata_json,'$.position'),
+                    json_extract(d.metadata_json,'$.memory_updated_at')
+             FROM memory_events ref JOIN memory_events d
+               ON d.id=CASE WHEN ref.event_type='suggestion_reference'
+                       THEN json_extract(ref.metadata_json,'$.delivery_id') ELSE ref.id END
+             WHERE d.actor='resume:ack' AND d.event_type='surfaced'
+               AND d.memory_id=ref.memory_id AND d.namespace=ref.namespace AND d.session_id=ref.session_id
+               AND ref.event_type IN ('surfaced','suggestion_reference')
+               AND julianday(ref.created_at) BETWEEN julianday(?2)-7 AND julianday(?2)
+               AND julianday(d.created_at) BETWEEN julianday(?2)-7 AND julianday(?2)
+               AND json_extract(ref.metadata_json,'$.feedback_ref')=?1
+             ORDER BY d.rowid",
+        )?;
+        let mut rows = query.query(params![receipt, now])?;
+        let mut recorded = 0;
+        while let Some(row) = rows.next()? {
+            let position: u8 = row.get(4)?;
+            let Some(verdict) = requested.remove(&position) else {
+                continue;
+            };
+            let delivery: String = row.get(0)?;
+            let revision: String = row.get(5)?;
+            let key = format!("agent-rating:{delivery}");
+            let previous: Option<String> = conn.query_row(
+                "SELECT max(reason) FROM memory_events WHERE idempotency_key=?1",
+                [&key],
+                |r| r.get(0),
+            )?;
+            if let Some(previous) = previous {
+                if previous != verdict {
+                    return Err(ClioError::Conflict("Already rated this suggestion.".into()));
+                }
+                continue;
+            }
+            events::record_event(
+                conn,
+                &events::EventInput {
+                    idempotency_key: Some(key),
+                    memory_id: Some(row.get(1)?),
+                    namespace: Some(row.get(2)?),
+                    session_id: Some(row.get(3)?),
+                    actor: Some("agent".into()),
+                    event_type: events::EVENT_SUGGESTION_RATING.into(),
+                    reason: Some(verdict.into()),
+                    metadata: serde_json::json!({"memory_updated_at":revision,"delivery_id":delivery}),
+                    ..Default::default()
+                },
+            )?;
+            recorded += 1;
+        }
+        if !requested.is_empty() {
+            return Err(ClioError::Conflict(
+                "Suggestion not acknowledged or receipt expired.".into(),
+            ));
+        }
+        Ok(recorded)
+    })
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+pub struct RatedDeliveries {
+    pub useful: usize,
+    pub unhelpful: usize,
+    pub wrong: usize,
+    pub stale: usize,
+}
+
 /// Ratings are attributed to the week of delivery. No prompts, session
 /// identifiers or memory content leave the event aggregation.
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Week {
     pub start: String,
     pub partial: bool,
+    pub agent_rated: Option<usize>,
+    pub agent_useful: Option<usize>,
+    pub background_shown: Option<usize>,
+    pub background_repeats: Option<usize>,
     pub sessions: usize,
     pub shown: usize,
     pub repeats: usize,
@@ -169,12 +272,16 @@ pub struct Week {
     pub wrong: usize,
 }
 
-fn weekly(conn: &Connection, namespace: Option<&str>, now: &str) -> Result<Vec<Week>> {
+fn weekly(
+    conn: &Connection,
+    namespace: Option<&str>,
+    now: &str,
+) -> Result<(Vec<Week>, RatedDeliveries)> {
     // Prefer the exact receipt. Otherwise infer the nearest delivery of the same
     // revision. Agent feedback must also name its session. A correction
     // replaces an earlier verdict for that delivery, even across weeks.
-    // Materialise the small ratings set before joining. Otherwise a popular
-    // suggestion can trigger a scan of its entire event history per delivery.
+    // Match exact receipts by session before looking for nearby deliveries.
+    // Otherwise every agent rating can join every repeat of a popular rule.
     let mut query = conn.prepare_cached(
         "WITH RECURSIVE weeks(start, ago) AS (
             SELECT date(?2, 'weekday 0', '-6 days'), 0
@@ -184,6 +291,9 @@ fn weekly(conn: &Connection, namespace: Option<&str>, now: &str) -> Result<Vec<W
                 json_extract(metadata_json,'$.memory_updated_at') revision,
                 json_extract(metadata_json,'$.attention_updated_at') attention,
                 max(json_extract(metadata_json,'$.size_bytes')) cost,
+                min(CASE WHEN reason IN ('waiting','project_session','dormant') THEN 1
+                    WHEN reason IN ('Recent decisions','Active constraints')
+                     AND json_extract(metadata_json,'$.importance') BETWEEN 1 AND 4 THEN 1 ELSE 0 END) background,
                 min(julianday(created_at)) shown_at
             FROM memory_events
             WHERE actor='resume:ack' AND event_type='surfaced'
@@ -200,23 +310,32 @@ fn weekly(conn: &Connection, namespace: Option<&str>, now: &str) -> Result<Vec<W
               AND (?1 IS NULL OR namespace=?1)
               AND julianday(created_at) BETWEEN julianday((SELECT min(start) FROM weeks)) AND julianday(?2)
          ), matched AS (
-            SELECT d.delivery, f.rating, f.reason,
+            SELECT d.delivery, f.rating, f.reason, f.actor, 1 nearest
+            FROM ratings f JOIN memory_events receipt ON receipt.id=f.receipt
+            JOIN deliveries d ON d.session_id=receipt.session_id AND d.memory_id=f.memory_id
+              AND d.namespace=f.namespace AND d.revision=f.revision
+              AND d.attention IS json_extract(receipt.metadata_json,'$.attention_updated_at')
+            WHERE receipt.actor='resume:ack' AND receipt.event_type='surfaced'
+              AND receipt.namespace=d.namespace AND receipt.memory_id=d.memory_id
+              AND receipt.rowid<f.rating AND json_extract(receipt.metadata_json,'$.memory_updated_at')=d.revision
+              AND f.rated_at BETWEEN julianday(receipt.created_at) AND julianday(receipt.created_at)+30
+              AND (f.actor='desktop' OR (f.actor='agent' AND f.session_id=d.session_id AND f.rated_at<=d.shown_at+7))
+            UNION ALL
+            SELECT d.delivery, f.rating, f.reason, f.actor,
                 row_number() OVER (PARTITION BY f.rating ORDER BY d.shown_at DESC,d.delivery DESC) nearest
-            FROM deliveries d JOIN ratings f
+            FROM ratings f JOIN deliveries d
               ON d.memory_id=f.memory_id AND d.namespace=f.namespace AND d.revision=f.revision
-            LEFT JOIN memory_events receipt ON receipt.id=f.receipt
-            WHERE f.rating>d.delivery AND f.rated_at>=d.shown_at
-              AND ((f.receipt IS NULL AND f.rated_at<=d.shown_at+7
-                    AND (f.session_id=d.session_id OR (f.session_id IS NULL AND f.actor='desktop')))
-                OR (f.actor='desktop' AND receipt.actor='resume:ack' AND receipt.event_type='surfaced'
-                    AND receipt.namespace=d.namespace AND receipt.memory_id=d.memory_id
-                    AND receipt.session_id=d.session_id AND receipt.rowid<f.rating
-                    AND json_extract(receipt.metadata_json,'$.memory_updated_at')=d.revision
-                    AND json_extract(receipt.metadata_json,'$.attention_updated_at') IS d.attention
-                    AND f.rated_at BETWEEN julianday(receipt.created_at) AND julianday(receipt.created_at)+30))
+            WHERE f.receipt IS NULL AND f.rating>d.delivery
+              AND f.rated_at BETWEEN d.shown_at AND d.shown_at+7
+              AND (f.session_id=d.session_id OR (f.session_id IS NULL AND f.actor='desktop'))
          ), latest AS (
-            SELECT delivery, reason, row_number() OVER (PARTITION BY delivery ORDER BY rating DESC) last
+            SELECT delivery, reason, actor, row_number() OVER (PARTITION BY delivery ORDER BY (actor='desktop') DESC, rating DESC) last
             FROM matched WHERE nearest=1
+         ), agent AS (
+            -- A desktop verdict wins the delivery but must not erase the agent's own rating.
+            SELECT delivery agent_delivery, reason agent_reason,
+                row_number() OVER (PARTITION BY delivery ORDER BY rating DESC) agent_last
+            FROM matched WHERE nearest=1 AND actor='agent'
          ), counted AS (
             SELECT date(shown_at,'weekday 0','-6 days') start, d.*,
                 row_number() OVER (PARTITION BY date(shown_at,'weekday 0','-6 days'),
@@ -226,13 +345,29 @@ fn weekly(conn: &Connection, namespace: Option<&str>, now: &str) -> Result<Vec<W
          SELECT w.start, w.ago=0, count(DISTINCT d.session_id), count(d.delivery),
             count(d.revision) FILTER (WHERE occurrence>1),count(cost),coalesce(sum(cost),0),
             count(*) FILTER (WHERE reason='useful'),count(*) FILTER (WHERE reason='unhelpful'),
-            count(*) FILTER (WHERE reason='stale'),count(*) FILTER (WHERE reason='wrong')
+            count(*) FILTER (WHERE reason='stale'),count(*) FILTER (WHERE reason='wrong'),
+            count(agent_delivery),count(*) FILTER (WHERE agent_reason='useful'),
+            count(*) FILTER (WHERE background=1),count(revision) FILTER (WHERE background=1 AND occurrence>1),
+            count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='useful'),
+            count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='unhelpful'),
+            count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='wrong'),
+            count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='stale')
          FROM weeks w LEFT JOIN counted d ON d.start=w.start
          LEFT JOIN latest l ON l.delivery=d.delivery AND l.last=1
+         LEFT JOIN agent a ON a.agent_delivery=d.delivery AND a.agent_last=1
          GROUP BY w.start ORDER BY w.start"
     )?;
+    let mut totals = RatedDeliveries::default();
     let rows = query.query_map(params![namespace, now], |r| {
+        totals.useful += r.get::<_, usize>(15)?;
+        totals.unhelpful += r.get::<_, usize>(16)?;
+        totals.wrong += r.get::<_, usize>(17)?;
+        totals.stale += r.get::<_, usize>(18)?;
         Ok(Week {
+            agent_rated: r.get(11)?,
+            agent_useful: r.get(12)?,
+            background_shown: r.get(13)?,
+            background_repeats: r.get(14)?,
             start: r.get(0)?,
             partial: r.get(1)?,
             sessions: r.get(2)?,
@@ -246,7 +381,8 @@ fn weekly(conn: &Connection, namespace: Option<&str>, now: &str) -> Result<Vec<W
             wrong: r.get(10)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let weeks = rows.collect::<rusqlite::Result<_>>()?;
+    Ok((weeks, totals))
 }
 
 pub fn report(conn: &Connection, namespace: Option<&str>, working_memory: bool) -> Result<Report> {
@@ -277,16 +413,19 @@ pub fn report(conn: &Connection, namespace: Option<&str>, working_memory: bool) 
         // SQLite keeps CROSS JOIN order. Start with actual links so a large
         // workspace never generates every possible pair of live memories.
         let (duplicates, conflicts, overdue) = conn.query_row(&format!(
-            "WITH live AS MATERIALIZED (
+            "WITH current_records AS NOT MATERIALIZED (
               SELECT id,namespace,content FROM memories m WHERE archived_at IS NULL
-              AND (?1 IS NULL OR namespace=?1) AND (valid_from IS NULL OR julianday(valid_from)<=julianday(?2))
-              AND (valid_until IS NULL OR julianday(valid_until)>julianday(?2)) {})
+              AND (valid_from IS NULL OR julianday(valid_from)<=julianday(?2))
+              AND (valid_until IS NULL OR julianday(valid_until)>julianday(?2)) {}),
+             live AS MATERIALIZED (
+              SELECT * FROM current_records WHERE (?1 IS NULL OR namespace=?1))
              SELECT
                 (SELECT coalesce(sum(n-1),0) FROM (SELECT count(*) n FROM live GROUP BY namespace,content HAVING count(*)>1)),
                 (SELECT count(*) FROM (SELECT DISTINCT min(a.id,b.id),max(a.id,b.id)
-                    FROM memory_links l CROSS JOIN live a ON a.id=l.from_memory_id
-                    CROSS JOIN live b ON b.id=l.to_memory_id
-                    WHERE relationship='contradicts' AND a.id!=b.id)),
+                    FROM memory_links l CROSS JOIN current_records a ON a.id=l.from_memory_id
+                    CROSS JOIN current_records b ON b.id=l.to_memory_id
+                    WHERE relationship='contradicts' AND a.id!=b.id
+                      AND (?1 IS NULL OR a.namespace=?1 OR b.namespace=?1))),
                 (SELECT count(*) FROM attention_items t JOIN live m ON t.memory_id=m.id
                   WHERE status='open' AND julianday(due_at)<=julianday(?2))", crate::knowledge::CURRENT_SQL),
             args, |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -356,8 +495,10 @@ pub fn report(conn: &Connection, namespace: Option<&str>, working_memory: bool) 
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let (weeks, rated) = weekly(conn, namespace.as_deref(), &generated_at)?;
         Ok(Report {
-            weeks: weekly(conn, namespace.as_deref(), &generated_at)?,
+            weeks,
+            rated_deliveries: Some(rated),
             namespace,
             generated_at,
             days: 30,
@@ -427,7 +568,7 @@ mod tests {
         event(a, None, monday, "v0", "stale");
         event(a, Some("outside"), "2026-10-25T23:59:59Z", "v3", "show");
         event(b, Some("last"), monday, "v1", "show");
-        let weeks = weekly(&conn, Some(a), now).unwrap();
+        let (weeks, _) = weekly(&conn, Some(a), now).unwrap();
         assert_eq!(weeks.len(), 9);
         assert_eq!(weeks[0].start, "2026-10-26");
         assert!(weeks[..6].iter().all(|w| !w.partial && w.shown == 0));
@@ -456,7 +597,7 @@ mod tests {
             (this.useful, this.unhelpful, this.stale, this.wrong),
             (0, 1, 0, 0)
         );
-        let all = weekly(&conn, None, now).unwrap();
+        let (all, _) = weekly(&conn, None, now).unwrap();
         assert_eq!((all[8].shown, all[8].repeats, all[8].wrong), (3, 1, 0));
     }
 }

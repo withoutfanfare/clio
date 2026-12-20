@@ -541,11 +541,12 @@ CREATE INDEX idx_memory_events_memory ON memory_events(memory_id, created_at);
 
 ### Event rules
 
-- Core validates `attention_opened`, `surfaced`, `acknowledged`, `acted`, `snoozed`, `dismissed`, `resolved`, `cancelled`, `external_attached`, `resolution_candidate`, `feedback`, `suggestion_rating` and `suggestion_preference`.
+- Core validates `attention_opened`, `surfaced`, `acknowledged`, `acted`, `snoozed`, `dismissed`, `resolved`, `cancelled`, `external_attached`, `resolution_candidate`, `feedback`, `suggestion_rating`, `suggestion_reference` and `suggestion_preference`.
 - A `suggestion_preference` event records `mute` or `unmute`. The latest preference for the memory ID applies across edits.
 - Acknowledged `surfaced` events use actor `resume:ack`. New receipts carry `size_bytes` and `attention_updated_at` in metadata. Multiple reasons for the same delivery share one cost.
 - Desktop ratings with a validated receipt store `metadata_json.delivery_id` to credit the exact delivery, even after another session receives the same revision.
-- `suggestion_rating` records `unhelpful` against the delivered revision in `metadata_json.memory_updated_at`. This contributes to relevance reporting and leaves accuracy feedback unchanged.
+- Numbered hook acknowledgements include `feedback_ref`, the original one-based `position` and delivery-time `importance` in metadata. A repeated delivery under a different number or receipt uses `suggestion_reference` to refer to its original acknowledgement. The delivery and agent rating still count once.
+- `suggestion_rating` records desktop `unhelpful` or agent `useful` and `unhelpful` against `metadata_json.memory_updated_at` and `delivery_id`. Agent submissions use one idempotency key per delivery. This contributes to relevance reporting and leaves accuracy feedback unchanged.
 - Feedback records `useful`, `wrong` or `stale` in `reason` and the reviewed revision in `metadata_json.memory_updated_at`. A session ID limits each memory to one verdict per session. Negative feedback invalidates the namespace's consolidated view.
 - An `idempotency_key` makes a write a no-op when already recorded — automatic surfacing records at most one `surfaced` event per item, scope (session/topic), reason and item state.
 - Events accompanying a state change share the state change's transaction; observational events are fire-and-forget and can never fail the parent operation.
