@@ -200,6 +200,9 @@ fn background_break_only_counts_real_acknowledgements_and_protects_important_con
         .unwrap();
         assembly::acknowledge_resume(&db, &brief, &[general.id.clone(), important.id.clone()])
             .unwrap();
+        // Space visits apart so the three-session limit is tested independently of the daily pause.
+        db.execute("UPDATE memory_events SET created_at=datetime(created_at,'-25 hours')
+                    WHERE actor='resume:ack'", []).unwrap();
     }
     let shown = resume(&db, None);
     assert_eq!(shown.len(), 1);

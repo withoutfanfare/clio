@@ -28,39 +28,125 @@ const IMAGES: &[&str] = &[
     "scan",
 ];
 const SHARING: &[&str] = &[
-    "send", "share", "sharing", "post", "posting", "publish", "forward", "upload",
+    "send", "sending", "sent", "share", "sharing", "shared", "post", "posting", "publish",
+    "forward", "upload",
 ];
-fn register_redaction(tokens: &HashSet<String>) -> bool {
-    any(tokens, REDACTION)
-        && any(tokens, IMAGES)
-        && any(tokens, SHARING)
-        && any(
-            tokens,
-            &["manifest", "register", "roster", "directory", "list"],
-        )
-        && any(
-            tokens,
+const QUALIFIERS: &[&str] = &["external", "internal", "outside", "other", "local", "new"];
+const PURPOSES: &[&str] = &[
+    "protect", "keep", "avoid", "prevent", "comply", "preserve", "respect", "ensure", "meet",
+];
+// Match the policy subject and the recipients independently. A missing
+// qualifier can be harmless, but an explicit disagreement is not.
+#[derive(Clone)]
+struct Disclosure {
+    group: Option<usize>,
+    fields: HashSet<usize>,
+    // (qualifier, noun): "external auditors" and "external volunteers" differ.
+    recipient: Option<(Option<String>, String)>,
+}
+
+impl Disclosure {
+    fn parse(text: &str, tokens: &HashSet<String>) -> Option<Self> {
+        if !any(tokens, REDACTION)
+            || !any(tokens, IMAGES)
+            || !any(tokens, SHARING)
+            || !any(
+                tokens,
+                &["manifest", "register", "roster", "directory", "list"],
+            )
+        {
+            return None;
+        }
+        let class = |groups: &[&[&str]]| groups.iter().position(|group| any(tokens, group));
+        let lower = text
+            .to_lowercase()
+            .replace([',', ';', '.', '!', '?', '\n'], " | ");
+        let parts: Vec<&str> = lower
+            .split(|c: char| !c.is_alphanumeric() && c != '|')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let noun = |word: &str| {
+            match word {
+                "helper" | "helpers" | "volunteer" | "volunteers" => "volunteer",
+                "employees" => "staff",
+                _ => word,
+            }
+            .to_owned()
+        };
+        let recipient = parts
+            .iter()
+            .position(|word| SHARING.contains(word))
+            .and_then(|start| {
+                let mut i = start + 1;
+                while i < parts.len() {
+                    let word = parts[i];
+                    i += 1;
+                    if !matches!(word, "with" | "to" | "for") {
+                        continue;
+                    }
+                    let mut rest = parts[i..]
+                        .iter()
+                        .copied()
+                        .filter(|w| !matches!(*w, "a" | "an" | "the" | "our" | "my" | "your"));
+                    let Some(first) = rest.next() else { break };
+                    // Ignore the entire purpose clause, including prepositions
+                    // such as "with" in "to comply with privacy rules".
+                    if PURPOSES.contains(&first) {
+                        while i < parts.len() && parts[i] != "|" {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    return Some(if QUALIFIERS.contains(&first) {
+                        let next = rest.next()?;
+                        (Some(first.to_owned()), noun(next))
+                    } else {
+                        (None, noun(first))
+                    });
+                }
+                None
+            });
+        let group = class(&[
             &[
                 "passenger",
                 "passengers",
                 "travellers",
                 "travelers",
-                "attendees",
-                "attendance",
-                "guests",
-                "members",
-                "participants",
-                "names",
-                "surnames",
-                "contacts",
-                "customers",
-                "personal",
-                "staff",
-                "employees",
-                "email",
-                "people",
+                "manifest",
             ],
-        )
+            &["employees", "staff", "employee"],
+            &["attendees", "attendance", "guests", "participants"],
+            &["customers", "clients"],
+            &["members"],
+        ]);
+        let fields: HashSet<_> = [
+            &["names", "surnames", "surname"][..],
+            &["email", "emails"],
+            &["phone", "telephone"],
+        ]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, aliases)| any(tokens, aliases).then_some(i))
+        .collect();
+        (group.is_some() || !fields.is_empty() || any(tokens, &["contacts", "personal", "people"]))
+            .then_some(Self {
+                group,
+                fields,
+                recipient,
+            })
+    }
+
+    fn compatible(&self, rule: &Self) -> bool {
+        self.group.zip(rule.group).is_none_or(|(a, b)| a == b)
+            && (rule.fields.is_empty() || self.fields.is_subset(&rule.fields))
+            && self
+                .recipient
+                .as_ref()
+                .zip(rule.recipient.as_ref())
+                .is_none_or(|(a, b)| {
+                    a.1 == b.1 && a.0.as_ref().zip(b.0.as_ref()).is_none_or(|(x, y)| x == y)
+                })
+    }
 }
 
 pub(crate) fn confirmation(text: &str) -> bool {
@@ -98,6 +184,8 @@ const RUNTIME: &[&str] = &[
     "version",
 ];
 
+const DEBUGGING: &[&str] = &["debug", "failing", "error", "crash", "fix", "exception"];
+
 #[derive(Clone, Copy)]
 enum Task {
     History,
@@ -116,10 +204,7 @@ impl Task {
             Self::History
         } else if runtime || any(tokens, &["deploy", "rollout", "release", "publish"]) {
             Self::Deployment
-        } else if any(
-            tokens,
-            &["debug", "failing", "error", "crash", "fix", "exception"],
-        ) {
+        } else if any(tokens, DEBUGGING) {
             Self::Debugging
         } else if any(tokens, &["review", "reviews", "audit", "security"]) {
             Self::Review
@@ -161,8 +246,10 @@ pub(crate) struct Intent {
     pub(crate) current: bool,
     pub(crate) comparing: bool,
     safety: bool,
+    disclosure: Option<Disclosure>,
     redaction_retry: bool,
     runtime: bool,
+    app_targets: HashSet<String>,
     now: OffsetDateTime,
 }
 
@@ -181,11 +268,15 @@ impl Intent {
                 "still",
             ],
         );
-        let dated = tokens.iter().any(|s| {
-            s.len() == 4
-                && s.parse::<u32>()
-                    .is_ok_and(|year| (1900..=2100).contains(&year))
-        });
+        let disclosure = Disclosure::parse(query, &tokens);
+        let years = tokens
+            .iter()
+            .filter(|s| {
+                s.len() == 4
+                    && s.parse::<u32>()
+                        .is_ok_and(|year| (1900..=2100).contains(&year))
+            })
+            .count();
         let comparison = any(
             &tokens,
             &[
@@ -199,6 +290,22 @@ impl Intent {
                 "changes",
             ],
         );
+        // Read the tense at the deployment verb. Ignore both introductory
+        // wording ("I was asked which") and follow-ups ("and when?").
+        let lower = query.to_lowercase();
+        let parts: Vec<_> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let deployment = parts
+            .iter()
+            .position(|word| matches!(*word, "deployed" | "installed" | "running"));
+        let clause = &parts[..deployment.unwrap_or(parts.len())];
+        let past = clause
+            .iter()
+            .rev()
+            .take_while(|word| !matches!(**word, "what" | "which" | "when" | "where" | "how"))
+            .any(|word| matches!(*word, "was" | "were"));
         let history = (!present || comparison)
             && (any(
                 &tokens,
@@ -210,11 +317,18 @@ impl Intent {
                     "history",
                     "historical",
                     "formerly",
-                    "was",
-                    "were",
                 ],
-            ) || (dated && any(&tokens, &["back", "did", "between", "before"])));
+            ) || past
+                || (comparison && years >= 2)
+                || (years > 0 && any(&tokens, &["back", "did", "between", "before"])));
+        // A fix can qualify the build being requested. A question about
+        // the cause of a build error still needs debugging evidence.
+        let asking_deployment = deployment.is_some()
+            && clause.iter().any(|word| matches!(*word, "what" | "which"))
+            && clause.iter().any(|word| matches!(*word, "is" | "are"))
+            && !any(&tokens, &["cause", "causes", "causing"]);
         let runtime = !history
+            && (asking_deployment || !any(&tokens, DEBUGGING))
             && any(&tokens, RUNTIME)
             && any(
                 &tokens,
@@ -235,7 +349,7 @@ impl Intent {
         let current = !history && (runtime || present);
         let comparing = history && comparison;
         let safety = any(&tokens, &["safe", "safely", "safety", "dangerous", "risk"]);
-        let terms = tokens
+        let terms: HashSet<_> = tokens
             .into_iter()
             .filter(|s| {
                 !crate::repository::FTS_STOPWORDS.contains(&s.as_str())
@@ -264,10 +378,35 @@ impl Intent {
                     )
             })
             .collect();
+        // An app qualifier is more specific than a shared product or site.
+        let mut app_targets = HashSet::new();
+        if runtime && any(&terms, &["app", "application"]) {
+            for (i, word) in parts.iter().enumerate() {
+                if !matches!(*word, "app" | "application") {
+                    continue;
+                }
+                // Both "iOS and Android app" and "iOS app and Android app".
+                let mut names = parts[..i].iter().rev().copied();
+                while let Some(name) = names.next() {
+                    if !terms.contains(name)
+                        || RUNTIME.contains(&name)
+                        || matches!(name, "desktop" | "mobile" | "app" | "application")
+                    {
+                        break;
+                    }
+                    app_targets.insert(name.to_owned());
+                    if !matches!(names.next(), Some("and" | "or")) {
+                        break;
+                    }
+                }
+            }
+        }
         Self {
             terms,
+            app_targets,
             comparing,
             safety,
+            disclosure,
             redaction_retry: false,
             task,
             current,
@@ -284,10 +423,17 @@ impl Intent {
         }
     }
 
+    /// Whether `content` is a disclosure rule this question can rely on.
+    pub(crate) fn has_rule(&self, content: &str) -> bool {
+        self.disclosure.as_ref().is_some_and(|query| {
+            Disclosure::parse(content, &words(content)).is_some_and(|rule| query.compatible(&rule))
+        })
+    }
+
     /// A narrow keyword retry for a paraphrase below the semantic threshold.
     /// Do not relax that threshold for the rest of the workspace.
     pub(crate) fn redaction_query(&self) -> Option<(String, Self)> {
-        if self.runtime || !register_redaction(&self.terms) {
+        if self.runtime || self.disclosure.is_none() {
             return None;
         }
         Some((
@@ -349,8 +495,15 @@ impl Intent {
                         && age >= time::Duration::hours(72))
             });
         }
+        if let Some(query) = &self.disclosure {
+            found.retain(
+                |(m, _)| match Disclosure::parse(&m.content, &words(&m.content)) {
+                    Some(rule) => query.compatible(&rule),
+                    None => !self.redaction_retry,
+                },
+            );
+        }
         if self.redaction_retry {
-            found.retain(|(m, _)| register_redaction(&words(&m.content)));
             // A broad paraphrase cannot distinguish competing policies.
             if found.len() > 1 {
                 found.clear();
@@ -364,13 +517,23 @@ impl Intent {
                 !RUNTIME.contains(&s.as_str())
                     && !matches!(
                         s.as_str(),
-                        "commit" | "production" | "sha" | "server" | "right" | "desktop" | "apps"
+                        "commit"
+                            | "production"
+                            | "sha"
+                            | "server"
+                            | "right"
+                            | "desktop"
+                            | "apps"
+                            | "app"
+                            | "application"
+                            | "asked"
                     )
             })
             .cloned()
             .collect();
         // Re-rank the whole candidate window before budgeting. An old direct
         // match must be able to beat recent partial matches on a history query.
+        let mut targets = std::collections::HashMap::new();
         let mut scores = std::collections::HashMap::new();
         let mut supported = HashSet::new();
         for (m, _) in found.iter() {
@@ -382,16 +545,30 @@ impl Intent {
                 supported.insert(m.id.clone());
             }
             text.extend(title);
+            // A short deployment observation may carry the requested year
+            // only in its provenance. Its edit date is not evidence of that year.
+            if self.comparing
+                && let Some(observed) = m
+                    .metadata
+                    .get("observed_at")
+                    .and_then(|v| v.as_str())
+                    .and_then(date)
+            {
+                text.insert(observed.year().to_string());
+            }
             text.extend(words(m.summary.as_deref().unwrap_or_default()));
             for tag in &m.tags {
                 text.extend(words(tag));
             }
-            let coverage = if self.runtime && !subject.is_empty() && subject.is_disjoint(&text) {
-                0
-            } else {
-                self.terms.intersection(&text).count()
-            };
-            scores.insert(m.id.clone(), coverage);
+            if self.runtime {
+                let hits = if self.app_targets.is_empty() {
+                    subject.intersection(&text).count()
+                } else {
+                    usize::from(!self.app_targets.is_disjoint(&text))
+                };
+                targets.insert(m.id.clone(), hits);
+            }
+            scores.insert(m.id.clone(), self.terms.intersection(&text).count());
         }
         if self.current {
             // A revision can omit the subject named in earlier evidence.
@@ -417,11 +594,26 @@ impl Intent {
                 if supported.contains(&m.id) {
                     supported.insert(winner.clone());
                 }
+                if self.runtime {
+                    targets.insert(winner.clone(), targets[winner].max(targets[&m.id]));
+                }
                 scores.insert(winner.clone(), scores[winner].max(scores[&m.id]));
                 false
             });
         }
-        let best = scores.values().copied().max().unwrap_or_default();
+        // Source authority only breaks ties after identifying the requested
+        // target. A generic "app version" match cannot name a platform.
+        if self.runtime && !subject.is_empty() {
+            let required = targets.values().copied().max().unwrap_or_default().max(1);
+            found.retain(|(m, _)| {
+                targets[&m.id] >= required || (self.app_targets.is_empty() && named.contains(&m.id))
+            });
+        }
+        let best = found
+            .iter()
+            .map(|(m, _)| scores[&m.id])
+            .max()
+            .unwrap_or_default();
         let threshold = self.terms.len().clamp(1, 3);
         found.retain(|(m, reason)| {
             let covered = scores[&m.id];

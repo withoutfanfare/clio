@@ -87,6 +87,12 @@ enum HousekeepingCommand {
         /// Send the exact pairs approved by the digest from a prior JSON preview.
         #[arg(long, requires = "review_limit")]
         approve_review: Option<String>,
+        /// Continue a partially completed review using its resume_review value.
+        #[arg(long, requires_all = ["approve_review", "resume_from"])]
+        resume_review: Option<String>,
+        /// Saved partial JSON containing the completed verdicts for this continuation.
+        #[arg(long, requires = "resume_review")]
+        resume_from: Option<PathBuf>,
         /// Limit paid review to these project namespaces. Repeat for each project.
         #[arg(long, requires = "review_limit")]
         review_namespace: Vec<String>,
@@ -1733,6 +1739,8 @@ fn cmd_housekeeping(
         inventory,
         review_limit,
         approve_review,
+        resume_review,
+        resume_from,
         review_namespace,
         terra,
     } = command else { unreachable!() };
@@ -1740,11 +1748,24 @@ fn cmd_housekeeping(
     let cadence: Cadence = serde_json::from_value(cadence.into())?;
     let mut report = housekeeping::preview(Path::new(path), cadence, inventory.as_ref())?;
     if let Some(limit) = review_limit {
-        if approve_review.is_none() && !json {
-            return Err("Use --json to review the exact excerpts privately before sending.".into());
+        if !json {
+            return Err("Use --json to keep the selected excerpts and any partial results.".into());
         }
+        let partial = resume_from.as_deref().map(|path| -> Result<housekeeping::Report, Box<dyn std::error::Error>> {
+            const MAX_BYTES: u64 = 16 * 1024 * 1024;
+            if !path.symlink_metadata()?.is_file() {
+                return Err("Choose a regular partial report file.".into());
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err("Partial report exceeds 16 MiB.".into());
+            }
+            Ok(serde_json::from_slice(&bytes)?)
+        }).transpose()?;
         let config = settings::load(&resolve_db_path(None)?)?.capture;
-        housekeeping::advise(&mut report, &config, &review_namespace, limit, terra, approve_review.as_deref())?;
+        housekeeping::advise(&mut report, &config, &review_namespace, limit, terra,
+            approve_review.as_deref(), resume_review.as_deref().zip(partial.as_ref()))?;
     }
     if json {
         serde_json::to_writer(io::stdout().lock(), &report)?;
@@ -1771,6 +1792,9 @@ fn cmd_housekeeping(
                 println!("  {}", review_text(&advice));
             }
         }
+    }
+    if report.resume_review.is_some() {
+        return Err("Model review incomplete. Keep the partial report and use its --resume-review continuation.".into());
     }
     Ok(())
 }

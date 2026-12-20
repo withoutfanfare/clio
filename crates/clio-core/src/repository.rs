@@ -977,7 +977,7 @@ fn sanitise_fts_query_any(raw: &str) -> String {
 }
 
 /// The quoted terms an any-term query matches on.
-fn any_terms(raw: &str) -> Vec<String> {
+pub(crate) fn any_terms(raw: &str) -> Vec<String> {
     const MAX_TERMS: usize = 12;
 
     let mut seen = std::collections::HashSet::new();

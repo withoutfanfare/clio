@@ -630,6 +630,9 @@ pub struct ResumeSection {
 /// The assembled resume brief.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeBrief {
+    /// Opaque reference for rating the numbered suggestions after delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_delivery: Vec<ResumeDelivery>,
     pub namespace: String,
@@ -674,14 +677,22 @@ fn delivery_event(
         actor: Some("resume".into()),
         event_type: crate::events::EVENT_SURFACED.into(),
         reason: Some(delivery.reason.clone()),
-        metadata: serde_json::json!({"memory_updated_at": delivery.memory_updated_at}),
+        metadata: serde_json::json!({"memory_updated_at": delivery.memory_updated_at, "importance": memory.importance}),
         ..Default::default()
     })
+}
+
+fn feedback_ref(deliveries: &[ResumeDelivery], generated_at: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if deliveries.is_empty() { return None; }
+    let encoded = serde_json::to_vec(&(generated_at, deliveries)).ok()?;
+    Some(format!("{:x}", Sha256::digest(encoded))[..24].to_owned())
 }
 
 /// Acknowledge only injected IDs from a deferred brief. Atomic and retry-safe.
 pub fn acknowledge_resume(conn: &Connection, brief: &ResumeBrief, ids: &[String]) -> Result<()> {
     let mut events = Vec::new();
+    let receipt = feedback_ref(&brief.pending_delivery, &brief.generated_at);
     for id in ids {
         let Some(shown) = brief
             .sections
@@ -718,6 +729,13 @@ pub fn acknowledge_resume(conn: &Connection, brief: &ResumeBrief, ids: &[String]
                 Err(error) => return Err(error),
             };
             event.actor = Some("resume:ack".into());
+            if let Some(reference) = receipt.as_ref().filter(|r| Some(*r) == brief.feedback_ref.as_ref()) {
+                if let Some(position) = brief.sections.iter().flat_map(|s| &s.items)
+                    .position(|item| &item.memory_id == id) {
+                    event.metadata["feedback_ref"] = reference.as_str().into();
+                    event.metadata["position"] = (position + 1).into();
+                }
+            }
             event.metadata["size_bytes"] = automatic_cost(shown).into();
             event.metadata["attention_updated_at"] =
                 serde_json::json!(delivery.attention_updated_at);
@@ -729,9 +747,40 @@ pub fn acknowledge_resume(conn: &Connection, brief: &ResumeBrief, ids: &[String]
     }
     let tx = conn.unchecked_transaction()?;
     for event in events {
-        crate::events::record_event(&tx, &event)?;
+        if crate::events::record_event(&tx, &event)?.is_none() {
+            record_repeated_reference(&tx, &event)?;
+        }
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// A restarted session may show a critical rule under a new number.
+fn record_repeated_reference(conn: &Connection, event: &crate::events::EventInput) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let (Some(reference), Some(position)) = (
+        event.metadata["feedback_ref"].as_str(), event.metadata["position"].as_u64(),
+    ) else { return Ok(()) };
+    let original: Option<String> = conn.query_row(
+        "SELECT id FROM memory_events WHERE idempotency_key=?1 AND actor='resume:ack'
+           AND event_type='surfaced' AND memory_id=?2 AND session_id=?3 AND namespace=?4
+           AND json_extract(metadata_json,'$.memory_updated_at')=?5
+           AND json_extract(metadata_json,'$.feedback_ref') IS NOT ?6",
+        rusqlite::params![event.idempotency_key, event.memory_id, event.session_id, event.namespace,
+            event.metadata["memory_updated_at"].as_str(), reference], |r| r.get(0)
+    ).optional()?;
+    if let Some(id) = original {
+        crate::events::record_event(conn, &crate::events::EventInput {
+            idempotency_key: Some(format!("reference:{reference}:{position}")),
+            memory_id: event.memory_id.clone(),
+            session_id: event.session_id.clone(),
+            namespace: event.namespace.clone(),
+            actor: Some("resume:reference".into()),
+            event_type: crate::events::EVENT_SUGGESTION_REFERENCE.into(),
+            metadata: serde_json::json!({"delivery_id":id,"feedback_ref":reference,"position":position}),
+            ..Default::default()
+        })?;
+    }
     Ok(())
 }
 
@@ -866,7 +915,9 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
     let mut needs_attention = Vec::new();
     for entry in eligible {
         if !record && reminder_cooling(conn, &entry.item, &now)? {
-            cooling.insert(entry.item.memory_id);
+            if entry.item.due_at.is_some() || entry.item.remind_at.is_some() {
+                cooling.insert(entry.item.memory_id);
+            }
             continue;
         }
         if ignored_too_long(conn, &entry.item)? {
@@ -875,6 +926,10 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
         let Some(memory) = eligible_memory(conn, &entry.item.memory_id, &now)? else {
             continue;
         };
+        if !record && !matches!(entry.reason.as_str(), "overdue" | "reminder_due")
+            && crate::quality::muted(conn, &memory.id)? {
+            continue;
+        }
         let reason = human_reason(&entry.item, entry.reason.as_str());
         needs_attention.push(resume_item_from_memory(&memory, &entry.item.status, reason));
         surfaced.push((entry.item, entry.reason.as_str().to_string()));
@@ -913,7 +968,9 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
             }
         }
         if !record && reminder_cooling(conn, &item, &now)? {
-            cooling.insert(item.memory_id);
+            if item.due_at.is_some() || item.remind_at.is_some() {
+                cooling.insert(item.memory_id);
+            }
             continue;
         }
         if ignored_too_long(conn, &item)? {
@@ -922,6 +979,9 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
         let Some(memory) = eligible_memory(conn, &item.memory_id, &now)? else {
             continue;
         };
+        if !record && crate::quality::muted(conn, &memory.id)? {
+            continue;
+        }
         waiting.push(resume_item_from_memory(
             &memory,
             &item.status,
@@ -991,7 +1051,7 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
         },
         "recent decision in this project",
         // Retried automatic starts must not repeat acknowledged decisions.
-        // Constraints above deliberately return on a session restart.
+        // Critical constraints can return on a session restart.
         request.session_id.as_deref().filter(|_| has_query || !record),
         None,
         intent.as_ref(),
@@ -1028,17 +1088,58 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
                 )
             };
             let found = lookup(query, request.query_embedding.as_ref(), intent.as_ref())?;
+            // A note that only mentions the register must not stop the
+            // retry from finding the rule itself.
             match intent
                 .as_ref()
-                .filter(|_| found.is_empty())
+                .filter(|i| !found.iter().any(|k| i.has_rule(&k.content)))
                 .and_then(|i| i.redaction_query())
             {
-                Some((retry, context)) => lookup(&retry, None, Some(&context))?,
+                Some((retry, context)) => {
+                    let mut rules = lookup(&retry, None, Some(&context))?;
+                    let seen: std::collections::HashSet<_> =
+                        rules.iter().map(|r| r.memory_id.clone()).collect();
+                    rules.extend(found.into_iter().filter(|k| !seen.contains(&k.memory_id)));
+                    rules
+                }
                 None => found,
             }
         }
         None => Vec::new(),
     };
+
+    if !record && namespace != "global" && has_query {
+        // The project search cannot see a global rule. Match the prompt
+        // against global constraints separately from unsolicited background.
+        let direct = resume_recall(
+            conn,
+            RecallQuery {
+                match_any_term: true,
+                ..resume_query(Some("global"), Some("constraint"), request.query.as_deref(), 2, &request.scoring)
+            },
+            "matches a global constraint",
+            suppression_scope,
+            None,
+            intent.as_ref(),
+        )?;
+        for item in direct {
+            if !constraints.iter().any(|c| c.memory_id == item.memory_id) {
+                constraints.push(item.clone());
+            }
+            knowledge.push(item);
+        }
+    }
+
+    // A single incidental word must not revive a dated reminder. A
+    // named ticket or multiple matching task terms are direct requests.
+    if let Some(query) = request.query.as_deref().filter(|_| !cooling.is_empty()) {
+        let ids: Vec<_> = knowledge.iter().filter(|i| cooling.contains(&i.memory_id))
+            .map(|i| i.memory_id.as_str()).collect();
+        let scope = resume_query(Some(&namespace), None, Some(query), KNOWLEDGE_SLOTS, &request.scoring);
+        for (id, (hits, named)) in repository::term_evidence(conn, &scope, &repository::any_terms(query), &ids)? {
+            if named || hits >= 2 { cooling.remove(&id); }
+        }
+    }
 
     // Work done lives in the project and issue-pack logs, which the session-start
     // hook already shows, so the brief carries no receipts (17 Nov 2026: 0% used).
@@ -1132,6 +1233,7 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
 
     let total_items: u32 = sections.iter().map(|s| s.items.len() as u32).sum();
     Ok(ResumeBrief {
+        feedback_ref: feedback_ref(&pending_delivery, &now),
         pending_delivery,
         namespace,
         sections,
@@ -1166,6 +1268,20 @@ fn automatic_sections(
         spent = spent.saturating_add(row.get::<_, Option<usize>>(1)?.unwrap_or_default());
     }
     let quiet = request.query.as_deref().is_some_and(crate::prompt::confirmation);
+    // A critical constraint new to this session is not startup backlog.
+    let mut critical = std::collections::HashSet::new();
+    for (_, items) in &ordered {
+        for item in items.iter().filter(|i| i.kind == "constraint") {
+            let important: bool = conn.query_row(
+                "SELECT importance >= 5 FROM memories WHERE id = ?1",
+                [&item.memory_id],
+                |r| r.get(0),
+            )?;
+            if important {
+                critical.insert(item.memory_id.clone());
+            }
+        }
+    }
     for (_, items) in &mut ordered {
         // Once the session has context, do not dribble the rest of the
         // startup backlog into unrelated prompts. A changed safeguard that
@@ -1173,7 +1289,8 @@ fn automatic_sections(
         items.retain(|item| {
             !cooling.contains(&item.memory_id) && (urgent.contains(item.memory_id.as_str()) || (!quiet && (
                 !has_query || shown.is_empty() || task_matches.contains(&item.memory_id)
-                || (item.kind == "constraint" && shown.contains(&item.memory_id)))))
+                || (item.kind == "constraint"
+                    && (shown.contains(&item.memory_id) || critical.contains(&item.memory_id))))))
         });
     }
     let cap = request.max_items.min(if has_query { 3 } else { 5 }).max(1);
@@ -1271,13 +1388,12 @@ fn reminder_cooling(
     item: &crate::attention::AttentionItem,
     now: &str,
 ) -> Result<bool> {
-    if item.due_at.is_none() && item.remind_at.is_none() {
-        return Ok(false);
-    }
+    // An unchanged undated follow-up needs no more than one reminder
+    // per day either. Both revisions must still match the delivery.
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM memory_events
          WHERE memory_id=?1 AND event_type='surfaced' AND actor='resume:ack'
-         AND reason IN ('overdue','reminder_due','waiting','project_session')
+         AND reason IN ('overdue','reminder_due','waiting','project_session','dormant')
          AND julianday(created_at)>julianday(?2)-1
          AND julianday(created_at)>=julianday(?3)
          AND (julianday(?4)>julianday(?2) OR ?4 IS NULL OR julianday(created_at)>=julianday(?4))
@@ -1516,8 +1632,18 @@ fn resume_eligible(
                 "SELECT EXISTS(SELECT 1 FROM memory_events WHERE memory_id = ?1 AND session_id = ?2 AND event_type = 'surfaced' AND actor = 'resume:ack' AND created_at >= ?3 AND json_extract(metadata_json, '$.memory_updated_at') = ?3)",
                 rusqlite::params![m.id, scope, m.updated_at], |r| r.get::<_, bool>(0))? { continue; }
         }
-        // Repeated background can take a break. Task matches, important
-        // constraints, warnings and explicitly useful items always remain eligible.
+        // Only pause unsolicited background. A direct question, an edit,
+        // a critical rule or an explicit useful verdict still reaches the agent.
+        if intent.is_some() && !knowledge && m.importance < 5 && !m.useful
+            && m.knowledge_state.warning().is_none() && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_events
+                 WHERE memory_id=?1 AND namespace=?2 AND event_type='surfaced' AND actor='resume:ack'
+                   AND reason IN ('Recent decisions','Active constraints')
+                   AND json_extract(metadata_json,'$.memory_updated_at')=?3
+                   AND julianday(created_at) BETWEEN julianday('now')-1 AND julianday('now'))",
+                rusqlite::params![m.id, m.namespace, m.updated_at], |r| r.get::<_,bool>(0))? {
+            continue;
+        }
         if !knowledge && m.importance < 4 && !m.useful && m.knowledge_state.warning().is_none()
             && conn.query_row(
                 "SELECT COUNT(DISTINCT session_id) >= 3 FROM memory_events
@@ -2492,7 +2618,7 @@ mod tests {
         let ns = "project:resume";
         let m = make_memory(&conn, ns, "constraint", "Keep storage safe");
         conn.execute(
-            "UPDATE memories SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            "UPDATE memories SET importance=5, updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
             [&m.id],
         )
         .unwrap();

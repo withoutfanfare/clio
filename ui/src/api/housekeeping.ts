@@ -62,6 +62,10 @@ export interface QualityWeek extends QualityCounts {
   start: string;
   partial: boolean;
   unhelpful: number;
+  agent_rated?: number | null;
+  agent_useful?: number | null;
+  background_shown?: number | null;
+  background_repeats?: number | null;
 }
 
 export interface QualityReport extends QualityCounts {
@@ -71,6 +75,7 @@ export interface QualityReport extends QualityCounts {
   working_memory: boolean;
   cap: number;
   unhelpful?: number;
+  rated_deliveries?: Record<Rating, number> | null;
   weeks?: QualityWeek[];
   overdue: number;
   conflicts: number;

@@ -79,10 +79,17 @@ mockIPC(async (command, a = {}) => {
                 start: new Date(monday.getTime() - (8 - i) * 7 * 86400000).toISOString().slice(0, 10),
                 partial: i === 8, sessions: 0, shown: 0, repeats: 0, measured: 0, estimated_tokens: 0,
                 useful: 0, unhelpful: 0, stale: 0, wrong: 0,
+                agent_rated: 0, agent_useful: 0, background_shown: 0, background_repeats: 0,
             }));
             if (!a.namespace || a.namespace === 'project:demo') {
-                Object.assign(weeks[6], { sessions: 4, shown: 10, repeats: 2, useful: 2, wrong: 1 });
-                Object.assign(weeks[7], { sessions: 5, shown: 14, repeats: 1, useful: 3, stale: 1, measured: 10, estimated_tokens: 1260 });
+                Object.assign(weeks[6], {
+                    sessions: 4, shown: 10, repeats: 2, useful: 2, wrong: 1,
+                    agent_rated: 2, agent_useful: 1, background_shown: 4, background_repeats: 1,
+                });
+                Object.assign(weeks[7], {
+                    sessions: 5, shown: 14, repeats: 1, useful: 3, stale: 1, measured: 10, estimated_tokens: 1260,
+                    agent_rated: 3, agent_useful: 3, background_shown: 5, background_repeats: 0,
+                });
             }
             const rated = verdict => recent.filter(item => item.verdict === verdict).length;
             Object.assign(weeks[8], {
@@ -94,6 +101,9 @@ mockIPC(async (command, a = {}) => {
                 namespace: a.namespace, generated_at: now(), days: 30, cap: 50, working_memory: true,
                 sessions: total('sessions'), shown: total('shown'), repeats: total('repeats'), measured: total('measured'),
                 estimated_tokens: total('estimated_tokens'), weeks,
+                rated_deliveries: {
+                    useful: total('useful'), unhelpful: total('unhelpful'), wrong: total('wrong'), stale: total('stale'),
+                },
                 useful: count('useful') + weeks[6].useful + weeks[7].useful,
                 unhelpful: count('unhelpful'),
                 wrong: count('wrong') + weeks[6].wrong, stale: count('stale') + weeks[7].stale,

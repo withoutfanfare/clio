@@ -37,6 +37,10 @@ python3 -B scripts/bench/quality-eval.py --clio target/debug/clio \
   --baseline "$work/baseline.json" --output "$work/candidate.json"
 ```
 
+The renderer includes numbered feedback instructions when a deferred brief
+supplies a receipt. Their characters count towards context cost. The benchmark
+never sends ratings. Rerun both binaries after changing the renderer.
+
 Each run creates an isolated synthetic database with embeddings and capture
 disabled. The 250 cases include 215 answerable questions and 35 where
 Clio should stay quiet. The 50 held-out cases use different project names

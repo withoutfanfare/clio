@@ -80,6 +80,34 @@ fn subject(row: &Record) -> Option<Subject<'_>> {
         words.remove(word.trim_start_matches('#'));
     }
     let outcome = completed || closed || reversal;
+    // A defect can be the direct object of its own fix. Do not waive
+    // the mixed-outcome guard for a separate symptom elsewhere in the note.
+    if completed && problem {
+        let mut terms = text.split_whitespace().peekable();
+        let mut named = false;
+        let mut unresolved = false;
+        while let Some(word) = terms.next() {
+            match word.trim_matches(|c: char| !c.is_alphanumeric()) {
+                "regression" | "error" | "bug" | "failure" => {
+                    if !word.ends_with(['.', ';', '!', ','])
+                        && matches!(
+                            terms.peek().map(|s| s.trim_end_matches(['.', '!'])),
+                            Some("fixed" | "corrected" | "resolved" | "repaired")
+                        )
+                    {
+                        named = true;
+                    } else {
+                        unresolved = true;
+                    }
+                }
+                "broken" | "missing" | "crashes" | "incorrectly" | "leaks" => unresolved = true,
+                _ => {}
+            }
+        }
+        if named && !unresolved {
+            problem = false;
+        }
+    }
     // Do not infer a fix from a separate sentence or from a report that
     // still describes a failure in another component.
     if outcome && (tentative || problem) {
@@ -197,7 +225,10 @@ fn matches<'a>(group: &[&'a Record], disputed: &HashSet<&str>) -> Vec<(&'a Recor
 
 // Only the exact structured citation can associate a summary with a finding.
 // The summary can contain unrelated sensitive material, so omit its prose.
-fn summaries(conn: &Connection, now: &str) -> Result<HashMap<String, (Record, HashSet<String>)>> {
+pub(super) fn summaries(
+    conn: &Connection,
+    now: &str,
+) -> Result<HashMap<String, (Record, HashSet<String>)>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT m.namespace,m.id,m.updated_at,m.importance,
                 CASE WHEN json_valid(m.metadata_json) THEN json_extract(m.metadata_json,'$.citations') END
@@ -236,17 +267,16 @@ fn summaries(conn: &Connection, now: &str) -> Result<HashMap<String, (Record, Ha
 }
 
 pub(super) fn scan(
-    conn: &Connection,
+    summaries: &HashMap<String, (Record, HashSet<String>)>,
     groups: &BTreeMap<&str, Vec<&Record>>,
     report: &mut Report,
-) -> Result<()> {
+) {
     let disputed = report
         .findings
         .iter()
         .filter(|f| f.category == "contradiction")
         .flat_map(|f| f.records.iter().map(|r| r.id.as_str()))
         .collect();
-    let summaries = summaries(conn, &report.generated_at)?;
     let mut additions = Vec::new();
     let mut changed = HashSet::new();
     for (ns, group) in groups {
@@ -289,5 +319,4 @@ pub(super) fn scan(
         true
     });
     report.findings.extend(additions);
-    Ok(())
 }

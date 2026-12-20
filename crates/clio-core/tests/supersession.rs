@@ -261,3 +261,20 @@ fn uncertain_or_ineligible_evidence_never_confirms_a_fix() {
     .unwrap();
     assert!(suggestions(&path, Cadence::Weekly).is_empty());
 }
+
+#[test]
+fn a_named_regression_can_be_the_subject_of_its_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.db");
+    let db = db::open(&path).unwrap();
+    insert(&db, "old", "#42 invoice export regression", 1);
+    insert(
+        &db,
+        "mixed",
+        "#42 invoice export regression fixed. Another error remains",
+        2,
+    );
+    assert!(suggestions(&path, Cadence::Weekly).is_empty());
+    insert(&db, "new", "#42 invoice export regression fixed", 3);
+    assert_eq!(suggestions(&path, Cadence::Weekly).len(), 1);
+}

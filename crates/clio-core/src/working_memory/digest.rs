@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 const TOPICS: usize = 5;
 const SOURCES: usize = 5;
+const MAX_TAG_MEMBERS: usize = 32;
 
 /// A preview contains references only. Even a shared tag can name a customer.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -49,7 +50,7 @@ fn sources(conn: &Connection, namespace: &str, ids: &[String]) -> Result<Vec<Mem
         ));
     }
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT m.id FROM json_each(?1) i JOIN memories m ON m.id=i.value
+        "SELECT DISTINCT m.id FROM json_each(?1) i CROSS JOIN memories m ON m.id=i.value
          WHERE m.namespace=?2 AND m.kind NOT IN ('receipt','preference','constraint','task')
            AND coalesce(m.source,'') != ?3
            AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday('now'))
@@ -94,38 +95,118 @@ fn sources(conn: &Connection, namespace: &str, ids: &[String]) -> Result<Vec<Mem
     Ok(rows)
 }
 
+fn topic_tag(tag: &str, namespace: &str, kind: &str) -> bool {
+    tag.len() >= 3
+        && tag != &namespace[8..]
+        && tag != kind
+        && !matches!(tag, "project" | "codex" | "claude" | "session" | "memory")
+}
+
 /// Prefer direct links to a single anchor over shared tags. Do not infer a
 /// connection between two records from a chain of automatic suggestions.
 pub fn groups(conn: &Connection, namespace: &str, long_term_ids: &[String]) -> Result<Vec<Group>> {
     crate::db::read_snapshot(conn, || {
-        let rows = sources(conn, namespace, long_term_ids)?;
-        let mut by_tag = BTreeMap::<&str, Vec<usize>>::new();
-        let mut index = HashMap::new();
-        for (i, m) in rows.iter().enumerate() {
-            index.insert(m.id.as_str(), i);
-            for tag in &m.tags {
-                if tag.len() >= 3
-                    && tag != &namespace[8..]
-                    && tag != &m.kind
-                    && !matches!(
-                        tag.as_str(),
-                        "project" | "codex" | "claude" | "session" | "memory"
-                    )
-                {
-                    by_tag.entry(tag).or_default().push(i);
-                }
+        if !namespace.starts_with("project:") || namespace[8..].trim().is_empty() {
+            return Err(ClioError::Validation(
+                "Choose a project for the digest.".into(),
+            ));
+        }
+        let input = serde_json::to_string(long_term_ids)?;
+        let mut tags = HashMap::<String, HashSet<String>>::new();
+        let mut stmt = conn.prepare(
+            "SELECT m.id,m.kind,m.tags_text FROM json_each(?1) i CROSS JOIN memories m
+             ON m.id=i.value WHERE m.namespace=?2",
+        )?;
+        let mut records = stmt.query(rusqlite::params![input, namespace])?;
+        while let Some(row) = records.next()? {
+            let id: String = row.get(0)?;
+            let kind: String = row.get(1)?;
+            for tag in row
+                .get::<_, String>(2)?
+                .split_whitespace()
+                .filter(|tag| topic_tag(tag, namespace, &kind))
+            {
+                tags.entry(tag.into()).or_default().insert(id.clone());
             }
         }
-        let mut links = BTreeMap::<usize, Vec<usize>>::new();
+        let mut candidates = BTreeMap::<&str, Vec<&str>>::new();
+        for (tag, ids) in tags.iter().filter(|(_, ids)| ids.len() >= 2) {
+            for id in ids {
+                candidates.entry(id).or_default().push(tag);
+            }
+        }
+        let requested: HashSet<_> = long_term_ids.iter().map(String::as_str).collect();
         let mut stmt = conn.prepare(
             "SELECT l.from_memory_id,l.to_memory_id FROM json_each(?1) i
-             JOIN memory_links l ON l.from_memory_id=i.value
+             CROSS JOIN memory_links l ON l.from_memory_id=i.value
              WHERE l.relationship IN ('relates_to','auto:relates_to')",
         )?;
-        let mut edges = stmt.query([serde_json::to_string(long_term_ids)?])?;
+        let mut edges = stmt.query([input])?;
+        let mut pairs = Vec::new();
         while let Some(edge) = edges.next()? {
             let a = edge.get::<_, String>(0)?;
             let b = edge.get::<_, String>(1)?;
+            if a != b && requested.contains(b.as_str()) {
+                pairs.push((a, b));
+            }
+        }
+        // An explicit link stays eligible even if its tag is too broad.
+        let linked: HashSet<_> = pairs
+            .iter()
+            .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+            .collect();
+        for id in &linked {
+            candidates.entry(id).or_default();
+        }
+
+        // Count only eligible members. Once a tag exceeds the limit, skip
+        // further body reads for that tag unless another group needs them.
+        let mut by_tag = BTreeMap::<&str, Vec<String>>::new();
+        let mut rows = Vec::new();
+        let ids: Vec<_> = candidates.keys().copied().collect();
+        for page in ids.chunks(250) {
+            let page: Vec<String> = page
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    linked.contains(id)
+                        || candidates[id].iter().any(|tag| {
+                            by_tag
+                                .get(tag)
+                                .is_none_or(|members| members.len() <= MAX_TAG_MEMBERS)
+                        })
+                })
+                .map(str::to_owned)
+                .collect();
+            if page.is_empty() {
+                continue;
+            }
+            for row in sources(conn, namespace, &page)? {
+                let mut needed = linked.contains(row.id.as_str());
+                for &tag in &candidates[row.id.as_str()] {
+                    let members = by_tag.entry(tag).or_default();
+                    if members.len() <= MAX_TAG_MEMBERS {
+                        members.push(row.id.clone());
+                        needed = true;
+                    }
+                }
+                if needed {
+                    rows.push((row.id, row.updated_at, row.importance));
+                }
+            }
+        }
+        rows.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let index: HashMap<_, _> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _, _))| (id.as_str(), i))
+            .collect();
+        let mut links = BTreeMap::<usize, Vec<usize>>::new();
+        for (a, b) in pairs {
             if let (Some(&i), Some(&j)) = (index.get(a.as_str()), index.get(b.as_str())) {
                 links.entry(i).or_default().push(j);
                 links.entry(j).or_default().push(i);
@@ -137,8 +218,8 @@ pub fn groups(conn: &Connection, namespace: &str, long_term_ids: &[String]) -> R
         let candidates = links.into_iter().map(|(i, v)| (Some(i), v)).chain(
             by_tag
                 .into_values()
-                .filter(|v| v.len() <= 32)
-                .map(|v| (None, v)),
+                .filter(|v| v.len() <= MAX_TAG_MEMBERS)
+                .map(|v| (None, v.iter().map(|id| index[id.as_str()]).collect())),
         );
         for (anchor, mut peers) in candidates {
             if anchor.is_some_and(|i| used.contains(&i)) {
@@ -166,8 +247,8 @@ pub fn groups(conn: &Connection, namespace: &str, long_term_ids: &[String]) -> R
             };
             result.push(Group {
                 topic: format!("{label} {}", result.len() + 1),
-                members: group.iter().map(|&i| rows[i].id.clone()).collect(),
-                revisions: group.iter().map(|&i| rows[i].updated_at.clone()).collect(),
+                members: group.iter().map(|&i| rows[i].0.clone()).collect(),
+                revisions: group.iter().map(|&i| rows[i].1.clone()).collect(),
             });
             if result.len() == TOPICS {
                 break;
@@ -373,6 +454,58 @@ mod tests {
             .unwrap();
         }
         (conn, ids)
+    }
+
+    #[test]
+    fn unrelated_records_do_not_need_their_bodies_for_grouping() {
+        // Only the projection needed for the shortlist exists. A body read
+        // would fail because there is deliberately no content column.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE memories(id,namespace,kind,tags_text);
+            CREATE TABLE memory_links(from_memory_id,to_memory_id,relationship);
+            INSERT INTO memories VALUES ('a','project:sample','fact','orchard'),
+                                        ('b','project:sample','fact','grove');",
+        )
+        .unwrap();
+        assert!(
+            groups(&db, PROJECT, &["a".into(), "b".into()])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn broad_tags_stop_loading_bodies_but_keep_links_and_selective_tags() {
+        let (db, ids) = sample(510);
+        db.execute("UPDATE memories SET tags_text='operations'", [])
+            .unwrap();
+        // Parsing source-505 would fail. By its page the only shared
+        // tag is already over the limit, so no full read is necessary.
+        db.execute_batch("UPDATE memories SET metadata_json='invalid' WHERE id='source-505';
+             UPDATE memories SET tags_text='operations payroll' WHERE id IN ('source-506','source-507');
+             INSERT INTO memory_links(from_memory_id,to_memory_id,relationship,created_at)
+             VALUES ('source-508','source-509','relates_to','2020-01-01');").unwrap();
+        let selected = groups(&db, PROJECT, &ids).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].members, ["source-508", "source-509"]);
+        assert_eq!(selected[1].members, ["source-506", "source-507"]);
+    }
+
+    #[test]
+    fn tag_limit_counts_eligible_sources_only() {
+        let (db, ids) = sample(33);
+        db.execute("UPDATE memories SET tags_text='operations'", [])
+            .unwrap();
+        assert!(groups(&db, PROJECT, &ids).unwrap().is_empty());
+        db.execute(
+            "UPDATE memories SET content='private information' WHERE id='source-00'",
+            [],
+        )
+        .unwrap();
+        let selected = groups(&db, PROJECT, &ids).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].members[0], "source-01");
     }
 
     #[test]

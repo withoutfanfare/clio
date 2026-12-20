@@ -18,7 +18,11 @@ struct Reply {
 
 fn label(reply: &str) -> Option<&'static str> {
     let verdict: Reply = serde_json::from_str(reply).ok()?;
-    match verdict.verdict.as_str() {
+    verdict_label(&verdict.verdict)
+}
+
+fn verdict_label(verdict: &str) -> Option<&'static str> {
+    match verdict {
         "equivalent" => Some("The excerpts appear equivalent."),
         "distinct" => Some("These may be distinct. Keep both for review."),
         "conflict" => Some("Possible conflict. Check scope and dates."),
@@ -59,6 +63,7 @@ pub fn advise(
     limit: u16,
     escalate: bool,
     approval: Option<&str>,
+    resume: Option<(&str, &Report)>,
 ) -> Result<()> {
     let provider = &config.base_url;
     let mut config = config.clone();
@@ -68,7 +73,7 @@ pub fn advise(
         limit,
         escalate,
         provider,
-        approval,
+        (approval, resume),
         |model, data| {
             config.model = model.into();
             crate::capture::review_pair(PROMPT, data, &config).ok()
@@ -82,7 +87,7 @@ fn review(
     limit: u16,
     escalate: bool,
     provider: &str,
-    approval: Option<&str>,
+    authorisation: (Option<&str>, Option<(&str, &Report)>),
     mut ask: impl FnMut(&str, &str) -> Option<String>,
 ) -> Result<()> {
     if !(1..=100).contains(&limit) {
@@ -100,7 +105,13 @@ fn review(
             "Choose project namespaces for historical review.".into(),
         ));
     }
-    let mut reviewed = 0;
+    let (approval, resume) = authorisation;
+    if resume.is_some() && approval.is_none() {
+        return Err(ClioError::Validation(
+            "Resuming requires approval of the original selection.".into(),
+        ));
+    }
+    report.resume_review = None;
     // Give each check a chance to contribute before taking more duplicate pairs.
     let mut seen = std::collections::HashMap::new();
     let mut order = Vec::new();
@@ -158,20 +169,103 @@ fn review(
             "Review selection or provider changed. Preview again. Nothing sent.".into(),
         ));
     }
-    for (index, _, data) in selected {
+    // The continuation is a one-based pair number within this approved batch,
+    // tagged with the batch digest so another batch's position is refused.
+    // If only Terra failed, preserve the first opinion and resume at Terra.
+    let position = match resume {
+        None => "1",
+        Some((value, _)) => value
+            .rsplit_once('@')
+            .filter(|(_, batch)| *batch == digest)
+            .map(|(position, _)| position)
+            .ok_or_else(|| {
+                ClioError::Validation(
+                    "This continuation belongs to a different review. Nothing sent.".into(),
+                )
+            })?,
+    };
+    let terra = position.ends_with(":terra");
+    let start = position
+        .strip_suffix(":terra")
+        .unwrap_or(position)
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=selected.len()).contains(n) && (!terra || escalate))
+        .ok_or_else(|| {
+            ClioError::Validation("Invalid review continuation. Nothing sent.".into())
+        })?;
+    if let Some((cursor, partial)) = resume {
+        let invalid = || {
+            ClioError::Conflict("Partial verdicts do not match this review. Nothing sent.".into())
+        };
+        if partial.cadence != report.cadence || partial.resume_review.as_deref() != Some(cursor) {
+            return Err(invalid());
+        }
+        // Restore only recognised labels from the approved prefix. Never
+        // replace current evidence or pass saved report content to a provider.
+        for (n, (index, _, _)) in selected.iter().enumerate() {
+            let prior = partial.findings.get(*index).ok_or_else(invalid)?;
+            let current = &mut report.findings[*index];
+            if current.namespace != prior.namespace
+                || current.category != prior.category
+                || current.records != prior.records
+            {
+                return Err(invalid());
+            }
+            let finished = n + 1 < start;
+            let escalating = terra && n + 1 == start;
+            let ok = match prior.advice.as_deref().and_then(|a| a.split_once(" • ")) {
+                Some(("gpt-4.1-mini", UNCERTAIN)) => escalating || (finished && !escalate),
+                Some((model, text)) => {
+                    finished
+                        && (model == "gpt-4.1-mini" || (model == "gpt-5.6-terra" && escalate))
+                        && [
+                            "equivalent",
+                            "distinct",
+                            "conflict",
+                            "possible_replacement",
+                            "possible_completion",
+                            "uncertain",
+                        ]
+                        .iter()
+                        .any(|v| verdict_label(v) == Some(text))
+                }
+                None => prior.advice.is_none() && !finished && !escalating,
+            };
+            if !ok {
+                return Err(invalid());
+            }
+            current.advice.clone_from(&prior.advice);
+        }
+    }
+    for (n, (index, _, data)) in selected.into_iter().enumerate().skip(start - 1) {
         let f = &mut report.findings[index];
         let mut model = "gpt-4.1-mini";
-        let mut verdict = ask(model, &data).and_then(|s| label(&s));
+        let mut verdict = if terra && n + 1 == start {
+            Some(UNCERTAIN)
+        } else {
+            ask(model, &data).and_then(|s| label(&s))
+        };
         if escalate && verdict == Some(UNCERTAIN) {
+            f.advice = Some(format!("{model} • {UNCERTAIN}"));
             model = "gpt-5.6-terra";
             verdict = ask(model, &data).and_then(|s| label(&s));
         }
         let Some(text) = verdict else {
-            report.warnings.push(format!("Model review stopped after {reviewed} pairs. Provider unavailable or response invalid. Local evidence is unchanged."));
+            let next = format!(
+                "{}{}@{digest}",
+                n + 1,
+                if model == "gpt-5.6-terra" {
+                    ":terra"
+                } else {
+                    ""
+                }
+            );
+            report.warnings.push(format!("Incomplete model review. Keep this report and retry the approved command with --resume-review {next} --resume-from <partial.json> to keep completed verdicts."));
+            report.resume_review = Some(next);
             break;
         };
         f.advice = Some(format!("{model} • {text}"));
-        reviewed += 1;
     }
     Ok(())
 }
@@ -233,6 +327,7 @@ mod tests {
             scanned: 2,
             namespaces: 1,
             warnings: vec![],
+            resume_review: None,
             findings: vec![],
         };
         for value in [
@@ -277,7 +372,7 @@ mod tests {
             10,
             true,
             "example",
-            None,
+            (None, None),
             |_, _| panic!("attempted a provider call"),
         )
         .unwrap();
@@ -299,6 +394,7 @@ mod tests {
             scanned: 10,
             namespaces: 3,
             warnings: vec![],
+            resume_review: None,
             findings: vec![
                 pair("project:x", "unselected"),
                 pair("project:a", "password hidden"),
@@ -309,9 +405,15 @@ mod tests {
         };
         let mut models = vec![];
         let scopes = ["project:a".into(), "project:b".into()];
-        review(&mut report, &scopes, 2, true, "example", None, |_, _| {
-            panic!("unapproved")
-        })
+        review(
+            &mut report,
+            &scopes,
+            2,
+            true,
+            "example",
+            (None, None),
+            |_, _| panic!("unapproved"),
+        )
         .unwrap();
         let hash = report.warnings.pop().unwrap();
         let approval = hash.split_whitespace().last();
@@ -329,7 +431,7 @@ mod tests {
                 2,
                 true,
                 "other",
-                approval,
+                (approval, None),
                 |_, _| panic!("changed provider")
             )
             .is_err()
@@ -341,7 +443,7 @@ mod tests {
                 2,
                 false,
                 "example",
-                approval,
+                (approval, None),
                 |_, _| panic!("changed escalation")
             )
             .is_err()
@@ -354,7 +456,7 @@ mod tests {
                 2,
                 true,
                 "example",
-                approval,
+                (approval, None),
                 |_, _| panic!("changed pair")
             )
             .is_err()
@@ -366,7 +468,7 @@ mod tests {
             2,
             true,
             "example",
-            approval,
+            (approval, None),
             |model, data| {
                 assert!(data.contains("initial") || data.contains("second"));
                 models.push(model.to_string());
@@ -391,6 +493,78 @@ mod tests {
             2
         );
         assert!(report.findings.iter().all(|f| f.proposal == "original"));
+        let mut calls = 0;
+        review(
+            &mut report,
+            &scopes,
+            2,
+            true,
+            "example",
+            (approval, None),
+            |_, _| {
+                calls += 1;
+                match calls {
+                    1 => Some(r#"{"verdict":"equivalent"}"#.into()),
+                    2 => Some(r#"{"verdict":"uncertain"}"#.into()),
+                    _ => None,
+                }
+            },
+        )
+        .unwrap();
+        let next = report.resume_review.clone().unwrap();
+        assert_eq!(next, format!("2:terra@{}", approval.unwrap()));
+        let mut saved: Report =
+            serde_json::from_slice(&serde_json::to_vec(&report).unwrap()).unwrap();
+        // The CLI reconstructs a fresh preview on each invocation.
+        for f in &mut report.findings {
+            f.advice = None;
+        }
+        // Another batch's continuation is refused before any call.
+        assert!(
+            review(
+                &mut report,
+                &scopes,
+                2,
+                true,
+                "example",
+                (approval, Some(("2:terra@other", &saved))),
+                |_, _| panic!("wrong batch")
+            )
+            .is_err()
+        );
+        let first = saved.findings[2].advice.take();
+        assert!(
+            review(
+                &mut report,
+                &scopes,
+                2,
+                true,
+                "example",
+                (approval, Some((&next, &saved))),
+                |_, _| panic!("missing paid verdict")
+            )
+            .is_err()
+        );
+        saved.findings[2].advice = first.clone();
+        let mut retry = Vec::new();
+        review(
+            &mut report,
+            &scopes,
+            2,
+            true,
+            "example",
+            (approval, Some((next.as_str(), &saved))),
+            |model, data| {
+                assert!(data.contains("second"));
+                retry.push(model.to_owned());
+                Some(r#"{"verdict":"distinct"}"#.into())
+            },
+        )
+        .unwrap();
+        assert_eq!(retry, ["gpt-5.6-terra"]);
+        assert_eq!(report.findings[2].advice, first);
+        assert!(first.unwrap().contains("equivalent"));
+        assert_eq!(report.resume_review, None);
         report.cadence = super::super::Cadence::Weekly;
         assert!(
             review(
@@ -399,7 +573,7 @@ mod tests {
                 2,
                 true,
                 "example",
-                None,
+                (None, None),
                 |_, _| panic!("scheduled model call")
             )
             .is_err()

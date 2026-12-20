@@ -58,7 +58,7 @@ struct Record {
     questioned: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Evidence {
     // Old previews did not retain privacy metadata. Keep them local.
     #[serde(default)]
@@ -76,6 +76,8 @@ pub struct Evidence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
     pub category: String,
+    #[serde(skip)]
+    explicit_contradiction: bool,
     pub namespace: String,
     pub records: Vec<Evidence>,
     pub reason: String,
@@ -92,6 +94,8 @@ pub struct Report {
     pub namespaces: usize,
     pub warnings: Vec<String>,
     pub findings: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_review: Option<String>,
 }
 
 pub(crate) fn sensitive(value: &str) -> bool {
@@ -108,8 +112,6 @@ pub(crate) fn sensitive(value: &str) -> bool {
         "credential",
         "x-api-key",
         "api-key",
-        "akia",
-        "asia",
         "xoxb-",
         "passwd",
         "mysql_pwd",
@@ -136,6 +138,9 @@ pub(crate) fn sensitive(value: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+        || lower.as_bytes().windows(20).any(|w| {
+            matches!(&w[..4], b"akia" | b"asia") && w[4..].iter().all(u8::is_ascii_alphanumeric)
+        })
         || lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
             word == "pin" || word.strip_prefix("pin").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
         })
@@ -212,6 +217,7 @@ impl Finding {
             .collect();
         Self {
             category: category.into(),
+            explicit_contradiction: false,
             namespace: rows[0].namespace.clone(),
             records,
             reason,
@@ -255,66 +261,113 @@ fn scan(conn: &Connection, cadence: Cadence, inventory: Option<&Inventory>) -> R
         FROM memories m LEFT JOIN attention_items a ON a.memory_id=m.id
         WHERE m.archived_at IS NULL AND (m.valid_until IS NULL OR julianday(m.valid_until)>julianday(?1))
         AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday(?1))
-        AND coalesce(m.source,'') != ?2 {}
-        ORDER BY m.namespace,m.updated_at DESC,m.id",
+        AND coalesce(m.source,'') != ?2 AND m.namespace=?3 {}
+        ORDER BY m.updated_at DESC,m.id",
         crate::knowledge::FEEDBACK_FOR_REVISION,crate::knowledge::CURRENT_SQL))?;
-    let rows = stmt
-        .query_map(
-            [
-                generated_at.as_str(),
-                crate::consolidate::CONSOLIDATED_SOURCE,
-            ],
-            |r| {
-                Ok(Record {
-                    id: r.get(0)?,
-                    namespace: r.get(1)?,
-                    kind: r.get(2)?,
-                    title: r.get(3)?,
-                    content: r.get(4)?,
-                    updated_at: r.get(5)?,
-                    importance: r.get(6)?,
-                    open: r.get(7)?,
-                    source: r.get(8)?,
-                    private: r.get(9)?,
-                    questioned: r.get(11)?,
-                    skip_supersession: r.get::<_, bool>(9)?
-                        || r.get::<_, bool>(10)?
-                        || r.get::<_, bool>(11)?,
-                })
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut groups: BTreeMap<&str, Vec<&Record>> = BTreeMap::new();
-    for row in &rows {
-        groups.entry(&row.namespace).or_default().push(row);
-    }
-    let mut warnings = Vec::new();
-    let mut report = Report {
-        generated_at,
+    let make_report = || Report {
+        generated_at: generated_at.clone(),
         cadence,
-        scanned: rows.len(),
-        namespaces: groups.len(),
-        findings: similarity::scan(
-            conn,
-            &rows,
-            matches!(cadence, Cadence::Historical | Cadence::Quarterly),
-            &mut warnings,
-        )?,
-        warnings,
+        scanned: 0,
+        namespaces: 0,
+        findings: vec![],
+        resume_review: None,
+        warnings: vec![],
     };
+    let mut report = make_report();
     let now = time::OffsetDateTime::now_utc();
     let tasks = attention(conn)?;
-    for group in groups.values() {
-        follow_ups(group, &tasks, now, &mut report);
+    let summaries = supersession::summaries(conn, &generated_at)?;
+    let stale = if cadence == Cadence::Weekly {
+        HashSet::new()
+    } else {
+        stale_workflows(conn)?
+    };
+    // Reserve space for explicit links even in the last workspace. Keep
+    // only a bounded sample of inferred pairs until every link is known.
+    let mut remaining = similarity::MAX_CONFLICTS;
+    let mut inferred = Vec::new();
+    let mut omitted = false;
+    // Limit SQLite sorting as well as Rust body and vector storage to one
+    // workspace. Every namespace still shares the same read transaction.
+    let mut ns = conn.prepare(
+        "SELECT DISTINCT namespace FROM memories WHERE archived_at IS NULL ORDER BY namespace",
+    )?;
+    for namespace in ns.query_map([], |row| row.get::<_, String>(0))? {
+        let namespace = namespace?;
+        let batch = stmt
+            .query_map(
+                [
+                    generated_at.as_str(),
+                    crate::consolidate::CONSOLIDATED_SOURCE,
+                    namespace.as_str(),
+                ],
+                |r| {
+                    Ok(Record {
+                        id: r.get(0)?,
+                        namespace: r.get(1)?,
+                        kind: r.get(2)?,
+                        title: r.get(3)?,
+                        content: r.get(4)?,
+                        updated_at: r.get(5)?,
+                        importance: r.get(6)?,
+                        open: r.get(7)?,
+                        source: r.get(8)?,
+                        private: r.get(9)?,
+                        questioned: r.get(11)?,
+                        skip_supersession: r.get::<_, bool>(9)?
+                            || r.get::<_, bool>(10)?
+                            || r.get::<_, bool>(11)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if batch.is_empty() {
+            continue;
+        }
+        let mut part = make_report();
+        let group: Vec<_> = batch.iter().collect();
+        part.findings = similarity::scan(
+            conn,
+            &batch,
+            matches!(cadence, Cadence::Historical | Cadence::Quarterly),
+            &mut part.warnings,
+        )?;
+        follow_ups(&group, &tasks, now, &mut part);
+        let groups = BTreeMap::from([(namespace.as_str(), group)]);
+        if cadence != Cadence::Weekly {
+            repositories(&groups, inventory, now, &mut part);
+            workflows(&stale, &groups, &mut part);
+        }
+        supersession::scan(&summaries, &groups, &mut part);
+        if cadence != Cadence::Weekly {
+            revalidation(&groups, now, &mut part);
+        }
+        report.scanned += batch.len();
+        report.namespaces += 1;
+        for f in part.findings {
+            if f.category != "contradiction" {
+                report.findings.push(f);
+            } else if f.explicit_contradiction && remaining > 0 {
+                remaining -= 1;
+                report.findings.push(f);
+            } else if inferred.len() < remaining {
+                inferred.push(f);
+            } else {
+                omitted = true;
+            }
+        }
+        for warning in part.warnings {
+            if !report.warnings.contains(&warning) {
+                report.warnings.push(warning);
+            }
+        }
     }
-    if cadence != Cadence::Weekly {
-        repositories(&groups, inventory, now, &mut report);
-        workflows(conn, &groups, &mut report)?;
+    if (omitted || inferred.len() > remaining)
+        && !report.warnings.contains(&similarity::limit_warning())
+    {
+        report.warnings.push(similarity::limit_warning());
     }
-    supersession::scan(conn, &groups, &mut report)?;
-    if cadence != Cadence::Weekly {
-        revalidation(&groups, now, &mut report);
-    }
+    report.findings.extend(inferred.into_iter().take(remaining));
     report.findings.sort_by(|a, b| {
         (&a.category, &a.namespace, &a.records[0].id).cmp(&(
             &b.category,
@@ -579,6 +632,9 @@ fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
             " unresolved ",
             " incomplete ",
             " hasn t ",
+            " haven t ",
+            " didn t ",
+            " weren t ",
             " isn t ",
             " wasn t ",
             " still needs ",
@@ -609,6 +665,14 @@ fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
 }
 
 #[test]
+fn withhold_key_identifiers_but_not_place_names() {
+    assert!(!sensitive("Asia Pacific support hours"));
+    for prefix in ["ASIA", "AKIA"] {
+        assert!(sensitive(&format!("Key={prefix}0000000000000000")));
+    }
+}
+
+#[test]
 fn disputed_evidence_cannot_corroborate_completion() {
     let mut r = Record {
         content: "Copper invoice reconciliation verified".into(),
@@ -617,6 +681,8 @@ fn disputed_evidence_cannot_corroborate_completion() {
     assert_eq!(signals(&[&r], &["verified"]).records.len(), 1);
     r.content = "Has copper invoice reconciliation shipped?".into();
     assert!(signals(&[&r], &["shipped"]).records.is_empty());
+    r.content = "We haven't deployed copper invoice reconciliation".into();
+    assert!(signals(&[&r], &["deployed"]).records.is_empty());
     r.content = "Copper invoice reconciliation verified".into();
     r.questioned = true;
     assert!(signals(&[&r], &["verified"]).records.is_empty());
@@ -704,19 +770,18 @@ fn follow_ups(
     }
 }
 
-fn workflows(
-    conn: &Connection,
-    groups: &BTreeMap<&str, Vec<&Record>>,
-    report: &mut Report,
-) -> Result<()> {
+fn stale_workflows(conn: &Connection) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT DISTINCT m.id FROM memory_events e JOIN memories m ON m.id=e.memory_id
         WHERE e.event_type='feedback' AND e.reason='stale' AND {}",
         crate::knowledge::FEEDBACK_FOR_REVISION
     ))?;
-    let stale: HashSet<String> = stmt
+    Ok(stmt
         .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn workflows(stale: &HashSet<String>, groups: &BTreeMap<&str, Vec<&Record>>, report: &mut Report) {
     for group in groups.values() {
         let replacements = signals(
             group,
@@ -774,5 +839,4 @@ fn workflows(
                 "Check the current procedure against the source. Link a confirmed replacement and keep historical decisions accessible."));
         }
     }
-    Ok(())
 }

@@ -310,6 +310,8 @@ fn weekly_ratings_distinguish_relevance_from_accuracy_and_allow_rating_a_new_del
         (total.shown, total.unhelpful, total.wrong, total.useful),
         (2, 2, 1, 1)
     );
+    let rated = total.rated_deliveries.as_ref().unwrap();
+    assert_eq!((rated.useful, rated.unhelpful, rated.wrong), (1, 1, 0));
     let week = total.weeks.last().unwrap();
     assert_eq!(
         (week.shown, week.unhelpful, week.wrong, week.useful),
@@ -320,13 +322,25 @@ fn weekly_ratings_distinguish_relevance_from_accuracy_and_allow_rating_a_new_del
 }
 
 #[test]
-fn exact_receipts_credit_late_reviews_and_global_conflicts_include_both_projects() {
+fn current_conflicts_count_once_in_each_affected_project() {
     let db = db::open_in_memory().unwrap();
     let a = store(&db, A, "Apple");
     let b = store(&db, B, "Pear");
     link(&db, &a, &b, "contradicts");
-    assert_eq!(quality::report(&db, None, true).unwrap().conflicts, 1);
-    assert_eq!(quality::report(&db, Some(A), true).unwrap().conflicts, 0);
+    let conflicts = |scope| quality::report(&db, scope, true).unwrap().conflicts;
+    assert_eq!(conflicts(None), 1);
+    assert_eq!(conflicts(Some(A)), 1);
+    assert_eq!(conflicts(Some(B)), 1);
+    assert_eq!(conflicts(Some("project:unrelated")), 0);
+    link(&db, &store(&db, B, "Replacement"), &b, "supersedes");
+    assert_eq!(conflicts(Some(A)), 0);
+    assert_eq!(conflicts(Some(B)), 0);
+    assert_eq!(conflicts(None), 0);
+}
+
+#[test]
+fn exact_receipts_credit_late_reviews() {
+    let db = db::open_in_memory().unwrap();
     let m = store(&db, A, "Quince");
     deliver(&db, &m, "earlier");
     db.execute(
@@ -345,4 +359,108 @@ fn exact_receipts_credit_late_reviews_and_global_conflicts_include_both_projects
             if verdict == "useful" { (1, 0) } else { (0, 1) }
         );
     }
+}
+
+#[test]
+fn only_actual_deliveries_allow_agent_ratings_and_retries_do_not_change_knowledge() {
+    let db = db::open_in_memory().unwrap();
+    let m = store(&db, A, "Quince");
+    let pending = brief(&db, &m, "agent-one");
+    let receipt = pending.feedback_ref.as_deref().unwrap();
+    let rate = |a: &[u8], b: &[u8]| quality::rate_suggestions(&db, receipt, a, b);
+    assert!(rate(&[1], &[]).is_err());
+    assembly::acknowledge_resume(&db, &pending, std::slice::from_ref(&m.id)).unwrap();
+    assert!(rate(&[1], &[1]).is_err());
+    assert!(rate(&[1], &[2]).is_err());
+    assert!(rate(&[], &[]).is_err());
+    assert_eq!(rate(&[1], &[]).unwrap(), 1);
+    assert_eq!(rate(&[1], &[]).unwrap(), 0);
+    assert!(rate(&[], &[1]).is_err());
+    let report = quality::report(&db, Some(A), true).unwrap();
+    assert_eq!(report.weeks.last().unwrap().agent_useful, Some(1));
+    assert_eq!(report.recent[0].verdict, None);
+    // A desktop verdict wins the delivery but keeps the agent's rating in its totals.
+    let delivery = report.recent[0].delivery_id.clone().unwrap();
+    quality::feedback_for_delivery(&db, &m.id, &m.updated_at, "unhelpful", Some(&delivery))
+        .unwrap();
+    let week = quality::report(&db, Some(A), true)
+        .unwrap()
+        .weeks
+        .pop()
+        .unwrap();
+    assert_eq!((week.unhelpful, week.useful), (1, 0));
+    assert_eq!((week.agent_rated, week.agent_useful), (Some(1), Some(1)));
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM memory_events WHERE event_type='feedback'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute(
+        "UPDATE memory_events SET created_at=datetime('now','-8 days') WHERE actor='resume:ack'",
+        [],
+    )
+    .unwrap();
+    assert!(rate(&[1], &[]).is_err());
+}
+
+#[test]
+fn muted_routine_followups_stay_quiet_but_due_items_are_still_delivered() {
+    for due in [false, true] {
+        let db = db::open_in_memory().unwrap();
+        let m = store(&db, A, "Quince");
+        attention::create_attention(
+            &db,
+            &attention::AttentionInput {
+                memory_id: m.id.clone(),
+                waiting_on: Some("review".into()),
+                trigger: Some(attention::TRIGGER_PROJECT_SESSION.into()),
+                due_at: due.then(|| "2020-01-01T00:00:00Z".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        quality::feedback(&db, &m.id, &m.updated_at, "mute").unwrap();
+        assert_eq!(brief(&db, &m, "muted").total_items, u32::from(due));
+    }
+}
+
+#[test]
+fn routine_reminders_pause_until_edited_but_a_direct_match_still_works() {
+    let db = db::open_in_memory().unwrap();
+    let m = store(&db, A, "Quince");
+    attention::create_attention(
+        &db,
+        &attention::AttentionInput {
+            memory_id: m.id.clone(),
+            trigger: Some(attention::TRIGGER_PROJECT_SESSION.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let start = |id: &str| {
+        assembly::build_resume_brief_unrecorded(
+            &db,
+            &ResumeRequest {
+                namespace: Some(A.into()),
+                session_id: Some(id.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let first = start("one");
+    assert_eq!(start("two").total_items, 1);
+    assembly::acknowledge_resume(&db, &first, std::slice::from_ref(&m.id)).unwrap();
+    assert_eq!(start("two").total_items, 0);
+    assert_eq!(brief(&db, &m, "two").total_items, 1);
+    db.execute(
+        "UPDATE attention_items SET updated_at=datetime('now','-1 hour') WHERE memory_id=?1",
+        [&m.id],
+    )
+    .unwrap();
+    assert_eq!(start("three").total_items, 1);
 }

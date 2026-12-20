@@ -115,8 +115,11 @@ case "${1:-}" in
     mkdir -p "$state_dir" || problems+=("cannot create recovery alert directory")
     # Keep the lock on the shell's open descriptor through sampling,
     # notification and state publication. macOS has no flock command.
-    exec 9>>"$CLIO_STATE_FILE.lock" || exit 1
-    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || exit 1
+    if ! { exec 9>>"$CLIO_STATE_FILE.lock"; } ||
+       ! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'; then
+      notify "Clio $subject on $(hostname -s) could not lock its alert state. Check the state directory." || true
+      exit 1
+    fi
     export CLIO_DB_PATH CLIO_SPOOL
     if [[ "$1" == "--check-spool" ]]; then
       if ! faults="$(python3 "$(dirname "$0")/clio-recovery.py" "$1")"; then

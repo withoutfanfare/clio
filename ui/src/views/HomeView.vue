@@ -157,7 +157,9 @@ watch(
     <p class="collection-scope">{{ store.collection === "archive" ? "Archived memories" : "Active memories" }} · {{ store.selectedNamespace || "All namespaces" }}</p>
     <div class="river-header">
       <div class="river-info">
-        <span class="river-count">
+        <span v-if="store.loading" class="river-count">Loading memories…</span>
+        <span v-else-if="store.error && !store.total" class="river-count">Memory count unavailable</span>
+        <span v-else class="river-count">
           {{ store.loadedCount }} of {{ store.total }} {{ store.total === 1 ? "memory" : "memories" }} loaded
         </span>
         <div class="ns-switcher">
@@ -340,7 +342,7 @@ watch(
       </div>
     </Transition>
 
-    <div v-if="store.loading" class="river-loading">
+    <div v-if="store.loading && !store.pinnedItems.length" class="river-loading">
       <SSpinner size="md" />
     </div>
 

@@ -312,10 +312,11 @@ def run(cli_binary, mcp_binary):
                   and approved["importance"] == 4, "Approval must use edited suggestions")
             check(cli("show", approved["id"])["content"] == "Review content 0",
                   "Approved memory must be readable through CLI")
-            stale = mcp.request("tools/call", {"name": "memory_inbox", "arguments": {
-                "action": "reject_checked", "review_id": review_ids[1],
-                "revision": legacy[0]["proposal_revision"]}})
-            check(stale.get("isError"), "A mismatched rejection must fail")
+            for action in ("reject_checked", "reject"):
+                stale = mcp.request("tools/call", {"name": "memory_inbox", "arguments": {
+                    "action": action, "review_id": review_ids[1],
+                    "revision": legacy[0]["proposal_revision"]}})
+                check(stale.get("isError"), "A mismatched rejection must fail")
             rejected = mcp.tool("memory_inbox", action="reject_checked", review_id=review_ids[1],
                                 revision=legacy[1]["proposal_revision"])
             check(rejected["status"] == "rejected", "Rejection must be confirmed")
@@ -425,6 +426,11 @@ def run(cli_binary, mcp_binary):
                   "Only acknowledged suggestions in this workspace may appear, once per delivery")
             passed_check("CLI deferred delivery and retry count once in the desktop quality report")
 
+            check(hook.get("feedback_ref") and preview.get("feedback_ref"), "Deferred briefs have receipts")
+            for expected in (1, 0):
+                check(mcp.tool("memory_rate_suggestions", receipt=preview["feedback_ref"], unhelpful=[1])
+                      == {"recorded": expected}, "Agent rating is retry-safe")
+            check(quality()["weeks"][-1]["agent_rated"] == 1, "Agent rating reached the dashboard")
             revision = report["recent"][0]["updated_at"]
             for verdict, count in (("mute", 0), ("unmute", 1), ("unhelpful", 1), ("wrong", 0), ("useful", 1)):
                 check(mcp.tool("memory_quality_feedback", memory_id=memory, updated_at=revision,
@@ -436,8 +442,11 @@ def run(cli_binary, mcp_binary):
             check(len(weeks) == 9 and weeks[-1]["partial"] and not weeks[-2]["partial"]
                   and sum(w["shown"] for w in weeks) == sum(w["useful"] for w in weeks) == 1
                   and sum(w["wrong"] + w["unhelpful"] + w["stale"] for w in weeks) == 0
-                  and memory not in json.dumps(weeks) and updated["unhelpful"] == 1,
-                  "Weekly trend attributes a revised verdict once without exposing records")
+                  and memory not in json.dumps(weeks) and updated["unhelpful"] == 2
+                  and updated["rated_deliveries"] == {"useful": 1, "wrong": 0, "stale": 0, "unhelpful": 0}
+                  and sum(w["agent_rated"] for w in weeks) == 1
+                  and sum(w["agent_useful"] for w in weeks) == 0,
+                  "Desktop corrections win overall without erasing the agent's independent verdict")
             passed_check("nine UTC delivery weeks with corrected ratings through MCP")
             check(updated["recent"][0]["verdict"] == "useful", "Latest desktop verdict is visible")
             passed_check("desktop mute, unmute and revised feedback govern automatic CLI recall")
