@@ -541,6 +541,15 @@ CREATE INDEX idx_memory_events_memory ON memory_events(memory_id, created_at);
 
 ### Event rules
 
+- `recall_missed` records a session's explicit report that a needed revision
+  was absent. It stores no query and has no effect on ranking.
+- `commitment_review` records a decision about a versioned task and its
+  proposed evidence. A partial decision preserves the original task and
+  stores the approved remaining wording. A full resolution uses the normal
+  attention transition and evidence link in the same transaction.
+- `lesson_approved` authorises one exact revision of a separately worded
+  process in `topic:shared-lessons`. A normal edit cannot authorise a revision.
+
 - Core validates `attention_opened`, `surfaced`, `acknowledged`, `acted`, `snoozed`, `dismissed`, `resolved`, `cancelled`, `external_attached`, `resolution_candidate`, `feedback`, `suggestion_rating`, `suggestion_reference` and `suggestion_preference`.
 - A `suggestion_preference` event records `mute` or `unmute`. The latest preference for the memory ID applies across edits.
 - Acknowledged `surfaced` events use actor `resume:ack`. New receipts carry `size_bytes` and `attention_updated_at` in metadata. Multiple reasons for the same delivery share one cost.

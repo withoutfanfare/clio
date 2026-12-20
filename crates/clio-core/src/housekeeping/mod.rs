@@ -527,7 +527,7 @@ fn attention(conn: &Connection) -> Result<HashMap<String, Task>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn terms(text: &str) -> HashSet<String> {
+pub(crate) fn terms(text: &str) -> HashSet<String> {
     text.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
         .map(str::to_lowercase)
         .filter(|s| {

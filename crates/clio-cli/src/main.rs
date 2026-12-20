@@ -104,6 +104,30 @@ enum HousekeepingCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Project handover with current evidence and proposed commitment reviews.
+    Continuity {
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Start of the handover (RFC3339). Defaults to the previous session.
+        #[arg(long)]
+        since: Option<String>,
+        /// Exclude this session when choosing the default start.
+        #[arg(long)]
+        session: Option<String>,
+        /// Include the dated history and standing of a changing fact.
+        #[arg(long)]
+        fact_key: Option<String>,
+        /// Add Git and project log evidence on this computer.
+        #[arg(long)]
+        here: bool,
+    },
+    /// Apply a reviewed decision supplied as JSON on stdin.
+    ReviewCommitment,
+    /// Preview independent reusable guidance from stdin, or approve its exact digest.
+    Lesson {
+        #[arg(long)]
+        approve: Option<String>,
+    },
     /// Report and inspect work observations (never acceptance authority).
     Work {
         #[command(subcommand)]
@@ -133,7 +157,7 @@ enum Command {
     /// Soft-archive a memory.
     Archive(ArchiveArgs),
 
-    /// Mark whether a memory helped: useful, wrong or stale.
+    /// Mark whether a memory helped: useful, wrong, stale or missed (requires a session).
     Feedback(FeedbackArgs),
 
     /// Restore an archived memory.
@@ -469,7 +493,7 @@ struct FeedbackArgs {
     /// Memory ID.
     id: String,
 
-    /// useful, wrong or stale.
+    /// useful, wrong, stale or missed (requires a session).
     verdict: String,
 
     /// Session the verdict belongs to; one verdict per memory and session.
@@ -1427,6 +1451,20 @@ fn run_with_routing(cli: Cli, raw_args: &[OsString]) -> Result<(), Box<dyn std::
             "work acceptance and recommendations require --local and an explicit --db-path".into(),
         );
     }
+    if let Command::Continuity { here: true, .. } = &cli.command {
+        // Resolve working-tree evidence on the client, even when the inner
+        // report runs over SSH. No local file contents cross the bridge.
+        let output = process::Command::new(std::env::current_exe()?)
+            .args(raw_args.iter().filter(|v| *v != "--here"))
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).to_string().into());
+        }
+        let mut report: clio_core::continuity::Report = serde_json::from_slice(&output.stdout)?;
+        clio_core::continuity::local_evidence(&std::env::current_dir()?, &mut report)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     if !cli.local && cli.db_path.is_none() && command_uses_shared_storage(&cli.command) {
         let local_db = resolve_db_path(None)?;
         let local_settings = settings::load(&local_db)?;
@@ -1485,6 +1523,53 @@ fn command_uses_shared_storage(command: &Command) -> bool {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Command::Continuity {
+            namespace,
+            since,
+            session,
+            fact_key,
+            ..
+        } => {
+            let path = resolve_db_path(cli.db_path.as_deref())?;
+            let scope = resolve_command_namespace(
+                namespace.as_deref(),
+                settings::load(&path)?.context.auto_detect,
+            );
+            let conn = db::open(&path)?;
+            let report = clio_core::continuity::report(
+                &conn,
+                &scope,
+                since.as_deref(),
+                session.as_deref(),
+                fact_key.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Command::ReviewCommitment => {
+            let conn = open_db(cli.db_path.as_deref())?;
+            let mut input = Vec::new();
+            io::stdin().take(8193).read_to_end(&mut input)?;
+            if input.len() > 8192 {
+                return Err("Review decision too long.".into());
+            }
+            let decision = serde_json::from_slice(&input)?;
+            println!("{}", clio_core::continuity::decide(&conn, &decision)?);
+            Ok(())
+        }
+        Command::Lesson { approve } => {
+            let conn = open_db(cli.db_path.as_deref())?;
+            let mut text = String::new();
+            io::stdin().take(4097).read_to_string(&mut text)?;
+            if text.len() > 4096 {
+                return Err("Lesson too long.".into());
+            }
+            println!(
+                "{}",
+                clio_core::continuity::publish_lesson(&conn, &text, approve.as_deref())?
+            );
+            Ok(())
+        }
         Command::Work { command } => cmd_work(cli.db_path.as_deref(), command),
         Command::Init(args) => cmd_init(cli.db_path.as_deref(), args),
         Command::Context => cmd_context(cli.json),
@@ -3162,7 +3247,8 @@ fn cmd_checkpoint(
     };
 
     if args.prepare || args.prepared {
-        let result = clio_core::checkpoint::agent_checkpoint(&conn, &request, &text, args.prepare, &s)?;
+        let result =
+            clio_core::checkpoint::agent_checkpoint(&conn, &request, &text, args.prepare, &s)?;
         println!("{}", serde_json::to_string(&result)?);
         return Ok(());
     }

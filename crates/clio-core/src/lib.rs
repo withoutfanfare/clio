@@ -9,6 +9,7 @@ pub mod cleanup;
 pub mod config;
 pub mod consolidate;
 pub mod context;
+pub mod continuity;
 pub mod daemon;
 pub mod db;
 pub mod deduplication;

@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from datetime import datetime, timezone
 import selectors
 import sqlite3
 import subprocess
@@ -401,6 +402,60 @@ def run(cli_binary, mcp_binary):
                       "Automatic briefs must warn before using questionable information")
             passed_check("CLI feedback appears in MCP and both resume briefs")
 
+            project = "project:parcel"
+            task = cli("remember", "--namespace", project, "--kind", "task", "--content",
+                       "Deploy parcel gateway to staging and check the manifest")["id"]
+            mcp.tool("memory_action", action="add", memory_id=task, namespace=project, trigger="project-session")
+            key = "staging.gateway"
+            proof = cli("remember", "--namespace", project, "--kind", "fact", "--source", "monitor",
+                        "--source-ref", "staging-test", "--title", "Parcel gateway",
+                        "--content", "Parcel gateway deployed to staging",
+                        "--metadata", json.dumps({"fact_key": key, "evidence": "runtime",
+                                                  "observed_at": datetime.now(timezone.utc).isoformat()}))
+            view = mcp.tool("memory_continuity", namespace=project, fact_key=key)
+            brief = cli("continuity", "--namespace", project, "--fact-key", key)
+            check(view["facts"] == brief["facts"] and view["facts"]["current"] == proof["id"]
+                  and brief["reviews"] == view["reviews"] and len(view["reviews"]) == 1,
+                  "Both adapters must show the same evidence and commitment")
+            review = view["reviews"][0]
+            choice = {k: review[k] for k in ("memory_id", "evidence_id", "revision", "remaining")}
+            choice.update(action="partial", namespace=project)
+            check(mcp.tool("memory_review_commitment", **choice) is True
+                  and cli("review-commitment", stdin=json.dumps(choice)) is False,
+                  "Lost review responses must be safe to retry across adapters")
+            after = cli("continuity", "--namespace", project)
+            check(not after["reviews"] and after["open"][0]["detail"] == "check the manifest"
+                  and cli("show", task)["content"].startswith("Deploy"),
+                  "A partial decision must preserve the record and only prompt for remaining work")
+            passed_check("project handover, fact history and reviewed partial completion across CLI and MCP")
+
+            (directory / ".clio-namespace").write_text(project)
+            (directory / ".support").mkdir()
+            (directory / ".support/Log.md").write_text(
+                "- 2026-11-02 decision: inspect the packing list\n- 2026-11-03 password private\n")
+            subprocess.run(["git", "init", "-q", "-b", "review"], cwd=directory, env=env,
+                           timeout=TIMEOUT, check=True)
+            local = cli("continuity", "--namespace", project, "--here")
+            check(any(item["kind"] == "Working tree" for item in local["changes"])
+                  and "packing list" in json.dumps(local) and "password private" not in json.dumps(local)
+                  and "packing list" not in json.dumps(mcp.tool("memory_continuity", namespace=project)),
+                  "Only the local CLI reads safe checkout and project log entries")
+            passed_check("local Git and project log stay on this computer")
+
+            step = ["checkpoint", "-", "--source", "contract", "--session-id", "prepared-test",
+                    "--cursor", "19", "--namespace", project]
+            plan = cli(*step, "--prepare", stdin="Synthetic Parcel decision")
+            check(plan["namespace"] == project and "Synthetic Parcel decision" in plan["prompt"],
+                  "Subscription input must be scoped")
+            payload = [{"namespace": "global", "kind": "decision", "title": "Manifest",
+                        "content": "Use paper manifests for offline packing."}]
+            receipt = cli(*step, "--prepared", stdin=json.dumps(payload))
+            retry = cli(*step, "--prepare", stdin="Synthetic Parcel decision")
+            check(cli("show", receipt["stored_memory_ids"][0])["namespace"] == project
+                  and retry["completed"]["checkpoint_id"] == receipt["checkpoint_id"] and "prompt" not in retry,
+                  "An extraction cannot change project or trigger another model after success")
+            passed_check("two-stage checkpoint replay and provider-independent storage")
+
             scope = "smoke:quality"
             memory = remember(scope, "Windbreak", "fact")
 
@@ -450,6 +505,13 @@ def run(cli_binary, mcp_binary):
             passed_check("nine UTC delivery weeks with corrected ratings through MCP")
             check(updated["recent"][0]["verdict"] == "useful", "Latest desktop verdict is visible")
             passed_check("desktop mute, unmute and revised feedback govern automatic CLI recall")
+            for _ in range(2):
+                reply = mcp.request("tools/call", {"name": "memory_feedback", "arguments": {
+                    "memory_id": memory, "session_id": "omitted", "verdict": "missed"}})
+                check(not reply.get("isError"), "Recording a missed item must be retry-safe")
+            check(sum(week["missed"] for week in quality()["weeks"]) == 1 and quality()["shown"] == 1,
+                  "One reported omission, no invented delivery")
+            passed_check("missed knowledge counted separately in weekly feedback")
 
         check(mcp.process.poll() is not None, "MCP must stop before temporary data is removed")
         # Exercise the opt-in policy independently of the user's settings and

@@ -257,6 +257,7 @@ pub struct RatedDeliveries {
 pub struct Week {
     pub start: String,
     pub partial: bool,
+    pub missed: Option<usize>,
     pub agent_rated: Option<usize>,
     pub agent_useful: Option<usize>,
     pub background_shown: Option<usize>,
@@ -336,6 +337,12 @@ fn weekly(
             SELECT delivery agent_delivery, reason agent_reason,
                 row_number() OVER (PARTITION BY delivery ORDER BY rating DESC) agent_last
             FROM matched WHERE nearest=1 AND actor='agent'
+         ), misses AS MATERIALIZED (
+            SELECT date(created_at,'weekday 0','-6 days') start, count(*) n
+            FROM memory_events WHERE event_type='recall_missed'
+              AND (?1 IS NULL OR namespace=?1)
+              AND julianday(created_at) BETWEEN julianday((SELECT min(start) FROM weeks)) AND julianday(?2)
+            GROUP BY start
          ), counted AS (
             SELECT date(shown_at,'weekday 0','-6 days') start, d.*,
                 row_number() OVER (PARTITION BY date(shown_at,'weekday 0','-6 days'),
@@ -351,7 +358,8 @@ fn weekly(
             count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='useful'),
             count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='unhelpful'),
             count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='wrong'),
-            count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='stale')
+            count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='stale'),
+            coalesce((SELECT n FROM misses WHERE misses.start=w.start),0)
          FROM weeks w LEFT JOIN counted d ON d.start=w.start
          LEFT JOIN latest l ON l.delivery=d.delivery AND l.last=1
          LEFT JOIN agent a ON a.agent_delivery=d.delivery AND a.agent_last=1
@@ -364,6 +372,7 @@ fn weekly(
         totals.wrong += r.get::<_, usize>(17)?;
         totals.stale += r.get::<_, usize>(18)?;
         Ok(Week {
+            missed: r.get(19)?,
             agent_rated: r.get(11)?,
             agent_useful: r.get(12)?,
             background_shown: r.get(13)?,

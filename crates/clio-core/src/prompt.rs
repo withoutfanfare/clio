@@ -1,4 +1,4 @@
-//! Selection for automatic prompts only. Explicit recall remains available
+//! Selection for prompts and current-state briefs. Explicit recall remains available
 //! for investigating older evidence and competing claims.
 use crate::models::Memory;
 use std::collections::HashSet;
@@ -249,6 +249,7 @@ pub(crate) struct Intent {
     disclosure: Option<Disclosure>,
     redaction_retry: bool,
     runtime: bool,
+    activation: bool,
     app_targets: HashSet<String>,
     now: OffsetDateTime,
 }
@@ -346,13 +347,33 @@ impl Intent {
                 ],
             );
         let task = Task::classify(&tokens, history, runtime);
-        let current = !history && (runtime || present);
+        let activation = !history
+            && any(&tokens, &["is", "has", "have", "are", "did", "does", "was"])
+            && (any(
+                &tokens,
+                &[
+                    "live",
+                    "enabled",
+                    "activated",
+                    "available",
+                    "switched",
+                    "shipped",
+                ],
+            ) || lower.contains("rolled out"));
+        let current = !history
+            && (runtime
+                || present
+                || activation
+                || lower.contains("next step")
+                || tokens.contains("yet")
+                || (tokens.contains("where") && any(&tokens, &["can", "see", "find", "check"])));
         let comparing = history && comparison;
         let safety = any(&tokens, &["safe", "safely", "safety", "dangerous", "risk"]);
         let terms: HashSet<_> = tokens
             .into_iter()
             .filter(|s| {
                 !crate::repository::FTS_STOPWORDS.contains(&s.as_str())
+                    && !(current && matches!(s.as_str(), "whether" | "needs" | "doing"))
                     && !(comparing
                         && matches!(
                             s.as_str(),
@@ -411,6 +432,7 @@ impl Intent {
             task,
             current,
             runtime,
+            activation,
             now: date(now).unwrap_or_else(OffsetDateTime::now_utc),
         }
     }
@@ -420,6 +442,12 @@ impl Intent {
     pub(crate) fn expand(&self, text: &mut String) {
         if self.runtime {
             text.push_str(" deployed runtime installed");
+        }
+        if self.activation {
+            text.push_str(" enabled activated");
+            if any(&self.terms, &["limit", "cap"]) {
+                text.push_str(" limit cap");
+            }
         }
     }
 
@@ -482,17 +510,10 @@ impl Intent {
     pub(crate) fn prioritise(&self, found: &mut Vec<(Memory, &str)>, named: &HashSet<String>) {
         if self.current {
             found.retain(|(m, _)| {
-                let Some(observed) = observed_at(m) else {
-                    return false;
-                };
-                let age = self.now - observed;
-                !age.is_negative()
-                    && m.knowledge_state.warning().is_none()
-                    && (!matches!(m.kind.as_str(), "fact" | "note")
-                        || age < time::Duration::days(90))
-                    && !((m.metadata.get("evidence").and_then(|v| v.as_str()) == Some("runtime")
-                        || (self.runtime && runtime_claim(m)))
-                        && age >= time::Duration::hours(72))
+                current_evidence(m, self.now, self.runtime)
+                    && (!(self.activation || self.runtime)
+                        || m.kind != "task"
+                        || named.contains(&m.id))
             });
         }
         if let Some(query) = &self.disclosure {
@@ -509,6 +530,21 @@ impl Intent {
                 found.clear();
             }
             return;
+        }
+        // Never transplant a claim from a different environment. A request
+        // to compare environments is allowed to include either one.
+        let environments: Vec<_> = ["staging", "production", "sandbox"]
+            .into_iter()
+            .filter(|e| self.terms.contains(*e))
+            .collect();
+        if let [environment] = environments.as_slice() {
+            found.retain(|(m, _)| {
+                m.kind == "constraint"
+                    || named.contains(&m.id)
+                    || words(&m.content).contains(*environment)
+                    || words(m.title.as_deref().unwrap_or_default()).contains(*environment)
+                    || m.tags.iter().any(|tag| tag == environment)
+            });
         }
         let subject: HashSet<_> = self
             .terms
@@ -568,7 +604,46 @@ impl Intent {
                 };
                 targets.insert(m.id.clone(), hits);
             }
-            scores.insert(m.id.clone(), self.terms.intersection(&text).count());
+            // Questions often use the singular or an adjective while the
+            // evidence uses a plural or a noun ("useful" and "usefulness").
+            if self.current {
+                for term in &self.terms {
+                    let plural = term
+                        .strip_suffix('y')
+                        .map(|s| format!("{s}ies"))
+                        .unwrap_or_else(|| format!("{term}s"));
+                    if term.len() > 2
+                        && (text.contains(&plural) || text.contains(&format!("{term}ness")))
+                    {
+                        text.insert(term.clone());
+                    }
+                }
+            }
+            let mut hits = self.terms.intersection(&text).count();
+            // Activation questions often name a numeric threshold and a
+            // subject, while the observation states the resulting limit.
+            if self.activation
+                && hits >= 2
+                && authority(m).0 >= 2
+                && (any(
+                    &text,
+                    &[
+                        "enabled",
+                        "activated",
+                        "available",
+                        "installed",
+                        "live",
+                        "deployed",
+                        "disabled",
+                    ],
+                ) || self
+                    .terms
+                    .intersection(&text)
+                    .any(|t| t.parse::<u32>().is_ok()))
+            {
+                hits = hits.max(3);
+            }
+            scores.insert(m.id.clone(), hits);
         }
         if self.current {
             // A revision can omit the subject named in earlier evidence.
@@ -607,6 +682,22 @@ impl Intent {
             let required = targets.values().copied().max().unwrap_or_default().max(1);
             found.retain(|(m, _)| {
                 targets[&m.id] >= required || (self.app_targets.is_empty() && named.contains(&m.id))
+            });
+        }
+        // A current runtime report covering every subject term outranks
+        // old, unkeyed observations on that same question. This does not
+        // retire decisions, constraints or any explicit historical lookup.
+        if self.current
+            && self.terms.len() >= 2
+            && found
+                .iter()
+                .any(|(m, _)| authority(m).0 == 5 && scores[&m.id] >= self.terms.len())
+        {
+            found.retain(|(m, _)| {
+                m.kind != "observation"
+                    || named.contains(&m.id)
+                    || authority(m).0 > 2
+                    || observed_at(m).is_some_and(|v| self.now - v < time::Duration::hours(72))
             });
         }
         let best = found
@@ -692,7 +783,31 @@ impl Intent {
     }
 }
 
-fn observed_at(m: &Memory) -> Option<OffsetDateTime> {
+pub(crate) fn valid_now(m: &Memory, now: OffsetDateTime) -> bool {
+    m.archived_at.is_none()
+        && m.valid_from
+            .as_deref()
+            .is_none_or(|v| date(v).is_some_and(|start| start <= now))
+        && m.valid_until
+            .as_deref()
+            .is_none_or(|v| date(v).is_some_and(|end| end > now))
+}
+
+pub(crate) fn current_evidence(m: &Memory, now: OffsetDateTime, runtime: bool) -> bool {
+    let Some(observed) = observed_at(m) else {
+        return false;
+    };
+    let age = now - observed;
+    valid_now(m, now)
+        && !age.is_negative()
+        && m.knowledge_state.warning().is_none()
+        && (!matches!(m.kind.as_str(), "fact" | "note") || age < time::Duration::days(90))
+        && !((m.metadata.get("evidence").and_then(|v| v.as_str()) == Some("runtime")
+            || (runtime && runtime_claim(m)))
+            && age >= time::Duration::hours(72))
+}
+
+pub(crate) fn observed_at(m: &Memory) -> Option<OffsetDateTime> {
     match m.metadata.get("observed_at") {
         Some(v) => date(v.as_str()?),
         None => date(&m.updated_at),
@@ -701,7 +816,7 @@ fn observed_at(m: &Memory) -> Option<OffsetDateTime> {
 
 // These are provenance declarations, never a live check by Clio. Do not
 // grant authority to content merely because it claims to be verified.
-fn authority(m: &Memory) -> (u8, &'static str) {
+pub(crate) fn authority(m: &Memory) -> (u8, &'static str) {
     if m.source_ref
         .as_deref()
         .is_some_and(|r| !r.trim().is_empty())

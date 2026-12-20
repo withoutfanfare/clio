@@ -387,6 +387,34 @@ struct ArchiveParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ContinuityParams {
+    namespace: Option<String>,
+    cwd: Option<String>,
+    /// Start at an RFC 3339 timestamp, otherwise the previous session's first delivery.
+    since: Option<String>,
+    /// Current session, excluded from the previous-session lookup.
+    session_id: Option<String>,
+    /// Also show dated observations supporting or disputing this key.
+    fact_key: Option<String>,
+    #[serde(default, rename = "_clio_namespace")]
+    #[schemars(skip)]
+    clio_namespace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReviewCommitmentParams {
+    namespace: String,
+    memory_id: String,
+    evidence_id: String,
+    revision: String,
+    /// keep, partial or resolve.
+    action: String,
+    /// Required only for partial. One user-confirmed remaining action.
+    remaining: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct QualityFeedbackParams {
     memory_id: String,
     /// Receipt from memory_quality. Required for unhelpful.
@@ -411,7 +439,7 @@ struct SuggestionRatings {
 struct FeedbackParams {
     /// Memory ID.
     memory_id: String,
-    /// useful, wrong or stale.
+    /// useful, wrong, stale or missed. A miss needs a session ID.
     verdict: String,
     /// Current session ID; one verdict per memory and session.
     session_id: Option<String>,
@@ -1365,13 +1393,14 @@ const TOOLS_ENV: &str = "CLIO_MCP_TOOLS";
 /// The everyday tools: find, read, store, brief and follow up. Offered alone
 /// when `CLIO_MCP_TOOLS=core`, for clients that load every tool definition
 /// into context.
-const CORE_TOOLS: [&str; 12] = [
+const CORE_TOOLS: [&str; 13] = [
     "memory_recall",
     "memory_search",
     "memory_get",
     "memory_remember",
     "memory_update",
     "memory_resume",
+    "memory_continuity",
     "memory_context",
     "memory_action",
     "memory_feedback",
@@ -1409,13 +1438,22 @@ impl ClioServer {
     /// Server instructions: how to scope a call and which tool to pick. Only
     /// tools this process offers are described.
     fn instructions(&self) -> String {
-        const TOOL_NOTES: [(&str, &str); 14] = [
+        const TOOL_NOTES: [(&str, &str); 16] = [
             (
                 "memory_resume",
                 "start here when beginning or resuming work: open follow-ups, blockers, \
                  constraints, recent decisions and, with `query`, knowledge relevant to the \
                  task, each with why it is shown. Not counted as use for ranking; pass \
                  `session_id` and it records what it showed, so repeats are suppressed.",
+            ),
+            (
+                "memory_continuity",
+                "review project changes, open work, evidence and the next step. Use \
+                 clio continuity --here in the checkout to add local Git and project log entries.",
+            ),
+            (
+                "memory_review_commitment",
+                "record an explicit user decision from a current memory_continuity review.",
             ),
             (
                 "memory_recall",
@@ -1476,7 +1514,7 @@ impl ClioServer {
             ),
             (
                 "memory_feedback",
-                "say when a memory helped (useful) or misled you (wrong, stale).",
+                "report useful, wrong or stale memories, or a missed memory found later in the session.",
             ),
             (
                 "memory_archive",
@@ -2645,7 +2683,7 @@ impl ClioServer {
 
     /// Record whether a memory helped.
     #[tool(
-        description = "Mark a recalled or injected memory as useful, wrong or stale. Call it when a memory changed what you did (useful) or misled you (wrong/stale)."
+        description = "Mark a recalled memory useful, wrong or stale. Use missed with session_id for a relevant memory found later that the session brief omitted."
     )]
     async fn memory_feedback(
         &self,
@@ -3122,6 +3160,62 @@ impl ClioServer {
         })
         .await
         .map_err(|e| format!("Internal error: task failed: {e}"))?
+    }
+
+    #[tool(
+        description = "Read a project handover with recent evidence, open commitments, proposed reviews and a next step. Include fact_key for a dated history with supported, insufficient or conflicting evidence. No actions taken."
+    )]
+    async fn memory_continuity(
+        &self,
+        Parameters(params): Parameters<ContinuityParams>,
+    ) -> Result<String, String> {
+        let namespace = resolve_mcp_namespace(
+            params.namespace.as_deref(),
+            params.clio_namespace.as_deref(),
+            params.cwd.as_deref().map(std::path::Path::new),
+            self.settings()?.context.auto_detect,
+        );
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            let report = clio_core::continuity::report(
+                &conn,
+                &namespace,
+                params.since.as_deref(),
+                params.session_id.as_deref(),
+                params.fact_key.as_deref(),
+            )
+            .map_err(|e| format_clio_error(&e))?;
+            serde_json::to_string(&report).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Only after explicit human approval, apply keep, partial or resolve to the exact commitment and evidence revision from memory_continuity. A partial decision requires the remaining action."
+    )]
+    async fn memory_review_commitment(
+        &self,
+        Parameters(params): Parameters<ReviewCommitmentParams>,
+    ) -> Result<String, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            let request = clio_core::continuity::Decision {
+                namespace: params.namespace,
+                memory_id: params.memory_id,
+                evidence_id: params.evidence_id,
+                revision: params.revision,
+                action: params.action,
+                remaining: params.remaining,
+            };
+            clio_core::continuity::decide(&conn, &request)
+                .map(|changed| changed.to_string())
+                .map_err(|e| format_clio_error(&e))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     #[tool(
@@ -5416,7 +5510,7 @@ mod surface_tests {
 
         // The default is unchanged: every tool, every instruction line.
         let full = server_with(&[]);
-        assert_eq!(full.tool_router.list_all().len(), 32);
+        assert_eq!(full.tool_router.list_all().len(), 34);
         assert!(full.tool_router.has_route("memory_rate_suggestions"));
         assert!(full.tool_router.has_route("memory_quality"));
         assert!(full.tool_router.has_route("memory_quality_feedback"));

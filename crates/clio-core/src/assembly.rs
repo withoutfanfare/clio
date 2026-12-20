@@ -809,6 +809,20 @@ fn resume_excerpt(memory: &Memory) -> String {
     content
 }
 
+fn followup_item(
+    conn: &Connection,
+    memory: &Memory,
+    state: &str,
+    reason: String,
+) -> Result<ResumeItem> {
+    let mut item = resume_item_from_memory(memory, state, reason);
+    if let Some(text) = crate::continuity::remaining(conn, memory)? {
+        item.title = Some("Remaining work".into());
+        item.content = text;
+    }
+    Ok(item)
+}
+
 fn resume_item_from_memory(memory: &Memory, state: &str, reason: String) -> ResumeItem {
     ResumeItem {
         memory_id: memory.id.clone(),
@@ -931,7 +945,7 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
             continue;
         }
         let reason = human_reason(&entry.item, entry.reason.as_str());
-        needs_attention.push(resume_item_from_memory(&memory, &entry.item.status, reason));
+        needs_attention.push(followup_item(conn, &memory, &entry.item.status, reason)?);
         surfaced.push((entry.item, entry.reason.as_str().to_string()));
     }
 
@@ -982,11 +996,12 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
         if !record && crate::quality::muted(conn, &memory.id)? {
             continue;
         }
-        waiting.push(resume_item_from_memory(
+        waiting.push(followup_item(
+            conn,
             &memory,
             &item.status,
             format!("waiting on {waiting_on}"),
-        ));
+        )?);
         surfaced.push((item, "waiting".into()));
     }
 
@@ -996,8 +1011,9 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
         .is_some_and(|q| !q.trim().is_empty());
     let suppression_scope = request.session_id.as_deref().filter(|_| has_query);
 
-    let intent = (!record)
-        .then(|| crate::prompt::Intent::new(request.query.as_deref().unwrap_or_default(), &now));
+    let query_intent =
+        crate::prompt::Intent::new(request.query.as_deref().unwrap_or_default(), &now);
+    let intent = (!record).then_some(query_intent.clone());
 
     // 3. Constraints: project first, plus a modest global prior.
     let mut constraints = resume_recall(
@@ -1087,7 +1103,12 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
                     context,
                 )
             };
-            let found = lookup(query, request.query_embedding.as_ref(), intent.as_ref())?;
+            // A manual current-state brief should use the same evidence
+            // policy. Explicit recall and historical questions remain available.
+            let context = intent
+                .as_ref()
+                .or_else(|| query_intent.current.then_some(&query_intent));
+            let found = lookup(query, request.query_embedding.as_ref(), context)?;
             // A note that only mentions the register must not stop the
             // retry from finding the rule itself.
             match intent
@@ -1128,6 +1149,19 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
             }
             knowledge.push(item);
         }
+    }
+
+    // Only separately approved wording may travel between projects.
+    if namespace.starts_with("project:")
+        && !query_intent.current
+        && let Some(query) = request.query.as_deref()
+        && let Some(lesson) = crate::continuity::matching_lesson(conn, query, suppression_scope)?
+    {
+        knowledge.push(resume_item_from_memory(
+            &lesson,
+            "knowledge",
+            "approved shared practice, check it applies here".into(),
+        ));
     }
 
     // A single incidental word must not revive a dated reminder. A
@@ -1598,6 +1632,12 @@ fn resume_eligible(
         ));
     }
     if let Some(intent) = intent {
+        if knowledge
+            && intent.current
+            && let Some(scope) = &recall_query.namespace
+        {
+            crate::continuity::include_revisions(conn, scope, &mut found)?;
+        }
         let mut eligible = Vec::new();
         for pair in found {
             let m = &pair.0;
@@ -1669,7 +1709,11 @@ fn resume_eligible(
             .filter(|_| knowledge && !named.contains(&m.id))
             .and_then(|i| i.explanation(&m))
             .unwrap_or_else(|| why.to_string());
-        items.push(resume_item_from_memory(&m, "knowledge", reason));
+        items.push(if m.kind == "task" {
+            followup_item(conn, &m, "knowledge", reason)?
+        } else {
+            resume_item_from_memory(&m, "knowledge", reason)
+        });
         if items.len() >= limit {
             break;
         }
