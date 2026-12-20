@@ -44,7 +44,8 @@ class CeilingTests(unittest.TestCase):
         for text in ("Do not sort members alphabetically.", "Members aren't ordered alphabetically.",
                      "Sort projects alphabetically.", "Sort members in reverse alphabetical order."):
             self.assertTrue(judge("12", [{**rule, "content": text}, check]), text)
-        for wrong in ({"content": "Check the build logs."}, {"content": "Check the build order."},
+        for wrong in ({"content": "Check the new order of deployment steps with the team."},
+                      {"content": "Check the build logs."}, {"content": "Check the build order."},
                       {"content": "Check the team’s build order."}, {"namespace": "global"},
                       {"attention": {"explicitness": "explicit"}}):
             self.assertTrue(judge("12", [rule, {**check, **wrong}]), wrong)

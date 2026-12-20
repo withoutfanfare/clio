@@ -1,4 +1,4 @@
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use clio_core::models::{MemoryStats, RecentEntry};
 
@@ -46,4 +46,58 @@ pub async fn cmd_activity(
     let entries =
         clio_core::stats::recent_activity(&app.conn, namespace.as_deref(), limit.unwrap_or(20))?;
     Ok(entries)
+}
+
+#[tauri::command]
+pub async fn cmd_memory_quality(
+    app: AppHandle,
+    namespace: Option<String>,
+) -> Result<clio_core::quality::Report, CommandError> {
+    if let Some(remote) = app.state::<AppState>().remote() {
+        return remote
+            .call_json(
+                "memory_quality",
+                serde_json::json!({
+                    "namespace": namespace, "response_format":"json"
+                }),
+            )
+            .await;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let local = state.local()?;
+        Ok(clio_core::quality::report(
+            &local.conn,
+            namespace.as_deref(),
+            local.settings.scoring.working_memory,
+        )?)
+    })
+    .await
+    .map_err(|e| CommandError::Core(format!("Quality report failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn cmd_quality_feedback(
+    state: State<'_, AppState>,
+    memory_id: String,
+    updated_at: String,
+    verdict: String,
+) -> Result<bool, CommandError> {
+    if let Some(remote) = state.remote() {
+        return remote
+            .call_json(
+                "memory_quality_feedback",
+                serde_json::json!({
+                    "memory_id":memory_id, "updated_at":updated_at, "verdict":verdict
+                }),
+            )
+            .await;
+    }
+    let app = state.local()?;
+    Ok(clio_core::quality::feedback(
+        &app.conn,
+        &memory_id,
+        &updated_at,
+        &verdict,
+    )?)
 }

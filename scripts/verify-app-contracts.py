@@ -134,10 +134,10 @@ def run(cli_binary, mcp_binary):
         }
         (directory / "clio-settings.json").write_text(json.dumps(settings))
 
-        def cli(*arguments):
+        def cli(*arguments, stdin=None):
             result = subprocess.run(
                 [str(cli_binary), "--local", "--db-path", str(db), "--json", *arguments],
-                cwd=directory, env=env, capture_output=True, text=True, timeout=TIMEOUT,
+                cwd=directory, env=env, input=stdin, capture_output=True, text=True, timeout=TIMEOUT,
             )
             check(result.returncode == 0, f"CLI {' '.join(arguments)}: {result.stderr}")
             return json.loads(result.stdout) if result.stdout.strip() else None
@@ -304,7 +304,12 @@ def run(cli_binary, mcp_binary):
                   and approved["importance"] == 4, "Approval must use edited suggestions")
             check(cli("show", approved["id"])["content"] == "Review content 0",
                   "Approved memory must be readable through CLI")
-            rejected = cli("inbox", "reject", review_ids[1])
+            stale = mcp.request("tools/call", {"name": "memory_inbox", "arguments": {
+                "action": "reject_checked", "review_id": review_ids[1],
+                "revision": legacy[0]["proposal_revision"]}})
+            check(stale.get("isError"), "A mismatched rejection must fail")
+            rejected = mcp.tool("memory_inbox", action="reject_checked", review_id=review_ids[1],
+                                revision=legacy[1]["proposal_revision"])
             check(rejected["status"] == "rejected", "Rejection must be confirmed")
             check(mcp.tool("memory_inbox", action="list", response_format="json") == [],
                   "Confirmed approval/rejection must leave no unresolved reviews")
@@ -327,6 +332,11 @@ def run(cli_binary, mcp_binary):
             groups = cli("inbox", "groups", "--limit", "1")
             check(groups == mcp.tool("memory_inbox", action="groups", limit=1, response_format="json"),
                   "Group boundaries and revisions must agree")
+            markdown = mcp.request("tools/call", {"name": "memory_inbox", "arguments": {
+                "action": "groups", "response_format": "markdown"}})
+            text = markdown["content"][0]["text"]
+            check("**Suggested kind** fact" in text and "**Suggested tags**" in text,
+                  "Reviewers must see the classification even with a title")
             comparisons = groups[0]["items"]
             check(len(groups) == 1 and len(comparisons) == 2 and groups[0]["current"]["id"] == target,
                   "One group includes all its evidence before pagination")
@@ -373,6 +383,40 @@ def run(cli_binary, mcp_binary):
                           for section in result["sections"] for item in section["items"]),
                       "Automatic briefs must warn before using questionable information")
             passed_check("CLI feedback appears in MCP and both resume briefs")
+
+            scope = "smoke:quality"
+            memory = remember(scope, "Windbreak", "fact")
+
+            def quality():
+                return mcp.tool("memory_quality", namespace=scope, response_format="json")
+
+            def automatic(session):
+                return cli("resume", "--namespace", scope, "--session", session,
+                           "--no-record", "--query", "Windbreak")
+
+            preview = automatic("first")
+            hook = mcp.tool("memory_resume", namespace=scope, session_id="first",
+                            query="Windbreak", no_record=True, response_format="json")
+            check(hook["sections"] == preview["sections"] and hook["pending_delivery"] == preview["pending_delivery"],
+                  "MCP and CLI deferred hook previews must agree")
+            check(preview["total_items"] == 1 and quality()["shown"] == 0,
+                  "Previewing a suggestion must not count as showing it")
+            for _ in range(2):
+                cli("resume", "--acknowledge", "--shown-id", memory, stdin=json.dumps(preview))
+            report = quality()
+            check(report["shown"] == report["sessions"] == report["measured"] == 1
+                  and [item["id"] for item in report["recent"]] == [memory],
+                  "Only acknowledged suggestions in this workspace may appear, once per delivery")
+            passed_check("CLI deferred delivery and retry count once in the desktop quality report")
+
+            revision = report["recent"][0]["updated_at"]
+            for verdict, count in (("mute", 0), ("unmute", 1), ("wrong", 0), ("useful", 1)):
+                check(mcp.tool("memory_quality_feedback", memory_id=memory, updated_at=revision,
+                               verdict=verdict) is True, "Quality action must return a JSON boolean")
+                check(automatic("next")["total_items"] == count and memory in ids(recall(namespace=scope)),
+                      f"Quality action {verdict} affects automatic suggestions and preserves explicit recall")
+            check(quality()["recent"][0]["verdict"] == "useful", "Latest desktop verdict is visible")
+            passed_check("desktop mute, unmute and revised feedback govern automatic CLI recall")
 
         check(mcp.process.poll() is not None, "MCP must stop before temporary data is removed")
         # Exercise the opt-in policy independently of the user's settings and

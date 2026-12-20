@@ -30,7 +30,10 @@ pub const EVENT_FEEDBACK: &str = "feedback";
 /// The verdicts [`record_feedback`] accepts.
 pub const FEEDBACK_VERDICTS: &[&str] = &["useful", "wrong", "stale"];
 
+pub(crate) const EVENT_SUGGESTION: &str = "suggestion_preference";
+
 const KNOWN_EVENT_TYPES: &[&str] = &[
+    EVENT_SUGGESTION,
     EVENT_ATTENTION_OPENED,
     EVENT_SURFACED,
     EVENT_ACKNOWLEDGED,

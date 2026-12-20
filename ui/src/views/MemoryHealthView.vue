@@ -3,6 +3,8 @@ import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import { SButton, SHeading, SInput, SSelect } from "@stuntrocket/ui";
 import { memoryHealth, type Finding, type HealthReport } from "@/api/housekeeping";
 import { memoryDate, memoryTimestamp } from "@/utils/memoryPresentation";
+import MemoryQuality from "@/components/MemoryQuality.vue";
+import QualityTrial from "@/components/QualityTrial.vue";
 
 type Category = Finding["category"];
 const labels: Record<Category, string> = {
@@ -10,6 +12,7 @@ const labels: Record<Category, string> = {
   contradiction: "Conflicts",
   supersession: "Newer evidence",
   follow_up: "Follow-ups",
+  revalidation: "Facts to verify",
   repository: "Repositories",
   workflow: "Workflows",
 };
@@ -26,7 +29,7 @@ const limit = ref(pageSize);
 const findings = computed(() => report.value?.findings ?? []);
 const workspaces = computed(() => [...new Set(findings.value.map(f => f.namespace))].sort());
 const categories = computed(() => (Object.keys(labels) as Category[])
-  .filter(key => report.value?.cadence !== "weekly" || (key !== "repository" && key !== "workflow")));
+  .filter(key => report.value?.cadence !== "weekly" || !["repository", "workflow", "revalidation"].includes(key)));
 
 const matching = computed(() => {
   const query = search.value.trim().toLocaleLowerCase();
@@ -40,7 +43,7 @@ const matching = computed(() => {
 });
 const counts = computed(() => {
   const totals: Record<Category, number> = {
-    duplicate: 0, contradiction: 0, supersession: 0, follow_up: 0, repository: 0, workflow: 0,
+    duplicate: 0, contradiction: 0, supersession: 0, follow_up: 0, revalidation: 0, repository: 0, workflow: 0,
   };
   for (const finding of matching.value) totals[finding.category]++;
   return totals;
@@ -76,9 +79,12 @@ onMounted(refresh);
 </script>
 
 <template>
-  <div class="health" :aria-busy="loading">
-    <header>
-      <SHeading :level="1">Memory health</SHeading>
+  <div class="health">
+    <SHeading :level="1">Memory health</SHeading>
+    <MemoryQuality />
+    <QualityTrial />
+    <header class="preview" :aria-busy="loading">
+      <SHeading :level="2">Housekeeping preview</SHeading>
       <SButton variant="secondary" size="sm" :disabled="loading" @click="refresh">
         {{ loading ? "Loading…" : "Refresh preview" }}
       </SButton>
@@ -90,7 +96,7 @@ onMounted(refresh);
         <p><strong>{{ findings.length.toLocaleString("en-GB") }}</strong> {{ findings.length === 1 ? "suggestion" : "suggestions" }}
           from {{ report.scanned.toLocaleString("en-GB") }} memories across {{ report.namespaces }} workspaces</p>
         <p class="muted"><span class="cadence">{{ report.cadence }}</span> review · {{ memoryTimestamp(report.generated_at) }}</p>
-        <p v-if="report.cadence === 'weekly'" class="muted">Repository and workflow checks run monthly.</p>
+        <p v-if="report.cadence === 'weekly'" class="muted">Checks for older facts, repositories and workflows run monthly.</p>
       </div>
       <ul v-if="report.warnings.length" class="warnings" role="status">
         <li v-for="(warning, i) in report.warnings" :key="i">{{ warning }}</li>
@@ -161,7 +167,7 @@ onMounted(refresh);
 }
 header, .results, .categories { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 header, .results { justify-content: space-between; }
-header { margin-bottom: var(--space-2); }
+.preview { margin-block: var(--space-6) var(--space-2); }
 .muted, code, summary { font-size: 13px; color: var(--color-text-secondary); }
 .snapshot { margin-block: var(--space-5); }
 .snapshot strong { font-size: 19px; font-variant-numeric: tabular-nums; }
@@ -191,7 +197,7 @@ summary strong { color: var(--color-text-primary); margin-block: 3px; font-size:
 .evidence { padding: 0 var(--space-3) var(--space-4) var(--space-6); user-select: text; -webkit-user-select: text; }
 .evidence p + p { margin-top: var(--space-2); }
 article { padding-block: var(--space-3); margin-top: var(--space-3); }
-h2 { font-size: 14px; font-weight: 600; }
+article h2 { font-size: 14px; font-weight: 600; }
 .excerpt { white-space: pre-wrap; }
 code { display: block; margin-top: var(--space-2); font-size: 12px; }
 .health :is(button, summary, select, input):focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }

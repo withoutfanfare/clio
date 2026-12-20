@@ -406,12 +406,19 @@ default, and retains the DMG with the deployment backups. It runs locked
 installation fails or is interrupted after the previous app is moved aside,
 the installer restores that previous version.
 
-The current lockfile resolves the private `@stuntrocket/ui` package through the
-developer Mac's local Verdaccio registry. Start that existing registry before a
-`--with-app` build and stop it afterwards. A clean Mac or CI runner cannot yet
-reproduce the app build without access to the same package archive; this is
-tracked as `CLIO-REL-002` in the operational roadmap. CLI-only installs do not
-need the npm registry.
+The committed lockfile pins the private `@stuntrocket/ui` package. Use the
+existing Verdaccio registry or supply an authorised local archive for the
+`--with-app` build. Set `sha` to the full release commit and supply an absolute path.
+
+```sh
+CLIO_UI_TARBALL=/path/to/authorised-ui.tgz scripts/macos-install.sh install "$sha" --with-app
+```
+
+The installer checks a staged copy against the SHA-512 integrity value in
+`ui/package-lock.json` before adding those same bytes to the npm cache
+offline. A missing or mismatched archive stops the build. Public dependencies
+still require npm access or a populated cache. CLI-only installs need neither
+the registry nor the archive.
 
 For personal Macs, ad-hoc signing identifies the bundle consistently without
 requiring an Apple Developer certificate:
@@ -631,7 +638,10 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   file for integrity, references, a supported schema (018 through 021),
   stored knowledge (archived included) and working inbox, tag, link, attention, checkpoint and search queries, encrypts
   it, uploads just the ciphertext and checks the downloaded bytes against
-  the original ciphertext digest. Settings, credentials and hooks stay out
+  the original ciphertext digest. A failed readback leaves the ciphertext in
+  a private `.clio-upload-*` directory under the configured scratch directory.
+  A retry checks the same generation before taking another snapshot.
+  Settings, credentials and hooks stay out
   of the copy. Provision those separately for recovery.
 - `--check-backup` downloads and checks the newest ciphertext against its
   SHA-256 digest from outside Atlas. Missing or corrupt
@@ -645,7 +655,9 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   The temporary files are removed on exit. A real restore is a separate
   human operation during a controlled outage. To test a previous copy
   when the newest is damaged, run `python3 "$HOME/bin/clio-recovery.py" --drill "$generation"`
-  with the exact encrypted filename. This does not clear a failed freshness check.
+  with the exact encrypted filename. Only that generation's clock is checked.
+  The healthcheck wrapper keeps separate alert state for each named drill.
+  A successful drill does not clear a failed freshness check.
 - `--rotate-backups` requires a fresh newest generation and checks both
   newest generations as in the drill before
   expiring older matching `clio-v1-<UTC>-<digest>.db.age` objects beyond

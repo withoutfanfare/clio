@@ -146,6 +146,8 @@ Modules:
 - `daemon.rs` — daemon configuration, lifecycle, and health types: `DaemonConfig`, `AutoLinkConfig`, `DaemonStatus`, `DaemonHealth`, `HealthCheck`, `HealthStatus`, `PidFile`; platform path defaults; health check functions for database, embeddings, and capture
 - `review.rs` — review queue for low-confidence captures: `ReviewItem`, `ReviewInput`, `ReviewEdits`, `ReviewStats`; `queue_for_review()`, `list_pending()`, `get_review()`, `approve_review()`, `reject_review()`, `edit_review()`, `review_stats()`
 - `assembly.rs` — context assembly for agent consumption: `ContextPreset` (6 variants), `ContextRequest`, `ContextSection`, `ContextBrief`; `build_context()` combines kind-filtered and recent memories into sectioned briefs. Also the resume policy: `ResumeRequest`/`ResumeBrief` and `build_resume_brief()` — eligible open work with reasons, blocked items, constraints with a global prior, recent decisions, query-relevant knowledge and activity, budget-allocated with critical-section reservations, all reads untracked
+- `prompt.rs` — ranks automatic knowledge by task, matching terms and dated evidence before the deferred brief applies its limits.
+- `quality.rs` — reads delivery and feedback measures, records revision-specific ratings and controls automatic suggestions.
 - `validate.rs` — input validation helpers (private to core)
 
 Must NOT depend on: Tauri UI code, MCP-specific types, CLI formatting.

@@ -24,11 +24,13 @@ export function memoryExcerpt(content: string, query: string, length = 180): str
   return `${start > 0 ? "…" : ""}${excerpt}${start + length < text.length ? "…" : ""}`;
 }
 
-export function knowledgeWarning(state?: string) {
+export function knowledgeWarning(state?: string, validFrom?: string | null) {
+  const effective = validFrom && Date.parse(validFrom) > Date.now()
+    ? `Effective from ${memoryTimestamp(validFrom)}.` : "";
   switch (state) {
-    case "disputed": return "Disputed. Check the conflicting evidence before relying on this.";
-    case "needs_verification": return "Needs verification. Check the original source.";
+    case "disputed": return `Disputed. Check the conflicting evidence before relying on this. ${effective}`.trimEnd();
+    case "needs_verification": return `Needs verification. ${effective || "Check the original source."}`;
     case "superseded": return "Superseded. For historical reference only.";
-    default: return "";
+    default: return effective;
   }
 }

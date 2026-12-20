@@ -108,6 +108,8 @@ pub struct FusedItem {
     pub item: RecallItem,
     /// Found by the keyword leg; otherwise by meaning alone.
     pub keyword: bool,
+    /// Also present in the semantic leg above its similarity floor.
+    pub semantic: bool,
 }
 
 /// Embed `query` for fused retrieval within `scoring.fusion_budget_ms`.
@@ -301,6 +303,7 @@ pub(crate) fn fused_recall_reporting(
                 FusedItem {
                     item,
                     keyword: true,
+                    semantic: false,
                 },
             ),
         );
@@ -318,9 +321,11 @@ pub(crate) fn fused_recall_reporting(
                         link_context: Vec::new(),
                     },
                     keyword: false,
+                    semantic: true,
                 },
             )
         });
+        entry.1.semantic = true;
         entry.0 += score;
     }
 

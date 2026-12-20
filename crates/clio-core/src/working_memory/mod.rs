@@ -39,10 +39,7 @@ impl std::str::FromStr for Tier {
 // is throttled by touch_accessed. Automatic briefs never write that signal.
 // A deliberate recent read gives a fortnight's boost, each importance step a
 // week and a useful verdict a month. A new revision retires the old verdict.
-fn ranked(namespace: Option<usize>) -> String {
-    let scope = namespace
-        .map(|i| format!(" AND m.namespace=?{i}"))
-        .unwrap_or_default();
+fn ranked(scope: &str) -> String {
     let current = crate::knowledge::CURRENT_SQL;
     let revision = crate::knowledge::FEEDBACK_FOR_REVISION;
     format!("WITH eligible AS MATERIALIZED (
@@ -77,6 +74,24 @@ fn ranked(namespace: Option<usize>) -> String {
 /// Supply a set of allowed IDs to both ordinary and linked recall. Direct
 /// keyword and semantic searches can always rediscover long-term knowledge.
 pub(crate) fn filter(q: &RecallQuery, namespace_param: Option<usize>) -> Option<String> {
+    let scope = namespace_param
+        .map(|i| format!(" AND m.namespace=?{i}"))
+        .unwrap_or_default();
+    scoped_filter(q, &scope)
+}
+
+// ?1 contains the linked IDs. Rank each complete target project, including
+// its unlinked peers, without scanning the rest of the store.
+pub(crate) fn linked_filter(q: &RecallQuery) -> Option<String> {
+    scoped_filter(
+        q,
+        " AND m.namespace IN (
+        SELECT target.namespace FROM json_each(?1) ids
+        CROSS JOIN memories target ON target.id=ids.value)",
+    )
+}
+
+fn scoped_filter(q: &RecallQuery, scope: &str) -> Option<String> {
     let condition = match q.tier {
         Some(Tier::All) => return None,
         Some(Tier::Protected) => "protection IS NOT NULL".into(),
@@ -99,7 +114,7 @@ pub(crate) fn filter(q: &RecallQuery, namespace_param: Option<usize>) -> Option<
     };
     Some(format!(
         " AND ({outside}m.id IN (SELECT id FROM ({}) WHERE {condition}))",
-        ranked(namespace_param)
+        ranked(scope)
     ))
 }
 
@@ -145,7 +160,7 @@ fn group_candidates(conn: &Connection, ns: &str) -> Result<Vec<digest::Group>> {
     }
     let mut stmt = conn.prepare(&format!(
         "SELECT id FROM ({}) WHERE protection IS NULL AND position>{CAP} ORDER BY position",
-        ranked(Some(1))
+        ranked(" AND m.namespace=?1")
     ))?;
     let ids = stmt
         .query_map([ns], |r| r.get(0))?
@@ -176,7 +191,7 @@ pub fn preview(path: &Path) -> Result<Preview> {
              json_extract(m.metadata_json,'$.sensitive') IS NOT NULL)
          FROM ({}) r JOIN memories m ON m.id=r.id
          ORDER BY r.namespace,r.protection IS NOT NULL,r.position",
-        ranked(None)
+        ranked("")
     ))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -341,25 +356,27 @@ pub fn refresh_digest(
     if if_due && digest_current(conn, namespace, &key, model)? {
         return Ok(false);
     }
-    if hosted && if_due {
-        digest::validate_hosted(&settings.capture)?;
-        if !claim_week(conn, namespace)? {
+    let mut doc = digest::local_summary(conn, namespace, &groups)?;
+    if hosted {
+        let Some(refined) = digest::refine(doc, &settings.capture, || {
+            if if_due {
+                claim_week(conn, namespace)
+            } else {
+                Ok(true)
+            }
+        })?
+        else {
             return Ok(false);
-        }
+        };
+        doc = refined;
     }
-    let doc = digest::summarise(
-        conn,
-        namespace,
-        &groups,
-        hosted.then_some(&settings.capture),
-    )?;
     publish_digest(conn, namespace, &groups, model, &doc, if_due)
 }
 
 fn digest_current(conn: &Connection, namespace: &str, key: &str, model: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM working_memory_digests WHERE namespace=?1
-          AND (julianday(generated_at) > julianday('now','-7 days') OR (fingerprint=?2 AND model=?3)))",
+          AND (julianday(generated_at) > julianday('now','-7 days') OR (fingerprint=?2 AND (?3='local' OR model=?3))))",
         rusqlite::params![namespace,key,model], |r| r.get::<_,bool>(0))?)
 }
 
@@ -406,8 +423,19 @@ pub fn weekly_local_digests(
         .query_map([CAP], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
     let mut refreshed = 0;
+    let mut failures = Vec::new();
     for ns in projects {
-        refreshed += usize::from(refresh_digest(conn, &ns, settings, false, true)?);
+        match refresh_digest(conn, &ns, settings, false, true) {
+            Ok(changed) => refreshed += usize::from(changed),
+            Err(error) => failures.push(format!("{ns}: {error}")),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(ClioError::Storage(format!(
+            "Refreshed {refreshed} summaries. Failed to refresh {}: {}",
+            failures.len(),
+            failures.join(", ")
+        )));
     }
     Ok(refreshed)
 }

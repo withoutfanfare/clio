@@ -20,6 +20,7 @@ const copied = ref(false);
 const confirmingDelete = ref(false);
 
 const nsColour = computed(() => getColour(props.memory.namespace));
+const warning = computed(() => knowledgeWarning(props.memory.knowledge_state, props.memory.valid_from));
 
 const cardRef = ref<any>(null);
 
@@ -162,7 +163,7 @@ function formatTime(iso: string): string {
     @keydown.enter.self.stop.prevent="open($event as unknown as MouseEvent)"
   >
     <div class="page-header">
-      <strong v-if="knowledgeWarning(memory.knowledge_state)">{{ knowledgeWarning(memory.knowledge_state) }}</strong>
+      <strong v-if="warning">{{ warning }}</strong>
       <div class="page-header-row">
         <h3 class="page-title" v-if="memory.title">{{ memory.title }}</h3>
         <div class="page-menu-wrapper" @click.stop>

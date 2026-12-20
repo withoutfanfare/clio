@@ -256,9 +256,7 @@ pub fn store_checkpoint(
             // The write lock keeps an exact repeat stable until store_or_queue
             // records it. A suggested follow-up still needs its own proposal.
             if counts && knowledge_left == 0 {
-                let existing =
-                    crate::repository::find_content_duplicate(conn, &namespace, &memory.content)?;
-                if memory.attention.is_some() || existing.is_none() {
+                if !crate::capture::free_sighting(conn, &namespace, memory)? {
                     tracing::info!(session = %req.session_id, "session knowledge budget spent; item dropped");
                     continue;
                 }
@@ -315,7 +313,7 @@ pub fn store_checkpoint(
                     memory.open_explicit_attention(conn, &m.id, &req.source)?;
                     // A model-asserted resolution is a reviewable candidate,
                     // never an automatic completion (untrusted transcript).
-                    if let Some(target) = resolution.as_deref() {
+                    if let Some(target) = resolution.as_deref().filter(|id| *id != m.id) {
                         record_resolution_candidate(conn, target, &m.id, &req.source, &m.namespace);
                         cover(None);
                         stored_targets.push(target.to_owned());
@@ -387,16 +385,17 @@ pub fn store_checkpoint(
     }
 }
 
-/// Whether a distilled memory claims to complete a real open follow-up.
+/// Canonical memory ID of the open follow-up, accepting either identifier.
 pub(crate) fn resolves_open_target(
     conn: &Connection,
     memory: &DistilledMemory,
     namespace: &str,
-) -> bool {
+) -> Option<String> {
     memory
         .resolves
         .as_deref()
-        .is_some_and(|id| resolution_target(conn, id, namespace).is_some())
+        .and_then(|id| resolution_target(conn, id, namespace))
+        .map(|item| item.memory_id)
 }
 
 pub(crate) fn resolution_target(
@@ -429,6 +428,7 @@ pub(crate) fn record_resolution_candidate(
     namespace: &str,
 ) {
     match resolution_target(conn, target, namespace) {
+        Some(item) if item.memory_id == evidence_id => {}
         Some(item) => {
             crate::events::log_event(
                 conn,
@@ -901,6 +901,29 @@ mod tests {
     }
 
     #[test]
+    fn repeated_completion_cannot_displace_knowledge_even_with_an_alias() {
+        let conn = test_conn();
+        let settings = Settings::default();
+        let initial = store_checkpoint(&conn, &request(10), &[atom("verify")], &settings).unwrap();
+        let id = &initial.stored_memory_ids[0];
+        open_target(&conn, id);
+        let item = crate::attention::get_by_memory(&conn, id).unwrap().unwrap();
+        let claim = |id: &str| DistilledMemory {
+            resolves: Some(id.into()),
+            ..atom("verified")
+        };
+        let result = store_checkpoint(
+            &conn,
+            &request(20),
+            &[claim(id), claim(&item.id), claim(id), atom("durable")],
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(result.stored_memory_ids.len(), 2);
+        assert_eq!(memory_count(&conn), 3);
+    }
+
+    #[test]
     fn one_free_resolution_per_target_even_when_using_both_identifier_forms() {
         let conn = test_conn();
         let settings = Settings::default();
@@ -962,6 +985,23 @@ mod tests {
         crate::review::reject_review(&conn, &proposal.queued_review_ids[0]).unwrap();
         store_checkpoint(&conn, &request(20), &[atom("d"), atom("e")], &settings).unwrap();
         let evidence = |body| DistilledMemory { resolves: Some(target.clone()), ..atom(body) };
+
+        // Repeating the follow-up itself cannot prove its completion.
+        store_checkpoint(&conn, &request(25), &[evidence("verify")], &settings).unwrap();
+        assert!(
+            prior_session_knowledge(&conn, &request(26))
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        let candidates: usize = conn
+            .query_row(
+                "SELECT count(*) FROM memory_events WHERE event_type='resolution_candidate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(candidates, 0);
 
         // Content a person chose to keep hidden records nothing for the
         // target, so the next item still can.
@@ -1124,9 +1164,12 @@ mod tests {
         assert_eq!(joined.queued_review_ids, original.queued_review_ids);
         assert_eq!(joined.stored_memory_ids.len(), 1);
         assert_eq!(prior_session_knowledge(&conn, &request(4)).unwrap().0, 5);
+        let repeated = store_checkpoint(&conn, &request(4), &[atom("hidden")], &settings).unwrap();
+        assert_eq!(repeated.queued_review_ids, original.queued_review_ids);
+        assert_eq!(crate::occurrences::count_occurrences(&conn, id).unwrap(), 4);
         let date = "2027-01-02T10:00:00Z";
         let joined =
-            store_checkpoint(&conn, &request(4), &[reminder("explicit", date)], &settings).unwrap();
+            store_checkpoint(&conn, &request(5), &[reminder("explicit", date)], &settings).unwrap();
         assert_eq!(joined.queued_review_ids, original.queued_review_ids);
         let item = crate::review::get_review(&conn, &joined.queued_review_ids[0]).unwrap();
         assert_eq!(item.metadata["attention"]["explicitness"], "explicit");
@@ -1135,7 +1178,7 @@ mod tests {
             item.metadata["additional_attention"][0]["due_at"],
             "2027-01-01T10:00:00Z"
         );
-        assert_eq!(prior_session_knowledge(&conn, &request(5)).unwrap().0, 5);
+        assert_eq!(prior_session_knowledge(&conn, &request(6)).unwrap().0, 5);
         crate::review::approve_review(&conn, &item.id, &settings).unwrap();
         let event = crate::attention::get_by_memory(&conn, id).unwrap().unwrap();
         assert_eq!(event.due_at.as_deref(), Some(date));
@@ -1478,6 +1521,37 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_evidence_expires_after_a_fortnight_and_empty_runs_stay_quiet() {
+        let conn = test_conn();
+        let items = crate::capture::parse_distillation(r#"[
+            {"kind":"observation","content":"Resuming a paused export reproduces the timeout.","lifetime":"debug"}
+        ]"#).unwrap();
+        let diagnostic = &items[0];
+        assert_eq!(diagnostic.lifetime, crate::capture::Lifetime::Debug);
+        let routine = DistilledMemory {
+            title: "Board refresh".into(),
+            importance: 5,
+            ..atom("Ran again. No changes.")
+        };
+        let result = store_checkpoint(
+            &conn,
+            &request(10),
+            &[routine, diagnostic.clone()],
+            &Settings::default(),
+        )
+        .unwrap();
+        assert_eq!(result.stored_memory_ids.len(), 1);
+        let days: f64 = conn
+            .query_row(
+                "SELECT julianday(valid_until)-julianday('now') FROM memories WHERE id=?1",
+                [&result.stored_memory_ids[0]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!((13.9..=14.1).contains(&days));
+    }
+
+    #[test]
     fn status_notes_expire_and_durable_knowledge_does_not() {
         let conn = test_conn();
         let mut settings = Settings::default();
@@ -1515,7 +1589,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert!((29.9..=30.1).contains(&days), "expires in {days} days");
+        assert!((2.9..=3.1).contains(&days), "expires in {days} days");
 
         // A status note that waited in the review queue keeps its expiry.
         let approved =

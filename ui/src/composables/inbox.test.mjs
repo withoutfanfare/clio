@@ -74,8 +74,9 @@ test('rejection requires deliberate confirmation and duplicate submissions are i
   let rejected = false;
   let finish;
   let calls = 0;
-  const view = await setup(t, command => {
+  const view = await setup(t, (command, args) => {
     if (command === 'cmd_inbox_groups') return rejected ? [] : [review()];
+    assert.equal(args.revision, 'original');
     if (command === 'cmd_inbox_reject') { calls++; return new Promise(resolve => { finish = () => { rejected = true; resolve(review({ status: 'rejected' })); }; }); }
     throw new Error(command);
   });
@@ -88,6 +89,28 @@ test('rejection requires deliberate confirmation and duplicate submissions are i
   finish();
   await Promise.all([first, duplicate]);
   assert.equal(view.items.value.length, 0);
+});
+
+test('a stale rejection uses the displayed comparison, refreshes and requires fresh confirmation', async t => {
+  let revision = 'before';
+  const sent = [];
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_groups') return [{ current: memory(), items: [review({ revision })] }];
+    if (command === 'cmd_inbox_reject') {
+      sent.push(args.revision);
+      throw new Error('Comparison changed');
+    }
+    throw new Error(command);
+  });
+  await view.reject();
+  revision = 'after';
+  await view.reject();
+  assert.deepEqual(sent, ['before']);
+  assert.equal(view.selected.value.revision, 'after');
+  assert.equal(view.confirmingReject.value, false);
+  assert.match(view.error.value, /Comparison changed/);
+  await view.reject();
+  assert.equal(sent.length, 1);
 });
 
 test('confirmed approval refills the bounded inbox from the server', async t => {

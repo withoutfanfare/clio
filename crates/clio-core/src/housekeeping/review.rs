@@ -30,7 +30,10 @@ fn label(reply: &str) -> Option<&'static str> {
 
 fn payload(f: &Finding) -> Option<String> {
     if f.records.len() != 2
-        || matches!(f.category.as_str(), "repository" | "supersession")
+        || matches!(
+            f.category.as_str(),
+            "repository" | "supersession" | "revalidation"
+        )
         || f.records.iter().any(|r| {
             !r.provider_eligible
                 || super::sensitive(&r.title)
@@ -181,6 +184,11 @@ mod tests {
         for value in [
             "Entry PIN is 0000",
             "Cookie: sid=demo",
+            "Wi-Fi passphrase is three short words",
+            "Database passphrase is invented",
+            "curl --cookie sid=demo example",
+            "curl -b sid=demo example",
+            "glpat-aaaaaaaaaaaaaaaaaaaa",
             "SET-cookie : demo",
             "Run redis-cli -a invented PING",
             "Run REDIS-CLI -h example -ainvented PING",
@@ -201,8 +209,10 @@ mod tests {
             let mut pair = Finding::new("duplicate", &[&row, &private], "test".into(), "check");
             assert_eq!(pair.records[1].excerpt, "[withheld]");
             report.findings.push(pair.clone());
-            // Reports can also be deserialised from an older preview.
+            // An older preview might have explicitly allowed the excerpt.
+            pair.records[1].provider_eligible = true;
             pair.records[1].excerpt = value.into();
+            assert!(payload(&pair).is_none());
             report.findings.push(pair);
         }
         review(&mut report, &[row.namespace], 10, true, |_, _| {

@@ -103,8 +103,12 @@ case "${1:-}" in
     CLIO_STATE_FILE="$state_dir/${1#--}-state"
     if [[ $# -eq 2 ]]; then
       # A successful older drill must not clear a failed latest-generation drill.
-      CLIO_STATE_FILE="$state_dir/selected-drill-state"
-      subject="selected recovery drill"
+      if [[ ! "$2" =~ ^clio-v1-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{64}\.db\.age$ ]]; then
+        echo "invalid recovery generation" >&2
+        exit 2
+      fi
+      CLIO_STATE_FILE="$state_dir/selected-drill-$2-state"
+      subject="selected recovery drill ${2:8:16} (${2:25:8})"
     fi
     mkdir -p "$state_dir" || problems+=("cannot create recovery alert directory")
     export CLIO_DB_PATH CLIO_SPOOL
@@ -139,7 +143,7 @@ if [[ -f "$CLIO_AUTOLINK_LOG" ]]; then
   # healthy run ends with its summary line, so its absence at the end of the log IS
   # the fault signal. Requires the cron entry to run plain `clio auto-link` (not
   # --json) with stderr redirected into the log — see docs/operations/deployment.md.
-  if ! tail -1 "$CLIO_AUTOLINK_LOG" | grep -q "Auto-link complete"; then
+  if ! tail -1 "$CLIO_AUTOLINK_LOG" | grep "Auto-link complete" >/dev/null; then
     problems+=("auto-link's last run did not finish cleanly; inspect $CLIO_AUTOLINK_LOG locally")
   fi
 else
@@ -150,7 +154,7 @@ fi
 # Ansible manages part of this crontab. If a playbook rewrites the file, the Clio
 # entry disappears and linking stops with no other symptom.
 if command -v crontab >/dev/null 2>&1; then
-  if ! crontab -l 2>/dev/null | grep -q "clio auto-link"; then
+  if ! crontab -l 2>/dev/null | grep "clio auto-link" >/dev/null; then
     problems+=("the clio auto-link cron entry is MISSING from the crontab")
   fi
 fi

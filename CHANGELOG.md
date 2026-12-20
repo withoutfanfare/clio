@@ -9,12 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Clio’s Memory health view shows acknowledged suggestions, repeated
+  deliveries and explicit feedback. Rate or mute suggestions, or try a
+  local comparison with nine fictional questions.
+- The macOS app installer accepts `CLIO_UI_TARBALL` for an authorised,
+  lockfile-verified copy of the private UI package.
+- An [offline benchmark](scripts/bench/resume-eval.md#offline-quality-comparison)
+  compares two CLI builds on the same 250 retrieval cases.
+- Local previews flag repeated reminders and project facts due for verification.
 - [Memory health](docs/guides/housekeeping.md) previews duplicates, retired
   projects, outdated workflows, conflicting claims and stale follow-ups.
   The desktop shows the evidence. Scheduled scans use no paid models and
   leave memories unchanged.
 
 ### Changed
+
+- Deferred resume prioritises evidence relevant to the task and limits
+  automatic context per request and session. Explicit search remains available.
+- Session capture skips unchanged routine work. New temporary diagnoses expire
+  after 14 days and short-lived completion evidence after three days.
+- The desktop can reconnect to Atlas on a later read after losing its bridge.
+  It never retries an uncertain write automatically.
 
 **Memory quality and recovery (2026-12-18)**
 - The inbox groups proposals by the existing memory. Confirm matching

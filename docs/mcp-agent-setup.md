@@ -559,7 +559,7 @@ Once connected, AI agents have access to Clio's MCP tools. Each read or list too
 
 ### A smaller tool list (`CLIO_MCP_TOOLS`)
 
-Many clients load every tool definition into the model's context at the start of each session. Clio's full list is 29 tools and about 7,000 tokens. Set the environment variable `CLIO_MCP_TOOLS=core` on the `clio-mcp` process to offer only the eleven everyday tools, about 3,900 tokens:
+Many clients load every tool definition into the model's context at the start of each session. Clio's full list is 31 tools. Set the environment variable `CLIO_MCP_TOOLS=core` on the `clio-mcp` process to offer only the eleven everyday tools, about 3,900 tokens:
 
 `memory_recall`, `memory_search`, `memory_get`, `memory_remember`, `memory_update`, `memory_resume`, `memory_context`, `memory_action`, `memory_feedback`, `memory_archive`, `memory_unarchive`
 

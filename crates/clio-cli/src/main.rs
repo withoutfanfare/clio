@@ -3488,6 +3488,18 @@ fn cmd_action(
     Ok(())
 }
 
+fn review_text(value: &str) -> String {
+    let mut text = String::new();
+    for ch in value.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            text.extend(ch.escape_default());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
 fn cmd_inbox(
     db_path: Option<&str>,
     json: bool,
@@ -3513,32 +3525,64 @@ fn cmd_inbox(
                 for group in groups {
                     println!("\n{} capture(s)", group.items.len());
                     if let Some(target) = group.current {
-                        println!("Current memory {} · {}\n{}", target.id,
-                            target.title.as_deref().unwrap_or("Untitled"), target.content);
+                        println!(
+                            "Current memory {} · {}\n{}",
+                            review_text(&target.id),
+                            review_text(target.title.as_deref().unwrap_or("Untitled")),
+                            review_text(&target.content)
+                        );
                     }
                     for proposal in group.items {
                         let item = proposal.item;
-                        println!("{} · {} · {} · {}", item.id, item.suggested_namespace,
-                            item.suggested_title.as_deref().unwrap_or(&item.suggested_kind), item.created_at);
+                        println!(
+                            "{} · {} · {} · {}",
+                            review_text(&item.id),
+                            review_text(&item.suggested_namespace),
+                            review_text(item.suggested_title.as_deref().unwrap_or("Untitled")),
+                            review_text(&item.created_at)
+                        );
+                        println!(
+                            "Suggested kind {} · tags {}",
+                            review_text(&item.suggested_kind),
+                            review_text(&item.suggested_tags.join(", "))
+                        );
                         println!("Proposal revision {}", item.proposal_revision);
                         if proposal.changed_target {
-                            println!("The original changed. Use separate with the comparison revision to keep this capture.");
+                            println!(
+                                "The original changed. Use separate with the comparison revision to keep this capture."
+                            );
                         } else if proposal.missing_target {
-                            println!("The original was deleted. Use separate to keep this capture.");
+                            println!(
+                                "The original was deleted. Use separate to keep this capture."
+                            );
                         }
-                        if let (Some(reason), Some(revision)) = (proposal.reason, proposal.revision) {
+                        if let (Some(reason), Some(revision)) = (proposal.reason, proposal.revision)
+                        {
                             println!("{} · revision {revision}", reason.replace('_', " "));
                         }
-                        println!("{}", item.content);
+                        println!("{}", review_text(&item.content));
                     }
                     if let Some(next) = group.next_cursor {
-                        println!("More captures available with --proposal-cursor '{}'", next.replace('\'', "'\\''"));
+                        println!(
+                            "More captures available with --proposal-cursor '{}'",
+                            review_text(&next).replace('\'', "'\\''")
+                        );
                     }
                 }
             }
         }
-        InboxSubcommand::Resolve { id, decision, revision } => {
-            let memory = review::resolve_duplicate(&conn, &id, &decision, &revision, &settings::load(&path)?)?;
+        InboxSubcommand::Resolve {
+            id,
+            decision,
+            revision,
+        } => {
+            let memory = review::resolve_duplicate(
+                &conn,
+                &id,
+                &decision,
+                &revision,
+                &settings::load(&path)?,
+            )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&memory)?);
             } else {
@@ -4516,7 +4560,7 @@ fn print_memory_card(m: &Memory) {
 
 fn print_review_item(item: &review::ReviewItem) {
     let title_display = item.suggested_title.as_deref().unwrap_or("Untitled");
-    let header = format!(" [review] {} ", title_display);
+    let header = format!(" [review] {} ", review_text(title_display));
     let pad = BOX_WIDTH.saturating_sub(header.len() + 2);
 
     println!(
@@ -4525,30 +4569,31 @@ fn print_review_item(item: &review::ReviewItem) {
         "\u{2500}".repeat(pad)
     );
 
-    print_field("id", &item.id);
-    print_field("proposal revision", &item.proposal_revision);
-    print_field("status", &item.status);
-    print_field("namespace", &item.suggested_namespace);
-    print_field("kind", &item.suggested_kind);
+    let field = |key: &str, value: &str| print_field(key, &review_text(value));
+    field("id", &item.id);
+    field("proposal revision", &item.proposal_revision);
+    field("status", &item.status);
+    field("namespace", &item.suggested_namespace);
+    field("kind", &item.suggested_kind);
 
     if !item.suggested_tags.is_empty() {
-        print_field("tags", &item.suggested_tags.join(", "));
+        field("tags", &item.suggested_tags.join(", "));
     }
 
-    print_field("importance", &item.suggested_importance.to_string());
+    field("importance", &item.suggested_importance.to_string());
 
     if let Some(conf) = item.suggested_confidence {
-        print_field("confidence", &format!("{conf:.2}"));
+        field("confidence", &format!("{conf:.2}"));
     }
 
     if let Some(ref route) = item.source_route {
-        print_field("source", route);
+        field("source", route);
     }
 
-    print_field("created", &item.created_at);
+    field("created", &item.created_at);
 
     if let Some(ref reviewed) = item.reviewed_at {
-        print_field("reviewed", reviewed);
+        field("reviewed", reviewed);
     }
 
     // Divider
@@ -4557,7 +4602,7 @@ fn print_review_item(item: &review::ReviewItem) {
     // Summary
     if let Some(ref summary) = item.suggested_summary {
         for line in summary.lines() {
-            println!("\u{2502} {line}");
+            println!("\u{2502} {}", review_text(line));
         }
         println!("\u{251c}\u{2500}\u{2500}\u{2500}");
     }
@@ -4570,7 +4615,7 @@ fn print_review_item(item: &review::ReviewItem) {
         item.content.clone()
     };
     for line in preview.lines() {
-        println!("\u{2502} {line}");
+        println!("\u{2502} {}", review_text(line));
     }
 
     // Bottom border
@@ -5660,6 +5705,14 @@ mod tests {
 #[cfg(test)]
 mod resume_delivery_cli_tests {
     use super::*;
+
+    #[test]
+    fn inbox_escapes_cursor_controls_and_direction_overrides() {
+        assert_eq!(
+            super::review_text("café\x1b[2J\r\n\u{202e}"),
+            r"café\u{1b}[2J\r\n\u{202e}"
+        );
+    }
 
     #[test]
     fn deferred_resume_requires_session_and_acknowledgement_requires_ids() {

@@ -77,8 +77,10 @@ def board_change(content, *, reminder=False):
         if reminder:
             if (re.search(r"\b(check|confirm|verify|review)\b", sentence)
                     and re.search(r"\b(team|members|starters)\b", sentence)
-                    and (re.search(r"\b(?:new|members?['’]?|alphabetical)\s+(?:order(?:ing)?|sort(?:ing)?)\b",
-                                   sentence) or alphabetical)):
+                    and (re.search(
+                        r"\b(?:member(?:s['’]?|['’]s)?\s+(?:order(?:ing)?|sort(?:ing)?)|"
+                        r"(?:order(?:ing)?|sort(?:ing)?)\s+(?:of|for)\s+(?:the\s+)?(?:board\s+)?members|"
+                        r"new\s+order\s+with\s+the\s+team)\b", sentence) or alphabetical)):
                 return True
         elif alphabetical and re.search(r"\b(?:order|sort|list)(?:s|ed|ing)?\b", sentence):
             return True

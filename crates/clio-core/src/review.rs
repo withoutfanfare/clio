@@ -468,17 +468,13 @@ fn read_groups(conn: &Connection, mut rows: rusqlite::Rows) -> Result<Vec<Review
         }
         let group = groups.last_mut().expect("group created on first row");
         let twin = twin_status(conn, &item)?;
-        let (reason, revision) = match &group.current {
-            Some(target) => (
-                Some(crate::capture::review_reason(&target.content, &item.content).to_string()),
-                Some(comparison_revision(target, &item)?),
-            ),
-            None => match &twin {
-                TwinStatus::Changed(revision) => {
-                    (Some("possible_conflict".into()), Some(revision.clone()))
-                }
-                _ => (None, None),
-            },
+        let revision = displayed_revision(&item, &twin, group.current.as_ref())?;
+        let reason = match twin {
+            TwinStatus::Changed(_) => Some("possible_conflict".into()),
+            TwinStatus::Missing => None,
+            _ => group.current.as_ref().map(|target| {
+                crate::capture::review_reason(&target.content, &item.content).to_string()
+            }),
         };
         group.items.push(ReviewProposal {
             missing_target: matches!(twin, TwinStatus::Missing),
@@ -617,18 +613,17 @@ fn approve(
         }
         let separate = matches!(resolution, Some(("separate", _)));
         let comparison = if let Some(("separate", revision)) = resolution {
-            let expected = match twin_status(conn, &item)? {
+            let twin = twin_status(conn, &item)?;
+            let expected = match twin {
                 TwinStatus::Missing => Some(item.proposal_revision.clone()),
-                TwinStatus::Changed(snapshot) => Some(snapshot),
+                TwinStatus::Changed(_) => displayed_revision(&item, &twin, None)?,
                 TwinStatus::Other
                     if item.metadata.get("canonical_memory_id").is_none()
                         && item.metadata.get("revive_memory_id").is_none()
                         && item.metadata["possible_duplicate_of"].is_string() =>
                 {
-                    match comparison_target(conn, &item)? {
-                        Some(target) => Some(comparison_revision(&target, &item)?),
-                        None => Some(item.proposal_revision.clone()),
-                    }
+                    displayed_revision(&item, &twin, comparison_target(conn, &item)?.as_ref())?
+                        .or_else(|| Some(item.proposal_revision.clone()))
                 }
                 _ => None,
             };
@@ -723,13 +718,20 @@ fn approve(
                 open_attention_from_metadata(conn, &memory, attention_data.as_ref())?;
                 return Ok((memory, false));
             }
-            if crate::repository::find_content_duplicate(
-                conn,
-                &item.suggested_namespace,
-                &item.content,
-            )?
-            .is_some()
-            {
+            // Historical copies must neither block nor be revived by a correction.
+            let duplicate: bool = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM memories m
+                    WHERE namespace = ?1 AND length(content) = length(?2) AND content = ?2
+                    AND archived_at IS NULL
+                    AND (valid_from IS NULL OR julianday(valid_from) <= julianday('now'))
+                    AND (valid_until IS NULL OR julianday(valid_until) > julianday('now')) {})",
+                    crate::knowledge::CURRENT_SQL
+                ),
+                params![item.suggested_namespace, item.content],
+                |row| row.get(0),
+            )?;
+            if duplicate {
                 return Err(ClioError::Conflict(
                     "this content is already stored. Review the existing fact".into(),
                 ));
@@ -780,7 +782,7 @@ fn approve(
             return Ok((memory, true));
         }
 
-        if !upsert && !separate {
+        if !upsert && !separate && comparison.is_none() {
             if let Some(existing_id) = crate::repository::find_content_duplicate(
                 conn,
                 &item.suggested_namespace,
@@ -973,6 +975,36 @@ fn open_attention_from_metadata(
         },
     )?;
     Ok(())
+}
+
+fn displayed_revision(
+    item: &ReviewItem,
+    twin: &TwinStatus,
+    current: Option<&ReviewTarget>,
+) -> Result<Option<String>> {
+    match twin {
+        TwinStatus::Changed(snapshot) => Ok(Some(snapshot.clone())),
+        TwinStatus::Missing => Ok(None),
+        _ => current
+            .map(|target| comparison_revision(target, item))
+            .transpose(),
+    }
+}
+
+/// Reject only the proposal and comparison the reviewer saw.
+pub fn reject_review_checked(conn: &Connection, id: &str, revision: &str) -> Result<ReviewItem> {
+    crate::db::with_savepoint(conn, "reject_review", || {
+        let item = get_review(conn, id)?;
+        let twin = twin_status(conn, &item)?;
+        let target = comparison_target(conn, &item)?;
+        let expected = displayed_revision(&item, &twin, target.as_ref())?;
+        if expected.as_deref().unwrap_or(&item.proposal_revision) != revision {
+            return Err(ClioError::Conflict(
+                "The capture or its match changed. Refresh before rejecting it.".into(),
+            ));
+        }
+        reject_review(conn, id)
+    })
 }
 
 /// Reject a review item.
@@ -1665,7 +1697,7 @@ mod comparison_tests {
             let (conn, old) = setup();
             let item = queue_for_review(&conn, &serde_json::from_value(json!({
                 "content":"Original wording", "suggested_namespace":old.namespace, "suggested_kind":old.kind,
-                "source_route":"agent", "source_ref":"original", "metadata":{(key):old.id}
+                "source_route":"agent", "source_ref":"original", "metadata":{"possible_duplicate_of":old.id, (key):old.id}
             })).unwrap()).unwrap();
             let separate = |revision: &str| {
                 resolve_duplicate(&conn, &item.id, "separate", revision, &Settings::default())
@@ -1979,6 +2011,69 @@ mod comparison_tests {
                 existing.content
             );
         }
+    }
+
+    #[test]
+    fn checked_rejection_rechecks_the_proposal_and_current_memory() {
+        let (conn, old) = setup();
+        let item = queue(&conn, &old, "New proposal", "proposal");
+        let revision = || {
+            group_for_review(&conn, &item.id).unwrap()[0].items[0]
+                .revision
+                .clone()
+                .unwrap()
+        };
+        let initial = revision();
+        conn.execute("UPDATE memories SET content='New fact'", [])
+            .unwrap();
+        assert!(reject_review_checked(&conn, &item.id, &initial).is_err());
+        let refreshed = revision();
+        conn.execute("UPDATE review_queue SET content='Revised proposal'", [])
+            .unwrap();
+        assert!(reject_review_checked(&conn, &item.id, &refreshed).is_err());
+        assert_eq!(get_review(&conn, &item.id).unwrap().status, "pending");
+        assert_eq!(
+            reject_review_checked(&conn, &item.id, &revision())
+                .unwrap()
+                .status,
+            "rejected"
+        );
+    }
+
+    #[test]
+    fn expired_copy_does_not_block_or_receive_a_correction() {
+        let (conn, old) = setup();
+        let entry = queue(&conn, &old, "Poll hourly.", "proposal");
+        conn.execute("UPDATE review_queue SET source_ref=NULL", [])
+            .unwrap();
+        let expired = repository::remember(
+            &conn,
+            &serde_json::from_value(json!({
+                "namespace": old.namespace, "kind":"fact", "content": entry.content,
+                "valid_until":"2000-01-01T00:00:00Z"
+            }))
+            .unwrap(),
+            &Settings::default(),
+        )
+        .unwrap();
+        let page = group_for_review(&conn, &entry.id).unwrap();
+        let revision = page[0].items[0].revision.as_deref().unwrap();
+        let new = resolve_duplicate(
+            &conn,
+            &entry.id,
+            "supersede",
+            revision,
+            &Settings::default(),
+        )
+        .unwrap();
+        assert_ne!(new.id, expired.id);
+        assert_eq!(new.content, entry.content);
+        assert!(
+            repository::get_raw(&conn, &expired.id)
+                .unwrap()
+                .valid_until
+                .is_some()
+        );
     }
 
     #[test]

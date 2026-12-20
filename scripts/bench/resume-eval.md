@@ -19,6 +19,81 @@ scripts/bench/resume-eval.py run --private "$PRIV" --arms "$PRIV/arms.json" --ru
 Python standard library only. No paid model calls: capture is forced off and the
 script refuses any embedding provider other than the local model.
 
+## Offline quality comparison
+
+Use `quality-eval.py` for a quick regression check before replaying private
+prompts. Save the baseline binary **before** changing the code. Run the
+following commands from the checkout root in the same shell.
+
+```sh
+work=$(mktemp -d)
+cargo build --locked -p clio-cli
+cp target/debug/clio "$work/before"
+python3 -B scripts/bench/quality-eval.py --clio "$work/before" --output "$work/baseline.json"
+
+# After the change
+cargo build --locked -p clio-cli
+python3 -B scripts/bench/quality-eval.py --clio target/debug/clio \
+  --baseline "$work/baseline.json" --output "$work/candidate.json"
+```
+
+Each run creates an isolated synthetic database with embeddings and capture
+disabled. The 250 cases include 215 answerable questions and 35 where
+Clio should stay quiet. The 50 held-out cases use different project names
+but share question templates. The empty-context control makes no model calls.
+
+Compare `total`, `category`, `split` and `comparison`. The runner rejects
+incompatible fixtures or incomplete baseline results and requires new output
+paths. `hit` checks whether the expected text appears at startup or on the
+prompt after acknowledging the items rendered at startup. `top_hit` checks
+the complete answer in the first item of a separate prompt before acknowledgement. `useful_fraction` is hits divided by items shown.
+It measures retrieval against the fixture, never a person's judgement.
+Timings include local CLI startup and exclude the remote bridge.
+
+### Local comparison on 20 December 2026
+
+The previous build was frozen at `6c0682b`. Both runs used fixture
+`e06c5a4ebc2cc8ae0badf39d987625dbcbc09f4f807aaf7acf4f1797ec998aaa`.
+The empty control supplied zero answers and stayed silent on all 35 negatives.
+
+| Measure | Previous | Revised |
+| --- | ---: | ---: |
+| Expected answer shown | 215/215 | 215/215 |
+| Expected answer first | 150/215 | 210/215 |
+| First on held-out project names | 30/43 | 42/43 |
+| Correctly silent | 14/35 | 35/35 |
+| Cases showing a stale answer | 8 | 0 |
+| Cross-workspace results | 0 | 0 |
+| Items shown | 666 | 225 |
+| Total rendered characters | 124,930 | 45,728 |
+| Prompt latency, 95th percentile | 17.98 ms | 22.63 ms |
+
+The CI command adds `--check`. It requires all 250 cases, every expected
+answer, at least 95% first-place accuracy and 95% silence, at least 80%
+answer hits per item, and no stale or wrong-workspace results. Timing
+varies by machine and is reported separately.
+
+A [second set of 29 conversational questions](../../crates/clio-core/tests/conversation.rs)
+was written independently and then used to correct regressions. With keywords
+alone, both builds retrieved all required evidence for 22 of 25 questions.
+With the local MiniLM model, complete answers rose from 22 to 24 of 25.
+One paraphrase about obscuring personal details still returned nothing.
+All four negative cases stayed quiet with the revised build in both modes.
+These are retrieval tests. Whether the notes help people finish real work
+requires independent use and feedback.
+
+### Desktop exercise
+
+To regenerate the desktop comparison, use the two binaries to render nine
+synthetic cases. Check the generated questions and their answer alternatives
+in `ui/src/components/QualityTrial.vue` before updating the bundled fixture.
+
+```sh
+python3 -B scripts/bench/quality-eval.py --clio target/debug/clio \
+  --trial-before "$work/before" --output "$work/qualityTrial.ts"
+diff -u ui/src/utils/qualityTrial.ts "$work/qualityTrial.ts"
+```
+
 ## The private directory
 
 Prompts, labels, snapshots and results are private data. They live in one

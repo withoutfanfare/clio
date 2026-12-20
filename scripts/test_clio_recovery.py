@@ -119,7 +119,21 @@ class TestRecovery(unittest.TestCase):
         self.env["TMPDIR"] = scratch
         db.execute("UPDATE memories SET archived_at = datetime('now')")
         db.commit()
-        self.invoke("--backup")  # an archived memory is still worth recovering
+        # Simulate loss of the readback after a successful upload.
+        code = """
+import runpy, sys
+module = runpy.run_path(sys.argv[1])
+def timeout(*args):
+    raise TimeoutError
+module['main'].__globals__['download'] = timeout
+module['main']('--backup')
+"""
+        failed = subprocess.run([sys.executable, "-c", code, CHECK.with_name("clio-recovery.py")],
+                                cwd=self.root, env=self.env, capture_output=True)
+        self.assertIn(b"TimeoutError", failed.stderr)
+        [pending] = self.remote.iterdir()
+        self.invoke("--backup")
+        self.assertEqual(list(self.remote.iterdir()), [pending])
         self.invoke("--check-backup")
         self.invoke("--drill")
         [uploaded] = self.remote.iterdir()
@@ -131,6 +145,13 @@ class TestRecovery(unittest.TestCase):
         self.invoke("--rotate-backups", False)
         self.assertIn("(stale)", self.invoke("--drill"))
         self.assertTrue(old.exists())
+        future = self.remote / ("clio-v1-20990101T000000Z-" + old.name.split("-")[-1])
+        future.write_bytes(old.read_bytes())
+        self.invoke("--drill", False)
+        self.invoke("--drill", False, future.name)
+        self.invoke("--drill", True, old.name)
+        self.invoke("--rotate-backups", False)
+        future.unlink()
         unrelated = self.remote / "unrelated.db.age"
         unrelated.write_text("keep")
         malformed = self.remote / ("clio-v1-99991232T120000Z-" + old.name.split("-")[-1])
@@ -246,6 +267,11 @@ module['main']('--backup')
         self.assertIn("Expired processing", self.invoke("--check-spool", False))
         claimed.rename(self.spool / "dead" / claimed.name)
         self.assertIn("Dead capture", self.invoke("--check-spool", False))
+        os.mkfifo(queued)
+        faults = self.invoke("--check-spool", False)
+        self.assertIn("Unreadable capture", faults)
+        self.assertIn("Dead capture", faults)
+        queued.unlink()
         claimed.touch()
         os.utime(claimed, (time.time() - 2000,) * 2)
         queued.write_text(json.dumps({"digest": "private fixture", "created_at": "2020-01-01T00:00:00Z"}))

@@ -218,6 +218,25 @@ fn follow_ups_respect_due_dates_reminders_and_status_and_use_only_local_evidence
     .unwrap();
     let report = preview(&path, Cadence::Weekly, None).unwrap();
     assert_eq!(report.findings[0].records[1].id, "later");
+    db.execute_batch(
+        "INSERT INTO memory_links(from_memory_id,to_memory_id,relationship,created_at)
+         VALUES ('not-done','later','contradicts',datetime('now'));",
+    )
+    .unwrap();
+    let disputed = preview(&path, Cadence::Weekly, None).unwrap();
+    let aged = disputed
+        .findings
+        .iter()
+        .find(|f| f.category == "follow_up")
+        .unwrap();
+    assert_eq!(aged.records.len(), 1);
+    db.execute(
+        "UPDATE memories SET archived_at=datetime('now') WHERE id='not-done'",
+        [],
+    )
+    .unwrap();
+    let clear = preview(&path, Cadence::Weekly, None).unwrap();
+    assert_eq!(clear.findings[0].records[1].id, "later");
     assert_eq!(
         db.query_row(
             "SELECT status FROM attention_items WHERE memory_id='open'",
@@ -343,10 +362,93 @@ fn stale_workflow_feedback_uses_its_recorded_revision() {
         [],
     )
     .unwrap();
-    assert!(
-        preview(&path, Cadence::Monthly, None)
+    let after = preview(&path, Cadence::Monthly, None).unwrap();
+    assert_eq!(after.findings.len(), 1);
+    assert_eq!(
+        after.findings[0].category, "revalidation",
+        "age alone is no longer a workflow complaint"
+    );
+}
+
+#[test]
+fn age_checks_are_bounded_per_project_and_local_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    for id in [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "important",
+        "pinned",
+        "decision",
+        "current",
+        "private",
+    ] {
+        record(&db, id, "project:a", &format!("Unique {id}"));
+    }
+    record(&db, "another", "project:b", "Regional");
+    record(&db, "general", "global", "Universal");
+    db.execute_batch(
+        "UPDATE memories SET importance=5 WHERE id='important';
+         UPDATE memories SET kind='decision' WHERE id='decision';
+         UPDATE memories SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now','-89 days') WHERE id='current';
+         UPDATE memories SET metadata_json=json_object(id,1) WHERE id IN ('pinned','private');",
+    ).unwrap();
+    let ids = |cadence| {
+        preview(&path, cadence, None)
             .unwrap()
             .findings
-            .is_empty()
-    );
+            .into_iter()
+            .filter(|f| f.category == "revalidation")
+            .map(|f| {
+                assert!(!f.records[0].provider_eligible);
+                f.records[0].id.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(ids(Cadence::Weekly).is_empty());
+    for cadence in [Cadence::Monthly, Cadence::Quarterly, Cadence::Historical] {
+        assert_eq!(ids(cadence), ["a", "b", "c", "d", "important", "another"]);
+    }
+}
+
+#[test]
+fn repeated_delivery_needs_distinct_sessions_since_the_last_action() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    record(&db, "task", "project:demo", "Check inventory");
+    db.execute_batch(
+        "UPDATE memories SET kind='task',updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now','-7 days');
+         INSERT INTO attention_items(id,memory_id,namespace,created_at,updated_at,due_at)
+         SELECT 'a',id,namespace,created_at,updated_at,updated_at FROM memories;",
+    )
+    .unwrap();
+    let event = |id, session, actor, kind, days| {
+        db.execute(
+            "INSERT INTO memory_events(id,memory_id,session_id,actor,event_type,reason,created_at)
+             VALUES (?1,'task',?2,?3,?4,'overdue',strftime('%Y-%m-%dT%H:%M:%SZ','now',?5))",
+            [id, session, actor, kind, days],
+        )
+        .unwrap();
+    };
+    let findings = || preview(&path, Cadence::Weekly, None).unwrap().findings;
+    for id in ["one", "two"] {
+        event(id, id, "resume:ack", "surfaced", "-5 days");
+    }
+    event("retry", "two", "resume:ack", "surfaced", "-5 days");
+    event("old", "previous", "resume:ack", "surfaced", "-9 days");
+    event("preview", "three", "resume", "surfaced", "-3 days");
+    assert!(findings().is_empty());
+    event("delivered", "three", "resume:ack", "surfaced", "-3 days");
+    let review = findings();
+    assert_eq!(review.len(), 1);
+    assert_eq!(review[0].category, "follow_up");
+    assert!(review[0].reason.contains("3 sessions"));
+    assert!(!review[0].records[0].provider_eligible);
+    event("acted", "other", "user", "acted", "-1 day");
+    assert!(findings().is_empty());
 }

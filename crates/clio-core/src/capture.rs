@@ -32,7 +32,7 @@ pub enum CaptureResult {
 /// The structured output returned by the LLM classification step.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClassificationResult {
-    /// Memory kind — one of note, fact, decision, summary, task, observation, constraint, receipt.
+    /// Memory kind — one of note, fact, decision, summary, task, observation, constraint, preference, receipt.
     pub kind: String,
     /// Concise label (max 240 chars).
     pub title: String,
@@ -105,16 +105,18 @@ impl DistilledAttention {
 /// passed, reads that exclude expired rows leave the note out — today that is
 /// resume and context briefs, ordinary recall, search, recent lists, the
 /// attention overview and link suggestions. Nothing is deleted.
-pub const STATUS_LIFETIME_DAYS: i64 = 30;
+pub const STATUS_LIFETIME_DAYS: i64 = 3;
+pub const DEBUG_LIFETIME_DAYS: i64 = 14;
 
-/// How long a distilled memory stays true. Anything the model does not mark
-/// `status` — including output from before this field existed — is durable.
+/// Automatic capture keeps unlabelled and legacy knowledge durable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Lifetime {
     /// True on the day it was written (a PR passed, a release went out) and
     /// stale soon after, so it expires after [`STATUS_LIFETIME_DAYS`].
     Status,
+    /// Temporary diagnosis with enough evidence to help resume debugging.
+    Debug,
     #[default]
     #[serde(other)]
     Durable,
@@ -150,8 +152,7 @@ pub struct DistilledMemory {
     /// (a Clio memory/attention ID). Fuzzy targets are never auto-completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolves: Option<String>,
-    /// Whether this is durable knowledge or a point-in-time status note.
-    /// Receipts and open loops are always durable.
+    /// Expiry policy. Decisions, preferences, constraints, receipts and open loops stay durable.
     #[serde(default)]
     pub lifetime: Lifetime,
 }
@@ -171,9 +172,13 @@ impl DistilledMemory {
         if let Some(attention) = &self.attention {
             metadata.insert("attention".into(), serde_json::to_value(attention)?);
         }
-        if self.lifetime == Lifetime::Status {
-            let until =
-                time::OffsetDateTime::now_utc() + time::Duration::days(STATUS_LIFETIME_DAYS);
+        let days = match self.lifetime {
+            Lifetime::Status => STATUS_LIFETIME_DAYS,
+            Lifetime::Debug => DEBUG_LIFETIME_DAYS,
+            Lifetime::Durable => return Ok(()),
+        };
+        if self.attention.is_none() && !protected_kind(&self.kind) {
+            let until = time::OffsetDateTime::now_utc() + time::Duration::days(days);
             if let Ok(until) = until.format(&time::format_description::well_known::Rfc3339) {
                 metadata.insert("valid_until".into(), serde_json::json!(until));
             }
@@ -219,7 +224,7 @@ pub(crate) fn expiry_from_metadata(metadata: &serde_json::Value) -> Option<Strin
 const CLASSIFICATION_SYSTEM_PROMPT: &str = r#"You are a memory classification assistant. Given unstructured text, you extract structured fields for storage in a knowledge base.
 
 Respond ONLY with a JSON object containing these fields:
-- "kind": one of "note", "fact", "decision", "summary", "task", "observation", "constraint"
+- "kind": one of "note", "fact", "decision", "summary", "task", "observation", "constraint", "preference"
 - "title": a concise label (max 240 characters)
 - "summary": a one-sentence summary (max 1000 characters)
 - "tags": an array of 1 to 5 lowercase tags
@@ -261,14 +266,14 @@ Emit at most 3 knowledge items, including suggested follow-ups. Most sessions yi
 
 Each memory has these fields:
 - "content": self-contained evidence, understandable without the session
-- "kind": "note", "fact", "decision", "task", "observation" or "constraint"
+- "kind": "note", "fact", "decision", "task", "observation", "constraint" or "preference"
 - "title": stable, specific topic label (max 240 characters)
 - "summary": one sentence (max 1000 characters)
 - "tags": 1 to 5 lowercase tags with hyphens instead of spaces
 - "namespace": "project:<slug>" or "topic:<slug>". Use "global" for explicitly cross-project information. A user preference for every project always belongs to "global" regardless of the project header.
 - "importance": integer 1 to 5. Use 3 for normal knowledge, 4 for important decisions or hard-won facts, 5 for critical invariants and risks, 1 or 2 for minor details
 - "confidence": float 0 to 1 for how certain you are this is worth keeping
-- "lifetime": "durable", except for completion evidence below
+- "lifetime": "durable" by default. Use "debug" for reproducible temporary diagnostic evidence that will help the next investigation (14 days). Keep lasting fixes and decisions durable. Reserve "status" for completion evidence below.
 - "attention": required on every "task". Put the follow-up fields below inside this nested JSON object.
 
 OPEN LOOPS AND FOLLOW-UPS
@@ -725,6 +730,7 @@ fn classification_from_value(v: &serde_json::Value, allow_receipt: bool) -> Clas
         "task",
         "observation",
         "constraint",
+        "preference",
     ];
     if allow_receipt {
         valid_kinds.push("receipt");
@@ -905,22 +911,20 @@ fn parse_numbered(raw: &str) -> Result<Vec<(usize, DistilledMemory)>> {
                 .map(String::from);
             // A generic activity title is weak evidence of noise. Never let
             // it discard an obligation or evidence of completion.
-            if c.kind != "receipt"
-                && attention.is_none()
+            if attention.is_none()
                 && resolves.is_none()
-                && is_session_noise(&c.title)
+                && routine_activity(&c.kind, &c.title, &content)
             {
                 return None;
             }
-            // A receipt is the session's record and an open loop must stay
-            // visible until it is closed, so neither may expire.
-            let lifetime = if item["lifetime"].as_str() == Some("status")
-                && c.kind != "receipt"
-                && attention.is_none()
-            {
-                Lifetime::Status
-            } else {
+            let lifetime = if attention.is_some() || protected_kind(&c.kind) {
                 Lifetime::Durable
+            } else {
+                match item["lifetime"].as_str() {
+                    Some("status") => Lifetime::Status,
+                    Some("debug") => Lifetime::Debug,
+                    _ => Lifetime::Durable,
+                }
             };
             Some((
                 index,
@@ -956,6 +960,8 @@ pub const MAX_KNOWLEDGE_ATOMS: usize = 3;
 /// Total ceiling per distillation: five items plus the receipt slot.
 pub const MAX_DISTILLED_MEMORIES: usize = 6;
 
+type TargetResolver<'a> = dyn Fn(&DistilledMemory) -> Option<String> + 'a;
+
 /// Enforce [`MAX_KNOWLEDGE_ATOMS`] over non-receipt atoms. Explicit
 /// commitments rank first, then confirmed completion evidence, ordinary
 /// knowledge and unconfirmed claims, with importance and confidence
@@ -966,7 +972,7 @@ pub const MAX_DISTILLED_MEMORIES: usize = 6;
 /// can tell whether the fourth claim is the first one naming an open task.
 pub(crate) fn cap_distilled_memories(
     memories: Vec<DistilledMemory>,
-    resolves_open: Option<&dyn Fn(&DistilledMemory) -> bool>,
+    resolves_open: Option<&TargetResolver<'_>>,
 ) -> Vec<DistilledMemory> {
     let keep = selected_positions(&memories, resolves_open);
     let mut memories = memories;
@@ -981,7 +987,7 @@ pub(crate) fn cap_distilled_memories(
 
 fn selected_positions(
     memories: &[DistilledMemory],
-    resolves_open: Option<&dyn Fn(&DistilledMemory) -> bool>,
+    resolves_open: Option<&TargetResolver<'_>>,
 ) -> Vec<usize> {
     if resolves_open.is_none()
         && memories.iter().filter(|m| m.kind != "receipt").count() <= MAX_KNOWLEDGE_ATOMS
@@ -990,15 +996,24 @@ fn selected_positions(
     }
     let mut keep = Vec::new();
     let mut ranked = Vec::new();
+    let mut evidence = std::collections::HashSet::new();
     for (i, m) in memories.iter().enumerate() {
         let explicit = m
             .attention
             .as_ref()
             .is_some_and(DistilledAttention::is_explicit);
         let claim = m.resolves.is_some();
-        let confirmed = claim && resolves_open.is_some_and(|open| open(m));
-        let activity =
-            m.lifetime == Lifetime::Status || (m.attention.is_none() && is_session_noise(&m.title));
+        let target = resolves_open.and_then(|open| open(m));
+        let confirmed = target.is_some();
+        // A separate reminder can carry its own date, even with identical
+        // wording. Only collapse repeated evidence without a commitment.
+        if m.attention.is_none()
+            && target.is_some_and(|id| !evidence.insert((id, m.content.as_str())))
+        {
+            continue;
+        }
+        let activity = m.lifetime == Lifetime::Status
+            || (m.attention.is_none() && routine_activity(&m.kind, &m.title, &m.content));
         if resolves_open.is_some() && !confirmed && (m.kind == "receipt" || (!explicit && activity))
         {
             continue;
@@ -1035,6 +1050,73 @@ fn selected_positions(
         );
     }
     keep
+}
+
+fn protected_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "task" | "constraint" | "decision" | "preference" | "receipt"
+    )
+}
+
+// Only reject recognisable activity reports. A refresh that changed a rule
+// or uncovered a failure must still compete for a knowledge slot.
+fn routine_activity(kind: &str, title: &str, content: &str) -> bool {
+    if protected_kind(kind) {
+        return false;
+    }
+    if is_session_noise(title) {
+        return true;
+    }
+    let content = content
+        .trim_end_matches(['.', '!', ' '])
+        .to_ascii_lowercase();
+    if matches!(
+        content.as_str(),
+        "no changes"
+            | "no changes detected"
+            | "all tests passed"
+            | "tests passed"
+            | "lint passed"
+            | "board refreshed"
+            | "workflow unchanged"
+    ) {
+        return true;
+    }
+    let title = title.to_ascii_lowercase();
+    let routine = [
+        "board refresh",
+        "workflow run",
+        "routine check",
+        "status check",
+        "test run",
+    ]
+    .iter()
+    .any(|s| title.contains(s));
+    let unchanged = [
+        "no changes",
+        "no change",
+        "rules are unchanged",
+        "instructions are unchanged",
+        "no changes detected",
+        "no changes to the workflow",
+        "no new findings",
+    ]
+    .iter()
+    .any(|suffix| content.ends_with(suffix));
+    routine
+        && unchanged
+        && ![
+            "failed",
+            "error",
+            "instead",
+            "changed to",
+            "from now on",
+            "except",
+            "must ",
+        ]
+        .iter()
+        .any(|signal| content.contains(signal))
 }
 
 /// True when a distilled memory's title describes the working session or commit
@@ -1365,10 +1447,15 @@ fn store_distillation(
         }
     }
 
-    // An older release numbered only survivors. Check for an exact legacy
-    // sighting before any new occurrence in this batch could match it.
+    // Older captures numbered the parser's survivors before skipping work
+    // records. A receipt can therefore occupy a suffix without being stored.
+    let legacy_positions = source_ref.map(|_| selected_positions(&memories, None));
     let mut references = Vec::with_capacity(keep.len());
-    for (compact, &i) in keep.iter().enumerate() {
+    for &i in &keep {
+        let compact = legacy_positions
+            .as_ref()
+            .and_then(|legacy| legacy.binary_search(&i).ok())
+            .unwrap_or(positions[i]);
         let mut item_ref = source_ref.map(|r| format!("{r}-{}", positions[i]));
         if let Some(reference) = source_ref.filter(|_| compact != positions[i]) {
             let memory = &memories[i];
@@ -1507,6 +1594,42 @@ pub(crate) fn resolution_targets(metadata: &serde_json::Value) -> impl Iterator<
     )
 }
 
+fn prior_revival(
+    conn: &rusqlite::Connection,
+    archived_id: &str,
+) -> Result<Option<(String, String)>> {
+    conn.query_row(
+        "SELECT id, status FROM review_queue
+             WHERE status != 'approved'
+               AND json_extract(metadata_json, '$.revive_memory_id') = ?1
+             ORDER BY status = 'rejected' DESC LIMIT 1",
+        [archived_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Mirror the matching order in match_or_queue while the checkpoint owns
+/// the write lock. A new proposal would consume a knowledge slot.
+pub(crate) fn free_sighting(
+    conn: &rusqlite::Connection,
+    namespace: &str,
+    memory: &DistilledMemory,
+) -> Result<bool> {
+    let content = &memory.content;
+    if crate::repository::find_content_duplicate(conn, namespace, content)?.is_some() {
+        return Ok(memory.attention.is_none());
+    }
+    if crate::repository::find_superseded_duplicate(conn, namespace, content)?.is_some() {
+        return Ok(false);
+    }
+    let Some(id) = crate::repository::find_archived_duplicate(conn, namespace, content)? else {
+        return Ok(false);
+    };
+    Ok(prior_revival(conn, &id)?.is_some())
+}
+
 /// Handle a capture whose content is byte-identical to an archived memory.
 /// The caller has already ruled out a live twin. Returns `None` when no
 /// archived twin exists.
@@ -1555,16 +1678,7 @@ pub(crate) fn propose_revival(
 
         // Whatever already speaks for this memory: a rejection outranks an
         // open proposal, and an approved one no longer counts.
-        let prior: Option<(String, String)> = conn
-            .query_row(
-                "SELECT id, status FROM review_queue
-                 WHERE status != 'approved'
-                   AND json_extract(metadata_json, '$.revive_memory_id') = ?1
-                 ORDER BY status = 'rejected' DESC LIMIT 1",
-                [&archived_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let prior = prior_revival(conn, &archived_id)?;
         match prior {
             Some((_, status)) if status == "rejected" => Ok(Some(ArchivedTwin::Rejected(
                 crate::repository::get_raw(conn, &archived_id)?,
@@ -1722,48 +1836,52 @@ fn confirmed_variant(
 
 /// Only a number governed by a limit can vary. Other numbers identify
 /// the account, version or phase to which the rule applies.
-fn limit_value(words: &[&str], i: usize) -> bool {
-    if i == 0 || !words[i].starts_with(|c: char| c.is_ascii_digit()) {
-        return false;
-    }
-    let limit = |word: &str| matches!(word, "limit" | "maximum" | "minimum");
-    match words[i - 1] {
-        "over" | "under" | "exceed" | "exceeds" | "most" | "least" => true,
-        "of" | "at" | "to" => i >= 2 && limit(words[i - 2]),
-        "is" | "are" | "be" => {
-            // Accept "the limit for account 4 is 30", but not "the
-            // limit applies when account is 4" or "HTTP status is 429".
-            let subject = &words[..i - 1];
-            let Some(start) = subject.iter().rposition(|w| limit(w)) else {
-                return false;
-            };
-            let mut tail = &subject[start + 1..];
-            if matches!(tail.last(), Some(&"must" | &"should" | &"will" | &"can")) {
-                tail = &tail[..tail.len() - 1];
-            }
-            tail.is_empty()
-                || (matches!(tail[0], "for" | "per" | "on" | "of")
-                    && !tail.iter().any(|w| {
+fn limit_values(words: &[&str]) -> Vec<bool> {
+    // A clause can contain several identifiers before its actual quantity.
+    // Track its subject once rather than searching back from every number.
+    let mut subject = None;
+    let mut governed = false;
+    let mut values = Vec::with_capacity(words.len());
+    for (i, &word) in words.iter().enumerate() {
+        values.push(governed && word.starts_with(|c: char| c.is_ascii_digit()));
+        let direct = i > 0 && subject == Some(i - 1);
+        governed = match word {
+            "limit" | "maximum" | "minimum" | "exceed" | "exceeds" | "most" | "least" => true,
+            "of" | "at" | "to" => direct,
+            "is" | "are" | "be" => subject.is_some(),
+            // Traffic over a port and work under a ticket are not thresholds.
+            "over" | "under" => {
+                subject.is_some()
+                    || words[i.saturating_sub(4)..i].iter().any(|w| {
                         matches!(
                             *w,
-                            "and"
-                                | "or"
-                                | "when"
-                                | "if"
-                                | "where"
-                                | "unless"
-                                | "while"
-                                | "is"
-                                | "are"
-                                | "be"
-                                | "with"
-                                | "that"
-                                | "which"
+                            "reject"
+                                | "rejects"
+                                | "rejected"
+                                | "block"
+                                | "blocks"
+                                | "blocked"
+                                | "deny"
+                                | "denies"
+                                | "denied"
+                                | "must"
+                                | "never"
                         )
-                    }))
+                    })
+            }
+            _ => false,
+        };
+        match word {
+            "limit" | "maximum" | "minimum" => subject = Some(i),
+            "and" | "or" | "when" | "if" | "where" | "unless" | "while" | "is" | "are" | "be"
+            | "with" | "that" | "which" => subject = None,
+            "for" | "per" | "on" | "of" => {}
+            "must" | "should" | "will" | "can" if matches!(words.get(i + 1), Some(&"be")) => {}
+            _ if direct => subject = None,
+            _ => {}
         }
-        other => limit(other),
     }
+    values
 }
 
 /// Most candidates compared under the checkpoint's write lock.
@@ -1791,12 +1909,13 @@ fn changed_limit(
     }
     let lower = content.to_lowercase();
     let topic = words(&lower);
-    if topic.len() < 5 || !(0..topic.len()).any(|i| limit_value(&topic, i)) {
+    let limits = limit_values(&topic);
+    if topic.len() < 4 || !limits.contains(&true) {
         return Ok(None);
     }
     // Everything but the value must match, so search for all of it.
     let terms: Vec<&str> = (0..topic.len())
-        .filter(|&i| !limit_value(&topic, i))
+        .filter(|&i| !limits[i])
         .map(|i| topic[i])
         .take(12)
         .collect();
@@ -1836,7 +1955,7 @@ fn changed_limit(
             Some((prefix, suffix))
         }
         changed.next().is_none()
-            && limit_value(&topic, i)
+            && limits[i]
             && units(other[i]).is_some_and(|unit| Some(unit) == units(proposed[i]))
     };
     let mut matches = found.items.into_iter().map(|item| item.memory).filter(|m| {
@@ -2323,6 +2442,11 @@ mod tests {
             "The daily limit applies when account is 2.",
             "The retry limit applies if HTTP status is 429.",
             "The retry limit applies if HTTP status is 503.",
+            "Parcel limit is 30.",
+            "Accept traffic over 443.",
+            "Accept traffic over 8443.",
+            "File work under 123.",
+            "File work under 456.",
         ];
         for (i, rule) in rules.iter().enumerate() {
             assert!(matches!(save(rule, i), CaptureResult::Stored(_)), "{rule}");
@@ -2337,6 +2461,7 @@ mod tests {
             (14, "Batches must not exceed 20 parcels."),
             (15, "Refunds must not exceed £200 per customer."),
             (16, "Refunds must not exceed $300 per customer."),
+            (21, "Parcel limit is 20."),
         ] {
             let CaptureResult::Queued(item) = save(changed, rules.len() + i) else {
                 panic!("{changed} must be compared");
@@ -2378,12 +2503,19 @@ mod tests {
                 {"content":"c","importance":4}]"#,
         )
         .unwrap();
-        assert_eq!(parsed.len(), 4, "parsing cannot judge the claim, so it drops nothing");
+        assert_eq!(
+            parsed.len(),
+            4,
+            "parsing cannot judge the claim, so it drops nothing"
+        );
         let settle = |open: bool| -> Vec<String> {
-            cap_distilled_memories(parsed.clone(), Some(&|_: &DistilledMemory| open))
-                .into_iter()
-                .map(|m| m.content)
-                .collect()
+            cap_distilled_memories(
+                parsed.clone(),
+                Some(&|m: &DistilledMemory| m.resolves.clone().filter(|_| open)),
+            )
+            .into_iter()
+            .map(|m| m.content)
+            .collect()
         };
         assert_eq!(settle(false), ["a", "b", "c"]);
         assert_eq!(settle(true), ["Done", "a", "b"]);
@@ -2400,7 +2532,10 @@ mod tests {
         ]"#,
         )
         .unwrap();
-        let kept = cap_distilled_memories(parsed, Some(&|m| m.resolves.as_deref() == Some("open")));
+        let kept = cap_distilled_memories(
+            parsed,
+            Some(&|m| m.resolves.clone().filter(|id| id == "open")),
+        );
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[2].content, "still open");
     }
@@ -2647,9 +2782,40 @@ mod tests {
             crate::occurrences::count_occurrences(&conn, &memory.id).unwrap(),
             1
         );
+        crate::occurrences::record_occurrence(
+            &conn,
+            &memory.id,
+            Some("test"),
+            Some("prior-1"),
+            None,
+        )
+        .unwrap();
+        store_distillation(
+            &conn,
+            text,
+            || {
+                Ok(serde_json::json!([
+                    {"content":""}, {"kind":"receipt","content":"Updated board."},
+                    {"title":"Carrier","content":text,"confidence":1}
+                ])
+                .to_string())
+            },
+            Some("project:demo"),
+            None,
+            "test",
+            Some("prior"),
+            None,
+            None,
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::occurrences::count_occurrences(&conn, &memory.id).unwrap(),
+            2
+        );
         store(text, "different", true).unwrap();
         let occurrences = crate::occurrences::list_occurrences(&conn, &memory.id).unwrap();
-        assert_eq!(occurrences.len(), 2);
+        assert_eq!(occurrences.len(), 3);
         assert!(
             occurrences
                 .iter()
@@ -2692,6 +2858,24 @@ mod tests {
                 ["first", "second", "third"]
             );
         }
+    }
+
+    #[test]
+    fn routine_refresh_does_not_displace_changed_rules_or_follow_ups() {
+        let items = parse_distillation(r#"[
+            {"title":"Board refresh","content":"Refreshed the totals. The rules are unchanged.","importance":5},
+            {"title":"Weekly run","content":"All tests passed!","importance":5},
+            {"title":"Board refresh","kind":"decision","content":"Sort by name from now on.","lifetime":"debug"},
+            {"title":"Board refresh","kind":"constraint","content":"Never change the colours.","lifetime":"status"},
+            {"title":"Board refresh","kind":"task","content":"Check order","attention":{"explicitness":"explicit"}},
+            {"title":"Board refresh","content":"Changed the API route."}
+        ]"#).unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].kind, "decision");
+        assert_eq!(items[1].kind, "constraint");
+        assert_eq!(items[2].kind, "task");
+        assert_eq!(items[3].content, "Changed the API route.");
+        assert!(items.iter().all(|m| m.lifetime == Lifetime::Durable));
     }
 
     #[test]
@@ -3055,6 +3239,12 @@ mod tests {
         };
         let lifetime = |raw: &str| parse_distillation(&format!("[{raw}]")).unwrap()[0].lifetime;
 
+        let preference = parse_distillation(
+            r#"[{"content":"Use British English","kind":"preference","lifetime":"debug"}]"#,
+        )
+        .unwrap();
+        assert_eq!(preference[0].kind, "preference");
+        assert_eq!(preference[0].lifetime, Lifetime::Durable);
         assert_eq!(lifetime(&item("")), Lifetime::Durable);
         assert_eq!(lifetime(&item(r#","lifetime":"status""#)), Lifetime::Status);
         assert_eq!(

@@ -383,14 +383,76 @@ test('a delayed active page cannot restore a pin already confirmed as replaced',
   localStorage.setItem('clio-pinned-ids', JSON.stringify(['old']));
   let finish;
   const store = setup(t, (command, { memoryId }) => {
-    if (command === 'cmd_recent') return new Promise(resolve => { finish = resolve; });
+    if (command === 'cmd_recent') {
+      if (finish) return page([row('replacement')]);
+      return new Promise(resolve => { finish = resolve; });
+    }
     return row(memoryId, { knowledge_state: 'superseded' });
   });
   const pending = store.loadRecent();
   await store.refreshPins();
-  finish(page([row('old'), row('current')]));
+  finish(page([row('old')]));
   await pending;
-  assert.deepEqual(store.items.map(item => item.id), ['current']);
+  assert.deepEqual(store.items.map(item => item.id), ['replacement']);
   assert.equal(store.total, 1);
   assert.equal(store.canLoadMore, false);
+});
+
+test('explicit refresh rechecks a pin outside the loaded page even inside the poll window', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['older']));
+  let state = 'current';
+  const store = setup(t, command => command === 'cmd_recent'
+    ? page([row('first')]) : row('older', { knowledge_state: state }));
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.equal(store.pinnedItems.length, 1);
+  state = 'superseded';
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.deepEqual(store.pinnedIds, []);
+  assert.deepEqual(store.pinnedItems, []);
+});
+
+test('a pin replacement during search retries and caches only the fresh results', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['old']));
+  const queries = [];
+  let finish;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') return row('old', { knowledge_state: 'superseded' });
+    queries.push(args.query);
+    if (finish) return page([row('replacement')]);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const pending = store.searchMemories('query');
+  await store.refreshPins();
+  finish(page([row('old')]));
+  await pending;
+  await store.searchMemories('query');
+  assert.deepEqual(queries, ['query', 'query']);
+  assert.deepEqual(store.items.map(item => item.id), ['replacement']);
+  assert.equal(store.loading, false);
+});
+
+test('a newer search or namespace cancels a stale retry', async t => {
+  const queries = [];
+  let finish;
+  const store = setup(t, (_, args) => {
+    queries.push(args.query);
+    if (args.query === 'fresh') return page([row('latest')]);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const stale = store.searchMemories('stale');
+  store.invalidateSearchCache();
+  await store.searchMemories('fresh');
+  finish(page([row('old')]));
+  await stale;
+  assert.deepEqual(store.items.map(item => item.id), ['latest']);
+  const other = store.searchMemories('other');
+  store.invalidateSearchCache();
+  store.setNamespace('different');
+  finish(page([row('old')]));
+  await other;
+  assert.deepEqual(queries, ['stale', 'fresh', 'other']);
+  assert.deepEqual(store.items, []);
+  assert.equal(store.loading, false);
 });

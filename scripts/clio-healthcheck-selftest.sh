@@ -155,6 +155,12 @@ run_check --check-backup
 ok "failed off-host check alerts" $?
 run_check --check-backup
 grep -q "already alerted" <<<"$OUT"; ok "backup alert is deduplicated" $?
+first="clio-v1-20260101T120000Z-$(printf '%064d' 1).db.age"
+second="clio-v1-20260102T120000Z-$(printf '%064d' 2).db.age"
+run_check --drill "$first"
+run_check --drill "$second"
+[[ -s "$WORK/recovery/selected-drill-$first-state" && -s "$WORK/recovery/selected-drill-$second-state" && "$OUT" != *"already alerted"* ]]
+ok "selected generation failures alert independently" $?
 mkdir -p "$WORK/no-spool"/{dead,pending,processing}
 printf '{"digest": "private spool detail", "created_at": "2020-01-01T00:00:00Z"}\n' > "$WORK/no-spool/pending/job.json"
 run_check --check-spool
@@ -164,6 +170,11 @@ mv "$WORK/no-spool/pending/job.json" "$WORK/no-spool/dead/job.json"
 run_check --check-spool
 if grep -q "already alerted" <<<"$OUT"; then false; else grep -q "dead-lettered" "$WORK/requests"; fi
 ok "a stalled job that dies alerts again" $?
+touch "$WORK/no-spool/dead/more.json"
+run_check --check-spool
+[[ "$STATUS" -ne 0 && "$OUT" != *"already alerted"* && "$OUT" == *"dead-lettered): 2"* ]]
+ok "a second dead letter alerts again" $?
+rm "$WORK/no-spool/dead/more.json"
 printf '{"digest": "private spool detail", "created_at": "2020-01-01T00:00:00Z"}\n' > "$WORK/no-spool/pending/other.json"
 run_check --check-spool
 [[ "$STATUS" -ne 0 && "$OUT" != *"already alerted"* && "$OUT" == *"dead-lettered"* && "$OUT" == *"Stalled capture"* ]]

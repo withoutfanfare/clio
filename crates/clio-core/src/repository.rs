@@ -846,9 +846,9 @@ fn append_linked_memories(
     }
 
     // Links can cross project boundaries. Check each target in its own pool.
-    if let Some(filter) = crate::working_memory::filter(q, None) {
+    if let Some(filter) = crate::working_memory::linked_filter(q) {
         let mut stmt = conn.prepare(&format!(
-            "SELECT m.id FROM memories m JOIN json_each(?1) ids ON ids.value=m.id WHERE 1=1 {filter}"
+            "SELECT m.id FROM json_each(?1) ids CROSS JOIN memories m ON m.id=ids.value WHERE 1=1 {filter}"
         ))?;
         let allowed = stmt.query_map([serde_json::to_string(&order)?], |row| row.get(0))?
             .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
@@ -946,7 +946,7 @@ fn sanitise_fts_query(raw: &str) -> String {
 
 /// Words too common to carry meaning in a natural-language prompt. Dropping
 /// them from an any-term query stops every memory matching on "the" or "how".
-const FTS_STOPWORDS: &[&str] = &[
+pub(crate) const FTS_STOPWORDS: &[&str] = &[
     "a", "about", "after", "again", "all", "also", "am", "an", "and", "any", "are", "as", "at",
     "be", "because", "been", "before", "being", "both", "but", "by", "can", "could", "did", "do",
     "does", "doing", "done", "down", "each", "else", "few", "for", "from", "get", "got", "had",
@@ -965,7 +965,7 @@ const FTS_STOPWORDS: &[&str] = &[
 /// term is quoted as in [`sanitise_fts_query`] but the terms are joined with
 /// `OR`, so a prompt such as "why does the sidebar resize feel laggy" matches
 /// memories about the sidebar *or* resizing, ranked by BM25. Stopwords, tokens
-/// shorter than three characters and duplicates are dropped, and the term count
+/// shorter than two characters and duplicates are dropped, and the term count
 /// is capped to keep the query cheap. Falls back to the all-terms form when
 /// nothing survives filtering, so short technical queries keep working.
 fn sanitise_fts_query_any(raw: &str) -> String {
@@ -988,7 +988,7 @@ fn any_terms(raw: &str) -> Vec<String> {
                 .trim()
                 .to_lowercase()
         })
-        .filter(|t| t.chars().count() >= 3 && !FTS_STOPWORDS.contains(&t.as_str()))
+        .filter(|t| t.chars().count() >= 2 && !FTS_STOPWORDS.contains(&t.as_str()))
         .filter(|t| seen.insert(t.clone()))
         .take(MAX_TERMS)
         .map(|t| format!("\"{t}\""))
@@ -1117,7 +1117,7 @@ fn informative_query(conn: &Connection, raw: &str, scope: Option<&RecallQuery>) 
                 .trim()
                 .to_lowercase()
         })
-        .filter(|t| t.chars().count() >= 3 && !FTS_STOPWORDS.contains(&t.as_str()))
+        .filter(|t| t.chars().count() >= 2 && !FTS_STOPWORDS.contains(&t.as_str()))
         .filter(|t| seen.insert(t.clone()))
         .collect();
     if terms.len() <= 12 {

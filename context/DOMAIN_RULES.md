@@ -193,7 +193,7 @@ A checkpoint commits the distillation of one session delta exactly once, keyed b
 - Suggested/inferred open loops always queue for review regardless of confidence; approving the review item creates the memory and its attention in one transaction (the attention payload rides in the review item's metadata)
 - "Could", "might" and assistant suggestions are never explicit; completed routine steps and externally tracked work are not open loops
 - A `resolves` identifier NEVER auto-completes: it records a visible `resolution_candidate` event on the open/snoozed target (with the storing memory as proposed evidence) for human review — model output distilled from an untrusted transcript cannot close real work. Unknown, fuzzy or terminal targets leave state unchanged; a failed candidate never fails the checkpoint
-- Each atom carries `lifetime`: `durable` (the default, and what a missing field means) or `status` for a point-in-time note. A status atom is stored with `valid_until` 30 days ahead, so it drops out of ordinary recall, search, recent lists, context and resume briefs once stale; receipts and open loops are always durable. Expiry hides, it never deletes
+- Automatic capture defaults to durable knowledge. Unchanged routine activity and ordinary status updates do not use knowledge slots. New temporary diagnoses marked `debug` expire after 14 days. Completion evidence marked `status` expires after 72 hours. Decisions, constraints, preferences, tasks, attention items and receipts stay durable. Expiry hides a record without deleting it.
 - Branch and ticket context is applied deterministically after model parsing: `ticket:<id>` tags (lowercase) and branch metadata come from the checkpoint request, never from the model
 - Immediate explicit capture through `memory_remember`/`memory_action` remains the primary path; checkpoint extraction is the asynchronous safety net
 
@@ -252,15 +252,15 @@ An attention item marks one memory as operationally open. Memories record what w
 
 ### Resume Briefs (Automatic Surfacing)
 
-One core policy (`assembly::build_resume_brief`) decides what surfaces when work resumes; adapters and hooks only request it.
+Core builds ordinary briefs with `assembly::build_resume_brief` and deferred hook briefs with `assembly::build_resume_brief_unrecorded`.
 
-- Section priority: needs-attention (eligible open work), waiting-on, active constraints (project first, plus at most two global as a modest prior), recent decisions, query-relevant knowledge, recent activity
+- Prompt briefs lead with relevant knowledge. Session starts lead with attention, then waiting items, constraints and recent decisions. Project constraints precede up to two global ones.
 - Every item carries a `reason`; attention-backed reasons are machine-readable (`overdue`, `reminder_due`, `project_session`, `dormant`) rendered with their evidence
-- The knowledge section abstains without a query; empty sections are omitted and release capacity; non-empty critical sections keep one reserved slot at small budgets
+- The knowledge section abstains without a query. Empty sections release capacity. At small automatic budgets a direct answer, constraint and urgent follow-up can take priority over a waiting item.
 - Items deduplicate across sections by memory ID; archived, expired, resolved and cancelled records are excluded
 - All resume reads are untracked (`skip_access_tracking`): automatic delivery must never train recall ranking; deliberate recall stays tracked
-- With a session scope, included attention items record one idempotent `surfaced` event and are suppressed on repeats in that scope until their state changes; event-write failure still returns the brief
-- The character budget counts the serialised representation (title + bounded content + reason), keeping at least one item
+- Ordinary resume with a session records surfaced events at selection time. Delivery errors are logged without failing the brief. Deferred selection requires a session and writes nothing until explicit acknowledgement.
+- Ordinary briefs keep at least one available item. Deferred briefs enforce [automatic limits](../docs/cli-reference.md#resume-pick-up-where-you-left-off) and may return nothing. Only acknowledged items spend the session allowance. Callers must serialise selection through acknowledgement per session. The Mac hooks share a local session lock and skip a competing prompt while delivery is in progress.
 
 ### Migration (Cross-Tool Import)
 

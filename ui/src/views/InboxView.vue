@@ -263,7 +263,7 @@ async function includeFocused(page: ReviewGroup[], id: string) {
   group.items.push(focused.items[0]);
 }
 
-async function load(cursor?: string, savedId?: string) {
+async function load(cursor?: string, focusId?: string) {
   if (dirty.value && cursor) {
     error.value = "Save or discard your suggestion changes before refreshing.";
     return;
@@ -274,7 +274,7 @@ async function load(cursor?: string, savedId?: string) {
   try {
     const result = await api.inboxGroups(cursor);
     if (current !== request) return;
-    const focus = recovery.value?.reviewId ?? savedId;
+    const focus = recovery.value?.reviewId ?? focusId;
     if (!cursor && focus) {
       await includeFocused(result, focus);
       if (current !== request) return;
@@ -288,10 +288,10 @@ async function load(cursor?: string, savedId?: string) {
       restoreRecovery(recoveredItem);
       return;
     }
-    const currentItem = items.value.find(item => item.id === (savedId ?? selectedId.value));
+    const currentItem = items.value.find(item => item.id === (focusId ?? selectedId.value));
     selectedId.value = currentItem?.id ?? null;
     if (currentItem) resetDraft(currentItem);
-    else if (savedId) loadError.value = "Suggestions saved. This capture is no longer in the review queue.";
+    else if (focusId) loadError.value = "This capture is no longer in the review queue.";
   } catch (e) {
     if (current === request) {
       const group = cursor && groups.value.find(group => group.next_cursor === cursor);
@@ -374,7 +374,7 @@ async function resolveItem(action: Decision) {
     return;
   }
   const id = selected.value.id;
-  const revision = action === "separate" && !selected.value.revision
+  const revision = (action === "separate" || action === "reject") && !selected.value.revision
     ? selected.value.proposal_revision : selected.value.revision;
   const group = selectedGroup.value;
   const resolvingRecovery = recovery.value;
@@ -400,7 +400,8 @@ async function resolveItem(action: Decision) {
       store.invalidateSearchCache();
       store.pushToast(`Approved into ${memory.namespace}`, "success");
     } else {
-      await api.inboxReject(id);
+      if (!revision) throw new Error("Refresh the comparison first.");
+      await api.inboxReject(id, revision);
       store.pushToast("Capture rejected", "info");
     }
     if (!active) return;
@@ -420,6 +421,12 @@ async function resolveItem(action: Decision) {
     saved.value = false;
     await load();
   } catch (e) {
+    if (action === "reject" && active) {
+      if (group) invalidateComparison(group);
+      await load(undefined, id);
+      error.value = `Could not confirm rejection. Check the latest capture before deciding. ${e}`;
+      return;
+    }
     if (group && (action === "same" || action === "supersede" || action === "separate")) invalidateComparison(group);
     error.value = `Could not ${action} this capture. Refresh to check its status. ${e}`;
   } finally {

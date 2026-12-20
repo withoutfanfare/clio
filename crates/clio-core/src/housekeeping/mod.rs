@@ -99,6 +99,9 @@ pub(crate) fn sensitive(value: &str) -> bool {
     [
         "[withheld]",
         "password",
+        "passphrase",
+        "pass phrase",
+        "glpat-",
         "secret",
         "token",
         "authorization",
@@ -139,7 +142,8 @@ pub(crate) fn sensitive(value: &str) -> bool {
         || (lower.contains("docker") || lower.contains("podman"))
             && lower.contains("login") && lower.contains("-p")
         || lower.contains("mysql") && lower.contains("-p")
-        || lower.contains("curl") && (lower.contains("-u") || lower.contains("--user"))
+        || lower.contains("curl") && (lower.contains("-u") || lower.contains("--user")
+            || lower.contains("--cookie") || lower.contains("-b"))
         // Eight numeric groups, including a recovery key with no label.
         || value.split(|c: char| !c.is_ascii_digit() && c != '-').any(|token| {
             token.trim_matches('-').split('-').take_while(|s| !s.is_empty()).count() >= 8
@@ -235,6 +239,14 @@ fn scan(conn: &Connection, cadence: Cadence, inventory: Option<&Inventory>) -> R
         OR EXISTS (SELECT 1 FROM memory_tags t WHERE t.memory_id=m.id AND t.tag='pinned'),
         EXISTS (SELECT 1 FROM memory_events e WHERE e.memory_id=m.id
                    AND e.event_type='feedback' AND e.reason IN ('stale','wrong') AND {})
+        OR EXISTS (SELECT 1 FROM memory_links l JOIN memories other
+                   ON other.id = CASE WHEN l.from_memory_id=m.id THEN l.to_memory_id ELSE l.from_memory_id END
+                   WHERE l.relationship='contradicts' AND (l.from_memory_id=m.id OR l.to_memory_id=m.id)
+                   AND other.id != m.id AND other.archived_at IS NULL
+                   AND (other.valid_until IS NULL OR julianday(other.valid_until)>julianday(?1))
+                   AND (other.valid_from IS NULL OR julianday(other.valid_from)<=julianday(?1))
+                   AND NOT EXISTS (SELECT 1 FROM memory_links s WHERE s.to_memory_id=other.id
+                                   AND s.relationship='supersedes'))
         FROM memories m LEFT JOIN attention_items a ON a.memory_id=m.id
         WHERE m.archived_at IS NULL AND (m.valid_until IS NULL OR julianday(m.valid_until)>julianday(?1))
         AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday(?1))
@@ -295,6 +307,9 @@ fn scan(conn: &Connection, cadence: Cadence, inventory: Option<&Inventory>) -> R
         workflows(conn, &groups, &mut report)?;
     }
     supersession::scan(conn, &groups, &mut report)?;
+    if cadence != Cadence::Weekly {
+        revalidation(&groups, now, &mut report);
+    }
     report.findings.sort_by(|a, b| {
         (&a.category, &a.namespace, &a.records[0].id).cmp(&(
             &b.category,
@@ -309,6 +324,45 @@ fn age_days(date: &str, now: time::OffsetDateTime) -> Option<i64> {
     time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339)
         .ok()
         .map(|then| (now - then).whole_days())
+}
+
+// Age invites a source check. It does not make a fact false. Keep these
+// previews manageable and do not ask twice about evidence already flagged.
+fn revalidation(
+    groups: &BTreeMap<&str, Vec<&Record>>,
+    now: time::OffsetDateTime,
+    report: &mut Report,
+) {
+    let flagged: HashSet<_> = report
+        .findings
+        .iter()
+        .flat_map(|f| f.records.iter().map(|r| r.id.clone()))
+        .collect();
+    for (namespace, rows) in groups {
+        if !namespace.starts_with("project:") {
+            continue;
+        }
+        let mut candidates = rows
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.kind == "fact" && !r.open && !r.skip_supersession && !flagged.contains(&r.id)
+            })
+            .filter_map(|r| Some((r, age_days(&r.updated_at, now)?)))
+            .filter(|(_, days)| *days >= 90)
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(r, days)| std::cmp::Reverse((r.importance, *days)));
+        for (record, days) in candidates.into_iter().take(5) {
+            let mut finding = Finding::new(
+                "revalidation",
+                &[record],
+                format!("Project fact last updated {days} days ago."),
+                "Check the current source. Keep the original unless there is evidence of a change.",
+            );
+            finding.records[0].provider_eligible = false;
+            report.findings.push(finding);
+        }
+    }
 }
 
 fn repositories(
@@ -378,11 +432,26 @@ struct Task {
     updated: String,
     due: Option<String>,
     reminder: Option<String>,
+    deliveries: usize,
 }
 
 fn attention(conn: &Connection) -> Result<HashMap<String, Task>> {
     let mut stmt = conn.prepare(
-        "SELECT memory_id,id,updated_at,due_at,remind_at FROM attention_items WHERE status='open'",
+        "WITH tasks AS MATERIALIZED (
+           SELECT a.memory_id,a.id,a.updated_at,a.due_at,a.remind_at,
+             MAX(julianday('now','-30 days'), julianday(a.updated_at), julianday(m.updated_at),
+                 coalesce(julianday(a.due_at),0), coalesce(julianday(a.remind_at),0),
+                 coalesce((SELECT MAX(julianday(p.created_at)) FROM memory_events p
+                           WHERE p.memory_id=a.memory_id AND p.event_type IN
+                           ('acted','acknowledged','snoozed','dismissed','resolution_candidate')),0)) AS since
+             FROM attention_items a JOIN memories m ON m.id=a.memory_id WHERE a.status='open'
+         )
+         SELECT t.memory_id,t.id,t.updated_at,t.due_at,t.remind_at,COUNT(DISTINCT e.session_id)
+           FROM tasks t LEFT JOIN memory_events e
+             ON e.memory_id=t.memory_id AND e.event_type='surfaced' AND e.actor='resume:ack'
+            AND e.reason IN ('overdue','reminder_due','waiting','project_session','dormant')
+            AND julianday(e.created_at) BETWEEN t.since AND julianday('now')
+           GROUP BY t.id",
     )?;
     Ok(stmt
         .query_map([], |r| {
@@ -393,6 +462,7 @@ fn attention(conn: &Connection) -> Result<HashMap<String, Task>> {
                     updated: r.get(2)?,
                     due: r.get(3)?,
                     reminder: r.get(4)?,
+                    deliveries: r.get(5)?,
                 },
             ))
         })?
@@ -584,7 +654,8 @@ fn follow_ups(
             continue;
         };
         let later = corroboration(r, &evidence, task.updated.as_str().max(&r.updated_at));
-        if days < 30 && later.is_none() {
+        let repeated = task.deliveries >= 3;
+        if days < 30 && later.is_none() && !repeated {
             continue;
         }
         let mut records = vec![r];
@@ -594,7 +665,7 @@ fn follow_ups(
         } else {
             "Confirm whether this is still outstanding. Keep it open unless completion or cancellation is verified."
         };
-        report.findings.push(Finding::new(
+        let mut finding = Finding::new(
             "follow_up",
             &records,
             format!(
@@ -607,7 +678,17 @@ fn follow_ups(
                 }
             ),
             next,
-        ));
+        );
+        if repeated {
+            finding.reason.push_str(&format!(
+                " Shown in {} sessions in the past 30 days without a recorded response. Consider rescheduling.",
+                task.deliveries
+            ));
+            for record in &mut finding.records {
+                record.provider_eligible = false;
+            }
+        }
+        report.findings.push(finding);
     }
 }
 

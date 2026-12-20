@@ -143,7 +143,8 @@ Dates supplied as `valid_from` or `valid_until` must be ISO-8601 dates or date-t
 - `title` and `summary` are optional because some clients will store raw findings or notes.
 - `metadata_json` must always decode to an object. Arrays and scalars are invalid.
 - `valid_from` is advisory. `valid_until` is an expiry: once it has passed, the memory is left out of any read that asks to exclude expired rows. Resume briefs, the attention overview, link suggestions, ordinary recall, search, recent listings and context briefs exclude expired records by default. Desktop browse and archive lists include them. Expiry hides a memory; it never archives or deletes it, and clearing the field brings the memory back.
-- Session distillation skips ordinary receipts and status notes. Completion evidence marked `"lifetime": "status"` expires after 30 days. The review queue preserves this deadline in `metadata_json.valid_until`.
+- Session distillation skips ordinary receipts and status notes. New completion evidence labelled `status` expires after 72 hours and temporary diagnoses labelled `debug` after 14 days. The review queue preserves the deadline in `metadata_json.valid_until`.
+- For automatic current-state questions, optional `metadata_json.fact_key` groups competing records for the same fact. `evidence` declares the kind of source and `observed_at` gives its RFC 3339 timestamp. See [automatic briefs](../cli-reference.md#resume-pick-up-where-you-left-off).
 - `source` and `source_ref` are optional individually, but only meaningful for upsert when both are set.
 
 ### Derived knowledge state
@@ -540,7 +541,9 @@ CREATE INDEX idx_memory_events_memory ON memory_events(memory_id, created_at);
 
 ### Event rules
 
-- Core validates `attention_opened`, `surfaced`, `acknowledged`, `acted`, `snoozed`, `dismissed`, `resolved`, `cancelled`, `external_attached`, `resolution_candidate` and `feedback`.
+- Core validates `attention_opened`, `surfaced`, `acknowledged`, `acted`, `snoozed`, `dismissed`, `resolved`, `cancelled`, `external_attached`, `resolution_candidate`, `feedback` and `suggestion_preference`.
+- A `suggestion_preference` event records `mute` or `unmute`. The latest preference for the memory ID applies across edits.
+- Acknowledged `surfaced` events use actor `resume:ack`. New receipts carry `size_bytes` and `attention_updated_at` in metadata. Multiple reasons for the same delivery share one cost.
 - Feedback records `useful`, `wrong` or `stale` in `reason` and the reviewed revision in `metadata_json.memory_updated_at`. A session ID limits each memory to one verdict per session. Negative feedback invalidates the namespace's consolidated view.
 - An `idempotency_key` makes a write a no-op when already recorded — automatic surfacing records at most one `surfaced` event per item, scope (session/topic), reason and item state.
 - Events accompanying a state change share the state change's transaction; observational events are fire-and-forget and can never fail the parent operation.

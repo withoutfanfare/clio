@@ -27,6 +27,8 @@ pub mod models;
 pub mod occurrences;
 #[cfg(feature = "capture")]
 mod openai;
+mod prompt;
+pub mod quality;
 pub mod repair;
 pub mod repository;
 pub mod review;

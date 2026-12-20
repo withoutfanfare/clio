@@ -755,6 +755,42 @@ Feedback applies to the reviewed revision. With a session ID only the first
 verdict per memory in that session counts. Success returns text such as
 `Recorded: stale.`
 
+## `memory_quality`
+
+Full profile only. Read [Memory quality](../guides/housekeeping.md#memory-quality)
+without updating access counts. Supply `namespace` to limit the report.
+Omitting it includes **all workspaces**. The output is JSON.
+
+```json
+{ "namespace": "project:demo", "response_format": "json" }
+```
+
+- `namespace`, `generated_at`, `days`, `working_memory` and `cap` describe scope and policy.
+- `sessions`, `shown`, `repeats`, `measured` and `estimated_tokens` cover 30 days of acknowledgements. Unmeasured deliveries contribute no size estimate.
+- `useful`, `stale` and `wrong` count submitted verdicts over that period, including corrections.
+- `overdue`, `conflicts` and `duplicates` count current overdue work, linked contradictions and surplus copies with identical content within a workspace.
+- `recent` includes up to 12 recent suggestions plus eligible muted records. Each entry has `id`, `namespace`, `title`, `reason`, `source`, `shown_at`, `updated_at`, `muted` and `verdict`. The source, delivery time and verdict can be null. Private flags, private or sensitive tags and sensitive-looking titles or sources cause the label to be withheld.
+
+## `memory_quality_feedback`
+
+Full profile only. Apply a requested change to the revision shown in the
+quality report. Use its full ID and exact `updated_at` value.
+
+```json
+{
+  "memory_id": "01954d70-cf20-7d42-bb3b-ff2f0f0de123",
+  "updated_at": "2026-12-20T01:00:00Z",
+  "verdict": "mute"
+}
+```
+
+`useful`, `stale` and `wrong` set the desktop rating for that version.
+A later desktop rating replaces the earlier one for ranking. Separate
+`memory_feedback` warnings still apply. `mute` and `unmute` control automatic
+suggestions across edits. Explicit search and reminders stay available.
+Success returns JSON `true`. On a revision conflict, refresh the report
+before choosing again.
+
 ## `memory_link`
 
 Create a typed link between two memories.
@@ -1289,13 +1325,14 @@ The core selects open work, blocked items, constraints, recent decisions and pro
 - `query`: null — the relevant-knowledge section abstains entirely without one
 - `namespace`: null (auto-detected from `cwd`)
 - `session_id`: null (no same-session suppression or new `surfaced` events)
+- `no_record`: false. To preview an automatic brief, set this to true and supply a non-empty `session_id` and `response_format: "json"`.
 - `max_items`: 20; `char_budget`: null; `response_format`: markdown
 
 ### Behaviour
 
 0. Relevant knowledge is fused retrieval (`scoring.fusion`, on by default): any-word keyword search and semantic search over the project namespace, merged by rank position. The default reasons are `similar in meaning to the task` for semantic-only matches and `matches task terms` for keyword matches. With no embedding backend, a failed embedding or an overrun of `scoring.fusion_budget_ms`, the section is the keyword result alone and the call still succeeds. The section is empty when the most similar memory in the namespace is below `scoring.quiet_similarity` and no keyword match either shares three of the query's chosen terms (all of them, when it has fewer) or contains an identifier the query names: nothing there is about the task. That rule needs the semantic side: with `scoring.fusion` off, or when the call falls back to keywords (no backend, a failed embedding, the budget overrun), nothing is quietened
 1. Prompt briefs prioritise Relevant knowledge, then Needs attention, Waiting on, Active constraints, and Recent decisions. Session starts show attention, waiting, constraints and decisions; recent work comes from the project log, which the session-start hook shows.
-2. Empty sections release capacity. Attention and waiting reserve slots; constraints also reserve a slot at session start. Small prompt budgets can omit constraints. On a prompt call (a `query` is given) Relevant knowledge is allocated its ten slots whether or not it fills them: the slots it leaves empty may go to Needs attention and Waiting on only, and constraints, decisions and activity get what they would have had beside a full section. A brief with nothing matched stays short instead of padding itself. Session start is unaffected.
+2. Empty sections release capacity. Attention, waiting and constraints reserve slots when capacity allows. Small budgets can omit a later section. On a prompt call (a `query` is given) Relevant knowledge is allocated its ten slots whether or not it fills them: the slots it leaves empty may go to Needs attention and Waiting on only, and constraints, decisions and activity get what they would have had beside a full section. A brief with nothing matched stays short instead of padding itself. Session start is unaffected.
 3. Items are deduplicated across sections by memory ID; archived, superseded, expired, resolved and cancelled records never appear. Within Relevant knowledge a near-copy of an item already chosen (stored embeddings from the same model at least `scoring.dedup_similarity` similar, or the same title where the two have no vectors to compare) is skipped and the next candidate takes its slot. Receipts are left out before either side's candidates are cut. Fused knowledge reads 50 merged candidates (30 from each side); if filtering and near-copy skipping leave slots empty after a full 50, it reads once more at 100 (60 from each side), and nothing beyond that is considered. If that wider read loses its semantic side to the time budget, the first read's items stand. Keyword-only knowledge reads one window of 50. Near-copy skipping applies to this section only, not to `memory_search` results
 4. A resume never counts as use for ranking: `access_count` and `last_accessed_at` stay unchanged. It is not write-free, though (see 5)
 5. With `session_id`, default selection records idempotent surfaced events. Attention is suppressed until its state changes. Prompt requests skip constraints and decisions already acknowledged in the same session at the same revision. Deferred selection records nothing until acknowledgement.
@@ -1305,6 +1342,20 @@ The core selects open work, blocked items, constraints, recent decisions and pro
 9. Attention reasons are `overdue` (past due date), `reminder_due` (reminder or snooze due), `project_session` (project-session trigger in the same namespace) and `dormant` (untouched beyond the configured interval).
 10. By default, named identifiers lead the task matches. Within each priority band, current matches precede warnings and useful items rank first. The `reason` explains identifier matches, useful feedback and warnings.
 11. Background constraints and decisions of importance 1–3 pause after acknowledgements in three distinct sessions in seven days for the same revision. The pause exempts useful items and warnings. Task matches remain eligible.
+
+### Deferred preview
+
+```json
+{ "namespace": "project:demo", "session_id": "visit-7", "query": "Which worker version is deployed?", "no_record": true, "response_format": "json" }
+```
+
+This uses the [automatic policy](../cli-reference.md#automatic-budgets-and-current-evidence)
+instead of the ordinary limits above. It can return no items. Startup allows
+five items and a prompt allows three. Only acknowledged deliveries count
+towards the session allowance. Muted, disputed and stale knowledge stays
+out of automatic suggestions. A non-empty preview adds `pending_delivery`
+receipts. A hook can pass the original JSON to `clio resume --acknowledge`
+with a `--shown-id` for each item actually injected.
 
 ### Response
 
@@ -1860,7 +1911,7 @@ For `separate`, pass the comparison's `revision` for an existing match, includin
 
 ### Defaults
 
-- `action`: required (`list` | `groups` | `same` | `supersede` | `separate` | `approve` | `reject` | `edit`)
+- `action`: required (`list` | `groups` | `same` | `supersede` | `separate` | `approve` | `reject` | `reject_checked` | `edit`)
 - `expected_revision` (edit only) is optional for older clients. Omission skips the proposal revision check.
 - `limit`: `20` (items for `list`, up to 100 groups for `groups`)
 - `proposal_limit` (groups only): `10` per group, at most `100`
@@ -1882,6 +1933,7 @@ For `separate`, pass the comparison's `revision` for an existing match, includin
   `repository::remember()`, preserving `source_route` as `source`, plus
   `source_ref` and metadata; it sets status to `approved` and `reviewed_at` to
   now, auto-embeds when enabled, and returns the created memory
+- `reject_checked` requires the displayed `revision`, falling back to `proposal_revision` when no comparison is shown. A concurrent change leaves the proposal pending. Refresh before deciding again.
 - `reject`: sets status to `rejected` and `reviewed_at` to now, returns the item
 - `edit`: updates only the provided fields, sets status to `edited`; the item
   still requires `action: "approve"` afterwards
@@ -1931,6 +1983,8 @@ Recommended annotation intent:
 | `memory_get` | true | false | true |
 | `memory_recent` | true | false | true |
 | `memory_feedback` | false | false | false |
+| `memory_quality` | true | false | true |
+| `memory_quality_feedback` | false | false | false |
 | `memory_link` | false | false | true |
 | `memory_archive` | false | false | true |
 | `memory_unarchive` | false | false | true |

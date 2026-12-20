@@ -432,8 +432,8 @@ export async function inboxApprove(reviewId: string): Promise<Memory> {
   return invoke<Memory>("cmd_inbox_approve", { reviewId });
 }
 
-export async function inboxReject(reviewId: string): Promise<ReviewItem> {
-  return invoke<ReviewItem>("cmd_inbox_reject", { reviewId });
+export async function inboxReject(reviewId: string, revision: string): Promise<ReviewItem> {
+  return invoke<ReviewItem>("cmd_inbox_reject", { reviewId, revision });
 }
 
 export async function inboxEdit(reviewId: string, edits: ReviewEditsInput, expectedRevision: string): Promise<ReviewItem> {

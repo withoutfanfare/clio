@@ -1,6 +1,46 @@
 # Memory health
 
-Open **Memory health** in Clio to inspect the latest preview on this Mac.
+Open **Memory health** in Clio. The live quality report and the local
+housekeeping preview refresh independently.
+
+## Memory quality
+
+Choose a workspace or **All workspaces**. **Refresh quality** reads the
+configured database. In remote mode a fresh read can reconnect to Atlas after
+a dropped connection. Clio never switches silently to local data. If a write
+fails with an uncertain outcome, refresh before deciding whether to retry it.
+
+- **Suggestions shown** counts acknowledged deliveries over 30 days. Each
+  session shown had at least one delivery. Silent sessions are unknown.
+- **Unchanged repeats** counts further deliveries of the same known memory
+  revision and attention state. Multiple reasons for one delivery count once.
+- **Estimated tokens** divides measured bytes by four, rounded up. Older
+  deliveries may have no size measurement.
+- **Explicit ratings** counts feedback events, including changed ratings from
+  people and agents. A delivery alone says nothing about usefulness.
+- **Current checks** counts overdue follow-ups, linked contradictions and
+  extra copies of identical content within a workspace. These counts can
+  differ from the broader checks in a saved preview.
+
+Expand **Review recent and muted suggestions** and open a title to inspect
+its source. **Useful**, **Wrong** and **Stale** rate the displayed version.
+A new desktop rating replaces your previous one for ranking. Separate
+warnings can remain. **Don’t suggest automatically** mutes a memory across
+edits. **Unmute suggestions** reverses this. Deliberate search and reminders
+remain available.
+
+### Try a recall comparison
+
+The optional exercise uses nine fictional questions and saved excerpts
+from [two CLI builds](../../scripts/bench/resume-eval.md#offline-quality-comparison).
+Each version gets three questions and another three have no notes. The
+versions stay hidden until the end. Compare correct answers, uncertainty
+and elapsed time. Closing the exercise clears the results. Nothing leaves
+the app. This small exercise cannot establish real-world agent accuracy.
+
+## Local preview
+
+Inspect the latest preview on this Mac.
 Filter by workspace or check, then expand a suggestion to compare the evidence.
 **Refresh preview** rereads the local report. It does not start another scan.
 
@@ -115,7 +155,10 @@ always runs locally.
 | Workflows | A procedure marked stale or a later memory describing a related change. Verify the current instructions at their source. |
 | Conflicts | A contradiction link, opposing instructions or different limits. The scan can miss differently worded conflicts. Recency alone cannot settle them. |
 | Newer evidence | A later fix, completion or reversal in the same project may change earlier guidance. Check both records and any cited summary passage. |
-| Follow-ups | Open commitments unchanged for 30 days or with related later activity. The check skips snoozed items and future reminders or due dates. Related activity alone cannot prove completion. |
+| Follow-ups | Open commitments unchanged for 30 days, with related later activity or acknowledged in at least three distinct sessions in 30 days since the last action. The check skips snoozed items and future reminders or due dates. Delivery alone never proves completion. |
+| Facts to verify | From the monthly scan onwards, up to five eligible project facts per project last updated at least 90 days ago. Importance comes first, then age. Check the source before changing anything. |
+
+Repeated reminders and facts due for verification stay local.
 
 Every regular preview checks for newer evidence locally. A
 `supersession` finding lists the earlier claim first, then the possible

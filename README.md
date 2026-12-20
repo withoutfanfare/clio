@@ -24,6 +24,10 @@ clio init
 clio setup claude-code   # or: codex, cursor, windsurf, gemini, copilot, opencode, kilo, kimi
 ```
 
+For the [macOS desktop installer](docs/operations/deployment.md#optional-desktop-app),
+use the existing private registry or set `CLIO_UI_TARBALL` to an authorised
+archive matching the UI lockfile.
+
 ### Headless Linux server build
 
 From the repository root, build the CLI and MCP server without local embeddings:
@@ -77,7 +81,8 @@ AI coding assistants forget everything between sessions. You re-explain your pro
 - **Knowledge graph** — typed directional links between memories with auto-link inference
 - **Selective capture** — keep new knowledge and explicit commitments. [Group inbox proposals](docs/guides/inbox.md) with `clio inbox groups` to compare changes with the current memory.
 - **Corrections** — link a replacement to its predecessor with `supersedes`. Briefs flag disputes and stale claims, and prioritise ticket matches and useful feedback.
-- **[Memory health](docs/guides/housekeeping.md)** — preview duplicates, retired projects, outdated procedures, conflicting claims and stale follow-ups. Review the evidence in Clio without changing any records.
+- **[Memory health](docs/guides/housekeeping.md)** — inspect delivery and feedback in Clio, mute unwanted suggestions or try a nine-question recall comparison. Review housekeeping suggestions separately before acting.
+- **[Automatic briefs](docs/cli-reference.md#resume-pick-up-where-you-left-off)** — start with up to five items and add up to three per prompt. Check [recall quality offline](scripts/bench/resume-eval.md#offline-quality-comparison) on synthetic projects.
 - **Optional recovery** — [encrypted off-host snapshots, isolated recovery drills and independent capture checks](docs/operations/deployment.md#off-host-backups-and-independent-checks)
 - **Handoff briefs** — `clio brief --preset handoff --query <ticket-id>` assembles everything needed to pick up a ticket: relevant memories (including any tagged `ticket:<id>`), active constraints, and recent session receipts
 - **Always-on daemon** — inbox watcher, background linking, health checks

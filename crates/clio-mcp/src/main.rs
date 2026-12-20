@@ -387,6 +387,13 @@ struct ArchiveParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct QualityFeedbackParams {
+    memory_id: String,
+    updated_at: String,
+    verdict: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct FeedbackParams {
     /// Memory ID.
     memory_id: String,
@@ -614,14 +621,14 @@ struct ContextParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct InboxParams {
-    /// list | groups | same | supersede | separate | approve | reject | edit.
+    /// list | groups | same | supersede | separate | approve | reject | reject_checked | edit.
     action: String,
 
     /// Proposal revision from list or groups to protect an edit.
     #[serde(default)]
     expected_revision: Option<String>,
 
-    /// Comparison revision from groups, or proposal_revision for separate without a current comparison.
+    /// Comparison revision from groups, or proposal_revision when no comparison is shown (separate or reject_checked).
     #[serde(default)]
     revision: Option<String>,
 
@@ -696,6 +703,10 @@ struct ResumeParams {
     /// Session or topic scope: records what was shown and suppresses repeats.
     #[serde(default)]
     session_id: Option<String>,
+
+    /// Preview automatic hook output. Requires session_id and JSON format.
+    #[serde(default)]
+    no_record: bool,
 
     /// Maximum items across all sections.
     #[serde(default = "default_inbox_limit")]
@@ -2186,20 +2197,27 @@ fn review_item_md(item: &clio_core::review::ReviewItem) -> String {
     } else {
         preview.to_string()
     };
-    md.push_str(&format!("> {}\n", truncated.replace('\n', "\n> ")));
+    md.push_str(&format!("> {}\n", quoted_lines(&truncated)));
 
     md
+}
+
+fn quoted_lines(value: &str) -> String {
+    value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\n> ")
 }
 
 fn comparison_md(md: &mut String, label: &str, content: &str, summary: Option<&str>) {
     if let Some(summary) = summary.filter(|text| *text != content) {
         md.push_str(&format!(
             "\n**{label} summary**\n\n> {}\n",
-            summary.replace('\n', "\n> ")
+            quoted_lines(summary)
         ));
         md.push_str(&format!("\n**{label} content**\n"));
     }
-    md.push_str(&format!("\n> {}\n", content.replace('\n', "\n> ")));
+    md.push_str(&format!("\n> {}\n", quoted_lines(content)));
 }
 
 /// Render a list of review items as Markdown.
@@ -3073,6 +3091,49 @@ impl ClioServer {
         .map_err(|e| format!("Internal error: task failed: {e}"))?
     }
 
+    #[tool(
+        description = "Read 30 days of delivery and feedback measures, live quality counts and recent suggestion titles as JSON. Optional namespace filter."
+    )]
+    async fn memory_quality(
+        &self,
+        Parameters(params): Parameters<StatsParams>,
+    ) -> Result<String, String> {
+        let working = self.settings()?.scoring.working_memory;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            let report = clio_core::quality::report(&conn, params.namespace.as_deref(), working)
+                .map_err(|e| format_clio_error(&e))?;
+            serde_json::to_string(&report).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Apply a requested quality control on the exact displayed revision. Verdict is useful, stale, wrong, mute or unmute. Mute affects automatic suggestions only."
+    )]
+    async fn memory_quality_feedback(
+        &self,
+        Parameters(params): Parameters<QualityFeedbackParams>,
+    ) -> Result<String, String> {
+        validate_memory_id(&params.memory_id, "memory_id")?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            clio_core::quality::feedback(
+                &conn,
+                &params.memory_id,
+                &params.updated_at,
+                &params.verdict,
+            )
+            .map(|ok| ok.to_string())
+            .map_err(|e| format_clio_error(&e))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     /// Memory statistics.
     #[tool(
         description = "Store statistics: counts by namespace, kind and tag, and embedding coverage."
@@ -3241,7 +3302,7 @@ impl ClioServer {
 
     /// Review and compare captures.
     #[tool(
-        description = "Review captures with groups (compare with current memory) or list (raw items). approve, reject and edit require review_id. Supply proposal_revision as expected_revision for edit. To keep a matched capture separately, use separate with review_id and revision from groups. Only when no revision is shown, pass proposal_revision instead. For one comparison supply review_id and revision from groups with same (record a sighting) or supersede (store a replacement and retain the old memory as history)."
+        description = "Review captures with groups (compare with current memory) or list (raw items). approve, reject and edit require review_id. Prefer reject_checked with review_id and the displayed revision (proposal_revision if none). Supply proposal_revision as expected_revision for edit. To keep a matched capture separately, use separate with review_id and revision from groups. Only when no revision is shown, pass proposal_revision instead. For one comparison supply review_id and revision from groups with same (record a sighting) or supersede (store a replacement and retain the old memory as history)."
     )]
     async fn memory_inbox(
         &self,
@@ -3261,13 +3322,13 @@ impl ClioServer {
                 }
             }
             "list" => validate_response_format(&params.response_format)?,
-            "approve" | "reject" | "edit" | "same" | "supersede" | "separate" => {
+            "approve" | "reject" | "reject_checked" | "edit" | "same" | "supersede" | "separate" => {
                 let id = params
                     .review_id
                     .as_deref()
                     .ok_or_else(|| format!("inbox action '{action}' requires review_id"))?;
                 validate_memory_id(id, "review_id")?;
-                if matches!(action.as_str(), "same" | "supersede" | "separate")
+                if matches!(action.as_str(), "same" | "supersede" | "separate" | "reject_checked")
                     && params.revision.is_none()
                 {
                     return Err(format!(
@@ -3285,7 +3346,7 @@ impl ClioServer {
             }
             other => {
                 return Err(format!(
-                    "unknown inbox action '{other}'. Expected list, groups, same, supersede, separate, approve, reject, or edit."
+                    "unknown inbox action '{other}'. Expected list, groups, same, supersede, separate, approve, reject, reject_checked, or edit."
                 ));
             }
         }
@@ -3336,6 +3397,11 @@ impl ClioServer {
                             let item = proposal.item;
                             md.push_str(&format!("\n`{}` · {} · {} · {}\n", item.id,
                                 review_label(&item.suggested_namespace), review_label(item.suggested_title.as_deref().unwrap_or(&item.suggested_kind)), item.created_at));
+                            let tags = item.suggested_tags.iter()
+                                .map(|tag| review_label(tag)).collect::<Vec<_>>().join(", ");
+                            md.push_str(&format!("**Suggested kind** {}  \n**Suggested tags** {}\n",
+                                review_label(&item.suggested_kind),
+                                if tags.is_empty() { "None" } else { &tags }));
                             md.push_str(&format!("Proposal revision `{}`\n", item.proposal_revision));
                             if proposal.changed_target {
                                 md.push_str("The original changed. Use separate with the comparison revision to keep this capture.\n");
@@ -3385,9 +3451,15 @@ impl ClioServer {
                     cache.clear_all();
                     serde_json::to_string(&memory).map_err(|e| format!("Serialisation error: {e}"))
                 }
-                "reject" => {
+                "reject" | "reject_checked" => {
                     let id = params.review_id.as_deref().expect("validated present");
-                    let item = clio_core::review::reject_review(&conn, id)
+                    let item = if action == "reject_checked" {
+                        clio_core::review::reject_review_checked(
+                            &conn, id, params.revision.as_deref().expect("validated present"),
+                        )
+                    } else {
+                        clio_core::review::reject_review(&conn, id)
+                    }
                         .map_err(|e| format_clio_error(&e))?;
                     serde_json::to_string(&item).map_err(|e| format!("Serialisation error: {e}"))
                 }
@@ -3452,8 +3524,15 @@ impl ClioServer {
                 now: None,
             };
 
-            let brief = clio_core::assembly::build_resume_brief(&conn, &request)
-                .map_err(|e| format_clio_error(&e))?;
+            let brief = if params.no_record {
+                if params.response_format != "json" {
+                    return Err("A deferred resume requires response_format=json".into());
+                }
+                clio_core::assembly::build_resume_brief_unrecorded(&conn, &request)
+            } else {
+                clio_core::assembly::build_resume_brief(&conn, &request)
+            }
+            .map_err(|e| format_clio_error(&e))?;
             if params.response_format != "markdown" {
                 serde_json::to_string(&brief).map_err(|e| format!("Serialisation error: {e}"))
             } else {
@@ -4576,6 +4655,15 @@ mod concurrency_tests {
 #[cfg(test)]
 mod surface_tests {
     use super::*;
+
+    #[test]
+    fn comparison_quotes_every_markdown_line() {
+        let mut md = String::new();
+        comparison_md(&mut md, "Proposed", "one\r# two\r\nthree", Some("a\rb"));
+        assert!(md.contains("> a\n> b"));
+        assert!(md.contains("> one\n> # two\n> three"));
+        assert!(!md.contains('\r'));
+    }
     use serde_json::json;
 
     fn server_with(memories: &[(&str, &str, &str)]) -> ClioServer {
@@ -5278,7 +5366,9 @@ mod surface_tests {
 
         // The default is unchanged: every tool, every instruction line.
         let full = server_with(&[]);
-        assert_eq!(full.tool_router.list_all().len(), 29);
+        assert_eq!(full.tool_router.list_all().len(), 31);
+        assert!(full.tool_router.has_route("memory_quality"));
+        assert!(full.tool_router.has_route("memory_quality_feedback"));
         assert!(full.instructions().contains("- memory_inbox:"));
 
         let core = server_with(&[]).core_tools_only();

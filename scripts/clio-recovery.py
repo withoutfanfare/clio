@@ -11,6 +11,7 @@ import re
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -150,7 +151,7 @@ def stream_backup(recipient, expected, memory="/dev/shm"):
             snapshot.unlink(missing_ok=True)
 
 
-def backup(remote, work):
+def prepare_backup(work):
     recipient = os.environ["CLIO_BACKUP_RECIPIENT"]
     require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
     stamp = datetime.now(timezone.utc).strftime(STAMP)
@@ -168,12 +169,45 @@ def backup(remote, work):
         validate(snapshot)
         run("age", "--encrypt", "-r", recipient, "-o", encrypted, snapshot)
     name = f"clio-v1-{stamp}-{digest(encrypted)}.db.age"
-    run("rclone", "copyto", "--immutable", encrypted, remote + name)
-    download(remote, name, work / "readback.age")
-    print(f"Verified encrypted upload from {stamp}")
+    return encrypted, name
 
 
-def generations(remote, *, allow_stale=False):
+def backup(remote, work):
+    # Keep only verified ciphertext in private scratch between attempts. A
+    # failed readback must retry the same object, even after a process restart.
+    route = [remote, os.environ["CLIO_BACKUP_RECIPIENT"], os.getenv("CLIO_PULL_ATLAS"),
+             os.getenv("CLIO_REMOTE_DB_PATH"), os.getenv("CLIO_DB_PATH")]
+    key = hashlib.sha256(json.dumps(route).encode()).hexdigest()
+    pending = work.parent / (".clio-upload-" + key)
+    pending.mkdir(mode=0o700, exist_ok=True)
+    require(not pending.is_symlink() and pending.stat().st_uid == os.getuid()
+            and not pending.stat().st_mode & 0o077, "Private upload directory required")
+    with (pending / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        copies = list(pending.glob("*.age"))
+        require(len(copies) <= 1, "Multiple pending uploads")
+        if copies:
+            encrypted, = copies
+            name = encrypted.name
+            match = SNAPSHOT.fullmatch(name)
+            require(match and not encrypted.is_symlink() and encrypted.is_file()
+                    and digest(encrypted) == match[2], "Invalid pending ciphertext")
+        else:
+            staged, name = prepare_backup(work)
+            encrypted = staged.rename(pending / name)
+        # An immutable upload may have succeeded even if the process timed out.
+        if not copies or name not in remote_names(remote):
+            run("rclone", "copyto", "--immutable", encrypted, remote + name)
+        download(remote, name, work / "readback.age")
+        encrypted.unlink()
+        stamp = SNAPSHOT.fullmatch(name)[1]
+        print(f"Verified encrypted upload from {stamp}")
+        created = datetime.strptime(stamp, STAMP).replace(tzinfo=timezone.utc)
+        require(-300 <= time.time() - created.timestamp() <= 36 * 3600,
+                "Recovered upload outside freshness window. Run a fresh backup.")
+
+
+def remote_names(remote):
     listing = json.loads(run("rclone", "lsjson", "--files-only", "--max-depth", "1", remote))
     # A filename containing a newline is one unrelated object, never two keys.
     snapshots = []
@@ -185,13 +219,21 @@ def generations(remote, *, allow_stale=False):
             except ValueError:
                 continue
             snapshots.append(item["Path"])
-    snapshots.sort(reverse=True)
+    return sorted(snapshots, reverse=True)
+
+
+def generations(remote, *, allow_stale=False, selected=None):
+    snapshots = remote_names(remote)
+    if selected is not None:
+        require(selected in snapshots, "Unknown recovery generation")
+        snapshots = [selected]
     require(snapshots, "No off-host backup found")
     created = datetime.strptime(SNAPSHOT.fullmatch(snapshots[0])[1], STAMP).replace(tzinfo=timezone.utc)
     age = time.time() - created.timestamp()
     require(age >= -300, "Backup clock incorrect")
     if allow_stale:
-        print(f"Newest backup age: {max(0, age) / 3600:.1f} hours"
+        label = "Selected" if selected else "Newest"
+        print(f"{label} backup age: {max(0, age) / 3600:.1f} hours"
               + (" (stale)" if age > 36 * 3600 else ""))
     else:
         require(age <= 36 * 3600, "Backup stale")
@@ -225,7 +267,7 @@ def drill(remote, names, work, rotate):
 def check_spool():
     root = Path(os.environ["CLIO_SPOOL"])
     now = time.time()
-    waiting = 0
+    waiting = dead = 0
     faults = set()
     for bucket in ("dead", "processing", "pending"):
         try:
@@ -238,19 +280,27 @@ def check_spool():
                 continue
             try:
                 if bucket == "dead":
-                    faults.add("Dead capture job is dead-lettered and will not be retried")
+                    dead += 1
                     continue
                 if bucket == "processing":
                     if now - file.stat().st_mtime > 1800:
                         faults.add("Expired processing lease")
                     continue
-                job = json.loads(file.read_bytes())
+                fd = os.open(file, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise ValueError("Expected a regular capture job")
+                    limit = 16 * 1024 * 1024
+                    payload = stream.read(limit + 1)
+                    if len(payload) > limit:
+                        raise ValueError("Oversized capture job")
+                    job = json.loads(payload)
                 created = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
                 discovery = job["digest"] is None
                 age = now - created.timestamp()
             except FileNotFoundError:
                 continue  # moved by a concurrent drain
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
                 faults.add("Unreadable capture job")
                 continue
             # Transcript discovery jobs may wait a day. Never log the payload.
@@ -259,10 +309,12 @@ def check_spool():
                 faults.add("Capture dated in the future")
             if age > (86400 if discovery else 3600):
                 faults.add("Stalled capture")
+    if dead:
+        faults.add(f"Dead capture jobs (dead-lettered): {dead}")
     if waiting >= 25:
         faults.add("Capture backlog")
     if faults:
-        # Only fixed labels may enter the healthcheck's alert signature.
+        # Only fixed labels and counts may enter the healthcheck's alert signature.
         print(". ".join(sorted(faults)))
         raise SystemExit(1)
 
@@ -350,10 +402,7 @@ def main(mode, generation=None):
         if mode == "--backup":
             backup(remote, Path(temp))
         elif mode in ("--drill", "--rotate-backups"):
-            names = generations(remote, allow_stale=mode == "--drill")
-            if generation is not None:
-                require(generation in names, "Unknown recovery generation")
-                names = [generation]
+            names = generations(remote, allow_stale=mode == "--drill", selected=generation)
             drill(remote, names, Path(temp), mode == "--rotate-backups")
         else:
             raise SystemExit("Unknown recovery operation")

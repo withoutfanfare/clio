@@ -378,7 +378,7 @@ most similar memory in the namespace is below `scoring.quiet_similarity` (0.45)
 and no keyword match either shares three of the query's chosen terms (all of
 them, when it has fewer) or contains an identifier the query names, the section
 is left empty: nothing stored is about the task. The rule needs the semantic
-side, so a keyword-only fallback is never quietened. A candidate that repeats
+side. Deferred hook briefs also check keyword overlap when this rule cannot run. A candidate that repeats
 one already chosen (same title, or stored embeddings from the same model at
 least `scoring.dedup_similarity` similar, 0.85) is skipped and the slot
 refilled; `clio search` results are not de-duplicated.
@@ -399,6 +399,59 @@ reason. The input JSON is trusted local caller data, including its session ID;
 it is not a signed delivery proof. Keep the brief unchanged between selection
 and acknowledgement. Ordinary resume still records at selection time.
 Both CLI bridge ends must support the flags and pass stdin through unchanged.
+
+### Automatic budgets and current evidence
+
+These limits apply to `--no-record` briefs and MCP `memory_resume` with
+`no_record: true`. Ordinary resume and deliberate search keep their own limits.
+
+| Request | Maximum items | Estimated bytes |
+|---|---:|---:|
+| Session start | 5 | 3,200 |
+| Prompt with a query | 3 | 2,000 |
+
+A smaller caller budget still applies. Clio counts the title, excerpt, reason,
+kind and ID in UTF-8 plus 128 bytes per item for formatting. A brief can be
+empty. When space is tight, Clio may shorten excerpts to keep a constraint,
+urgent work and a direct answer together. Separate text added by a hook
+falls outside these estimates.
+
+Acknowledged suggestions count towards 10,000 estimated bytes per session.
+Prompt requests skip knowledge already acknowledged at the same revision.
+After the first delivery, unrelated prompts leave the rest of the startup
+backlog alone. Urgent reminders and changed safeguards remain eligible.
+Constraints, overdue items and due reminders can exceed that session allowance
+within the request limits. An unchanged dated reminder normally waits 24 hours
+after delivery before appearing in another session. A new deadline or an
+attention update can bring it back sooner. Short confirmations such as
+“yes please” skip background knowledge. Attention can still appear.
+
+Automatic task matches use the wording and type of work to rank candidates.
+Historical questions can retrieve older evidence. Automatic knowledge skips
+muted, disputed and stale records even for historical questions. Ordinary
+resume retains warnings on disputed or stale material. Current-state questions
+exclude facts and notes at least 90 days old. For runtime questions Clio
+also excludes runtime claims at least 72 hours old. Invalid or future
+observation times cannot support a current answer. These filters leave the
+stored record unchanged.
+
+To distinguish evidence for a changing fact, provide a stable `source_ref`
+and optional fields in the memory's `metadata` object.
+
+```json
+{
+  "fact_key": "worker.production.version",
+  "evidence": "runtime",
+  "observed_at": "2026-12-20T01:00:00Z"
+}
+```
+
+For comparable current claims Clio favours dated `runtime` evidence, then
+`config` or `documentation`, `user`, `observation` and finally weaker records
+or `inference`. With no `observed_at`, it uses the memory's update time.
+Only the leading candidate for a non-empty `fact_key` survives in that
+knowledge section. The labels are supplied by the writer. Verify the
+original source before acting on the result.
 
 Any-term search considers 1,000 Unicode characters and at most 12 terms. Tokens
 containing `/` are excluded, including paths and URLs. Ticket/code identifiers

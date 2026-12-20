@@ -58,11 +58,15 @@ fn decimal(value: &str) -> bool {
 
 /// Abstract a value only when the preceding words identify it as a limit.
 /// Ticket numbers, dates and other identifiers remain part of the subject.
-fn limit_template(subject: &str) -> Option<String> {
-    let mut words: Vec<_> = subject.split_whitespace().collect();
+fn limit_templates(subject: &str) -> impl Iterator<Item = (&str, &str)> {
+    // Normalised subjects use single spaces. Borrow both sides of each
+    // value so a compound rule only needs one copy of its full text.
+    let mut offset = 0;
     let mut expect_value = false;
-    for word in &mut words {
-        match *word {
+    subject.split(' ').filter_map(move |word| {
+        let start = offset;
+        offset += word.len() + 1;
+        match word {
             "limit" | "maximum" | "minimum" | "timeout" | "expires" | "retention" | "threshold" => {
                 expect_value = true;
             }
@@ -71,13 +75,13 @@ fn limit_template(subject: &str) -> Option<String> {
                 if expect_value
                     && (decimal(value) || value.bytes().all(|c| c.is_ascii_digit())) =>
             {
-                *word = "#";
-                return Some(words.join(" "));
+                expect_value = false;
+                return Some((&subject[..start], &subject[start + value.len()..]));
             }
             _ => expect_value = false,
         }
-    }
-    None
+        None
+    })
 }
 
 fn numbers(text: &str) -> impl Iterator<Item = &str> {
@@ -85,13 +89,35 @@ fn numbers(text: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
+// A dense dispute can generate quadratically many pairs. Retain a bounded
+// sample but exclude every disputed record from duplicate proposals.
+const MAX_CONFLICTS: usize = 1000;
+
+#[derive(Default)]
+struct Conflicts {
+    pairs: BTreeMap<(usize, usize), &'static str>,
+    blocked: HashSet<usize>,
+    omitted: bool,
+}
+
+impl Conflicts {
+    fn record(&mut self, (a, b): (usize, usize), reason: &'static str) {
+        self.blocked.extend([a, b]);
+        if self.pairs.len() < MAX_CONFLICTS {
+            self.pairs.entry((a, b)).or_insert(reason);
+        } else if !self.omitted && !self.pairs.contains_key(&(a, b)) {
+            self.omitted = true;
+        }
+    }
+}
+
 /// Structured or explicit conflicts take precedence over any similarity score.
 fn contradictions(
     conn: &Connection,
     rows: &[Record],
     ids: &HashMap<&str, usize>,
-) -> Result<BTreeMap<(usize, usize), &'static str>> {
-    let mut pairs = BTreeMap::new();
+) -> Result<Conflicts> {
+    let mut pairs = Conflicts::default();
     let mut links = conn.prepare(
         "SELECT from_memory_id, to_memory_id FROM memory_links WHERE relationship = 'contradicts'",
     )?;
@@ -102,37 +128,37 @@ fn contradictions(
             ids.get(link.get::<_, String>(1)?.as_str()),
         ) {
             if a != b && rows[a].namespace == rows[b].namespace {
-                pairs.insert(
+                pairs.record(
                     (a.min(b), a.max(b)),
                     "The records have an explicit contradiction link.",
                 );
             }
         }
     }
+    let policies: Vec<_> = rows.iter().map(|row| policy(&row.content)).collect();
     let mut subjects = HashMap::new();
     let mut limits = HashMap::new();
     for (i, row) in rows.iter().enumerate() {
-        let (subject, negative) = policy(&row.content);
+        let (subject, negative) = &policies[i];
         if subject.split_whitespace().count() < 2 {
             continue;
         }
         if negative.is_empty() {
-            if let Some(template) = limit_template(&subject) {
+            for template in limit_templates(subject) {
                 let j = *limits.entry((&row.namespace, template)).or_insert(i);
                 if j != i && numbers(&rows[j].content).ne(numbers(&row.content)) {
-                    pairs
-                        .entry((j, i))
-                        .or_insert("The same limit appears with different values.");
+                    pairs.record((j, i), "The same limit appears with different values.");
                 }
             }
         }
         let (j, previous) = subjects
             .entry((&row.namespace, subject))
-            .or_insert_with(|| (i, negative.clone()));
+            .or_insert((i, negative));
         if *previous != negative {
-            pairs
-                .entry((*j, i))
-                .or_insert("The same statement has opposing instructions or polarity.");
+            pairs.record(
+                (*j, i),
+                "The same statement has opposing instructions or polarity.",
+            );
         }
     }
     Ok(pairs)
@@ -341,7 +367,8 @@ pub(super) fn scan(
                     continue;
                 };
                 if opposite(&row.content, &rows[j].content) {
-                    conflicts.entry((i.min(j), i.max(j))).or_insert(
+                    conflicts.record(
+                        (i.min(j), i.max(j)),
                         "Closely matching statements differ in their instructions or polarity.",
                     );
                 } else if !copy
@@ -371,9 +398,13 @@ pub(super) fn scan(
 
     // A later comparison can uncover a conflict involving an earlier match.
     let mut findings = Vec::new();
-    let mut blocked = HashSet::new();
-    for ((a, b), reason) in conflicts {
-        blocked.extend([a, b]);
+    if conflicts.omitted {
+        warnings.push(format!(
+            "Only {MAX_CONFLICTS} contradiction pairs are shown. Other disputed records still cannot be proposed as duplicates."
+        ));
+    }
+    let blocked = conflicts.blocked;
+    for ((a, b), reason) in conflicts.pairs {
         findings.push(Finding::new(
             "contradiction",
             &[&rows[a], &rows[b]],
@@ -648,6 +679,30 @@ mod tests {
         let found = scan(&conn, &rows, false, &mut vec![]).unwrap();
         assert_eq!(found.len(), 3);
         assert!(found.iter().all(|item| item.category == "contradiction"));
+    }
+
+    #[test]
+    fn every_limit_in_a_compound_rule_can_change() {
+        let (conn, rows) = sample(&[
+            "The timeout is 30 seconds and retention is 7 days.",
+            "The timeout is 30 seconds and retention is 90 days.",
+        ]);
+        assert_eq!(scan(&conn, &rows, false, &mut vec![]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dense_disputes_bound_the_report_and_block_even_unlisted_duplicates() {
+        let mut bodies = vec!["Enable automatic exports of all data."; 33];
+        bodies.extend(["Disable automatic exports of all data."; 33]);
+        let (conn, rows) = sample(&bodies);
+        for row in &rows {
+            store_embedding(&conn, &row.id, "test", 2, &[1., 0.]).unwrap();
+        }
+        let mut warnings = vec![];
+        let found = scan(&conn, &rows, true, &mut warnings).unwrap();
+        assert_eq!(found.len(), MAX_CONFLICTS);
+        assert!(found.iter().all(|item| item.category == "contradiction"));
+        assert!(warnings.iter().any(|w| w.contains("contradiction pairs")));
     }
 
     #[test]

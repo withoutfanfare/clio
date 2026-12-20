@@ -41,7 +41,12 @@ pub(crate) const CURRENT_SQL: &str = " AND NOT EXISTS (
 // timestamps without the trailing Z so fractional seconds sort correctly.
 pub(crate) const FEEDBACK_FOR_REVISION: &str = "COALESCE(
     json_extract(e.metadata_json, '$.memory_updated_at') = m.updated_at,
-    rtrim(e.created_at, 'Z') >= rtrim(m.updated_at, 'Z'))";
+    rtrim(e.created_at, 'Z') >= rtrim(m.updated_at, 'Z'))
+    AND (e.actor IS NOT 'desktop' OR NOT EXISTS (
+        SELECT 1 FROM memory_events newer WHERE newer.memory_id=e.memory_id
+        AND newer.actor='desktop' AND newer.event_type='feedback'
+        AND json_extract(newer.metadata_json,'$.memory_updated_at')=m.updated_at
+        AND newer.rowid>e.rowid))";
 
 /// Follow a chain of explicit replacements. Never choose between competing revisions.
 pub fn current_replacement(conn: &Connection, id: &str) -> Result<Option<String>> {
@@ -73,7 +78,8 @@ pub(crate) fn validate_replacement(conn: &Connection, input: &LinkInput) -> Resu
         "SELECT a.namespace, b.namespace FROM memories a JOIN memories b ON b.id = ?2
          WHERE a.id = ?1 AND a.id != b.id
            AND a.archived_at IS NULL AND b.archived_at IS NULL
-           AND (a.valid_until IS NULL OR datetime(a.valid_until) > datetime('now'))
+           AND (a.valid_from IS NULL OR julianday(a.valid_from) <= julianday('now'))
+           AND (a.valid_until IS NULL OR julianday(a.valid_until) > julianday('now'))
            AND NOT EXISTS (SELECT 1 FROM attention_items WHERE memory_id = b.id
                            AND status IN ('open','snoozed'))
            AND NOT EXISTS (SELECT 1 FROM memory_links WHERE relationship = 'supersedes'
@@ -111,13 +117,14 @@ pub(crate) fn annotate<'a>(
              WHERE (l.from_memory_id = m.id OR l.to_memory_id = m.id) AND l.relationship = 'contradicts'
                AND other.id != m.id AND other.archived_at IS NULL
                AND (other.valid_from IS NULL OR julianday(other.valid_from) <= julianday('now'))
-               AND (other.valid_until IS NULL OR datetime(other.valid_until) > datetime('now'))
+               AND (other.valid_until IS NULL OR julianday(other.valid_until) > julianday('now'))
                AND NOT EXISTS (SELECT 1 FROM memory_links s WHERE s.to_memory_id = other.id
                                AND s.relationship = 'supersedes')),
            (SELECT MAX(CASE reason WHEN 'wrong' THEN 3 WHEN 'stale' THEN 2 WHEN 'useful' THEN 1 END)
             FROM memory_events e WHERE e.memory_id = m.id AND e.event_type = 'feedback'
               AND {FEEDBACK_FOR_REVISION}),
-           m.valid_until IS NOT NULL AND datetime(m.valid_until) <= datetime('now'),
+           (m.valid_until IS NOT NULL AND julianday(m.valid_until) <= julianday('now'))
+             OR (m.valid_from IS NOT NULL AND julianday(m.valid_from) > julianday('now')),
            COUNT(s.from_memory_id) > 0
          FROM json_each(?1) wanted JOIN memories m ON m.id = wanted.value
          LEFT JOIN memory_links s ON s.to_memory_id = m.id AND s.relationship = 'supersedes'
@@ -185,6 +192,9 @@ mod tests {
         let current = save("Today");
         let future = save("Next month");
         db.execute("UPDATE memories SET valid_from='2999-01-01' WHERE id=?1", [&future]).unwrap();
+        let pending = repository::get_raw(&db, &future).unwrap();
+        assert_eq!(pending.knowledge_state, KnowledgeState::NeedsVerification);
+        assert_eq!(pending.valid_from.as_deref(), Some("2999-01-01"));
         db.execute("INSERT INTO memory_links VALUES (?1,?2,'contradicts','{}',?3)",
             params![current, future, crate::models::now_utc()]).unwrap();
         assert_eq!(repository::get_raw(&db, &current).unwrap().knowledge_state, KnowledgeState::Current);

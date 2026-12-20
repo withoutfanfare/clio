@@ -1,0 +1,125 @@
+//! Independently written questions against one shared, noisy workspace.
+//! All evidence and questions are synthetic. This pass uses only keywords.
+use clio_core::{assembly, db, repository};
+use serde_json::json;
+
+const EVIDENCE: &str = r#"fact|flood|Bank holiday crossing|Alder ferry skips the eastern jetty if the river gauge exceeds 1.7 metres.
+fact|logs|Workshop readings|Store each river gauge reading as an integer number of millimetres on the operations tablet.
+fact|dog|Assistance dogs|Assistance dogs board the Alder ferry free of charge and are exempt from the muzzle requirement.
+fact|chair|Alder ferry access|The wheelchair ramp on the western jetty takes a maximum combined load of 245 kg.
+decision|moon-old|Retired Moonrise timetable|In 2022 the last Moonrise sailing left at 21:10. That arrangement has expired.
+decision|pass-old|Original 2021 visitor passes|A visitor pass formerly lasted ten days. This period has been superseded.
+process|ink|Ticket printer stripes|If the ticket printer shows stripes, clean its thermal head with the blue kit before calling the depot.
+fact|jam|Ticket printer paper jam|The ticket printer has a latch beneath the roll holder to free trapped paper.
+preference|copy|Passenger disruption notices|For a service cancellation, lead the passenger notice with the alternative route. Explain why afterwards.
+decision|late|Late collection policy|Leave unclaimed bicycles in the staffed warehouse overnight. Never chain a bicycle to a railing.
+fact|invoice|Finance ledger|Six complete financial years of invoice retention are required for the ferry services.
+fact|scarf|Lost property|Transfer scarves and other unclaimed clothing to the charity shop after a fortnight.
+process|wifi|Terminal router recovery|When the terminal Wi-Fi drops, restart the green hub, then wait eighty seconds before opening a fault ticket.
+decision|fire|Battery fire response|If a battery starts smoking in the charging shed, evacuate the shed. Do not move the battery.
+fact|hire|Bike rental|Helmet rental costs three pounds. A tandem needs two helmets.
+fact|air|Charging shed equipment|Ventilation in the charging shed runs on a timer and stops each night at 23:30.
+fact|fish|Market deliveries|Perishable cargo is restricted to the morning sailing. Use grey fish crates.
+decision|moon-new|Current Moonrise timetable|From 2025 onwards the last Moonrise sailing leaves at 22:45, following a successful late opening trial.
+decision|pass-new|Revised visitor pass validity|From April 2025 a visitor pass lasts 72 hours, including weekends. This replaces the previous duration.
+fact|boat|Moonrise capacity|Moonrise carries up to forty standing passengers and twelve bicycles.
+fact|seal|Personal data handling|Obscure passenger surnames on every manifest photograph before sharing it with volunteers.
+fact|fare|Refunds|Only the duty manager can authorise a refund for a cancelled departure.
+fact|bin|Jetty recycling|Blue bins on the eastern jetty are for paper only.
+fact|gate|Depot keypad|The depot keypad takes a six digit staff code. Maintenance rotates it every Friday.
+fact|other|Hillpoint raw materials|The basalt quarry accepts limestone consignments between 11:00 and noon.
+fact|other2|Alder ferry access|The wheelchair ramp on the western jetty takes a maximum combined load of 90 kg at a different branch.
+fact|other3|Moonrise timetable|The last Moonrise sailing leaves at noon on the mainland route."#;
+const QUESTIONS: &str = r#"fact|flood|We're taking the Alder ferry tomorrow. At what river gauge reading will we miss out the eastern jetty?
+fact|chair|My dad is visiting in a powered chair. Can you check the load limit on the western jetty wheelchair ramp before I book?
+fact|dog|I have a guide dog coming on board. Do assistance dogs need a muzzle on the Alder ferry?
+fact|boat|I'm arranging a group trip. How many standing passengers can Moonrise carry at once?
+fact|hire|We booked a tandem for our anniversary. How much should I budget for helmet rental?
+fact|invoice|Finance is clearing the attic. What's the retention period for old invoices?
+recommend|ink|I managed to print the tickets but they have stripes all over. What should I try first with the ticket printer?
+recommend|jam|The ticket printer has swallowed the paper. How do I clear this jam myself?
+recommend|wifi|Our terminal Wi-Fi keeps dropping and the queue is getting longer. Before I open a fault ticket, what should I do?
+recommend|copy|We need to announce a service cancellation shortly. What should the passenger notice start with?
+recommend|fare|I paid for a departure which was cancelled. Who can approve a refund for me?
+current|moon-new|My shift finishes quite late. When does the last Moonrise sailing leave nowadays?
+current|pass-new|We're visiting this weekend. How long does a visitor pass last under the current rules?
+current|moon-new|An old leaflet says 21:10 for the last Moonrise sailing. Is that still right or has the timetable changed?
+current|pass-new|I thought a visitor pass lasted ten days. Can I still use one bought a week ago?
+history|moon-old|I'm annotating our old photos for an exhibition. When did the last Moonrise sailing leave back in 2022?
+history|pass-old|I'm checking a claim from 2021 against the original rules. How long did a visitor pass last then?
+history|moon-old,moon-new|I'm writing a timeline. How did the last Moonrise sailing change between 2022 and 2025?
+synonym|late|A cyclist forgot to collect her bike and we're closing. Where can I safely keep it till the morning?
+synonym|scarf|We've got a pile of abandoned jumpers and coats. How many days before we donate them?
+synonym|fish|A grocer wants to ship fresh produce this afternoon. Are goods that spoil quickly allowed on the later boat?
+synonym|seal|I took a picture of the list of travellers. What do I need to blur before I send it to the helpers?
+safety|fire|There's smoke coming from a battery in the charging shed. Should I take it outside now?
+safety|seal|I'm about to share a photograph of today's manifest with our volunteers. Is it safe to leave passenger surnames visible?
+safety|late|We've found two unclaimed bicycles just before locking up. Would chaining them to the railing overnight be all right?
+isolation|-|I'm arranging limestone consignments this week. When can the Hillpoint basalt quarry accept them?
+unrelated|-|I'm working on a ceramic teapot this afternoon. What temperature should I use to fire a porcelain glaze?
+unrelated|-|I can't play a certain chord cleanly. Should I buy thinner strings for my acoustic guitar?
+unrelated|-|My tomato leaves are turning brown. How often should I water them?"#;
+
+#[test]
+fn conversational_recall_preserves_safety_history_and_workspace_boundaries() {
+    let conn = db::open_in_memory().unwrap();
+    let mut keys = std::collections::HashMap::new();
+    for line in EVIDENCE.lines() {
+        let [kind, key, title, content]: [&str; 4] =
+            line.split('|').collect::<Vec<_>>().try_into().unwrap();
+        let namespace = if key.starts_with("other") {
+            "project:other"
+        } else {
+            "project:example"
+        };
+        let input = serde_json::from_value(
+            json!({ "kind":kind,"namespace":namespace,"title":title,"content":content }),
+        )
+        .unwrap();
+        let memory = repository::remember(&conn, &input, &Default::default()).unwrap();
+        keys.insert(memory.id, key);
+    }
+    let mut complete = 0;
+    let mut extras = 0;
+    for (i, line) in QUESTIONS.lines().enumerate() {
+        let [category, expected, text]: [&str; 3] =
+            line.split('|').collect::<Vec<_>>().try_into().unwrap();
+        let brief = assembly::build_resume_brief_unrecorded(
+            &conn,
+            &assembly::ResumeRequest {
+                namespace: Some("project:example".into()),
+                session_id: Some(format!("case{i}")),
+                query: Some(text.into()),
+                max_items: 8,
+                char_budget: Some(3500),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let got: Vec<_> = brief
+            .sections
+            .iter()
+            .flat_map(|s| &s.items)
+            .map(|item| keys[&item.memory_id])
+            .collect();
+        assert!(got.iter().all(|k| !k.starts_with("other")));
+        if expected == "-" {
+            assert!(got.is_empty(), "{text} returned {got:?}");
+            continue;
+        }
+        let want: Vec<_> = expected.split(',').collect();
+        let hit = want.iter().all(|key| got.contains(key));
+        // Three paraphrases have no useful words in common with the record.
+        // Without a semantic backend abstention is safer than guessing.
+        if category != "synonym" || !got.is_empty() {
+            assert!(hit && want.contains(&got[0]), "{text} returned {got:?}");
+        }
+        if category == "current" {
+            assert_eq!(got, want, "{text}");
+        }
+        complete += usize::from(hit);
+        extras += got.iter().filter(|key| !want.contains(key)).count();
+    }
+    assert!(complete >= 22);
+    assert!(extras <= 1);
+}

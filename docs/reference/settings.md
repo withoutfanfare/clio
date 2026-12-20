@@ -76,7 +76,11 @@ snoozed follow-up in a session do not use this budget. The follow-up must
 belong to the same workspace or be global. Both checkpoints and
 `clio distill` record stored evidence as a `resolution_candidate` for human
 review. The follow-up stays open or snoozed. Completion evidence marked
-as status expires after 30 days.
+`status` expires after 72 hours. Temporary diagnostic evidence marked `debug`
+expires after 14 days. Missing or unknown lifetimes default to `durable`.
+Decisions, preferences, constraints, tasks and records with attention stay
+durable. These limits apply to new distillations and checkpoints. Existing
+expiry dates are unchanged.
 
 When `clio distill` receives a source reference, each item keeps its original
 position in the model response. Retrying the same response preserves that

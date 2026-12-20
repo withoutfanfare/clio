@@ -162,17 +162,20 @@ pub async fn cmd_inbox_approve(
 pub async fn cmd_inbox_reject(
     state: State<'_, AppState>,
     review_id: String,
+    revision: String,
 ) -> Result<ReviewItem, CommandError> {
     if let Some(remote) = state.remote() {
         return remote
             .call_json(
                 "memory_inbox",
-                serde_json::json!({"action": "reject", "review_id": review_id}),
+                serde_json::json!({"action": "reject_checked", "review_id": review_id, "revision": revision}),
             )
             .await;
     }
     let app = state.local()?;
-    Ok(clio_core::review::reject_review(&app.conn, &review_id)?)
+    Ok(clio_core::review::reject_review_checked(
+        &app.conn, &review_id, &revision,
+    )?)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -12,6 +12,7 @@ import LinkList from "./LinkList.vue";
 import { copyToClipboard, downloadMarkdown } from "@/utils/memoryExport";
 
 const store = useMemoryStore();
+const warning = computed(() => knowledgeWarning(store.drawerMemory?.knowledge_state, store.drawerMemory?.valid_from));
 
 const availableTags = computed(() => {
   const stats = store.currentStats;
@@ -343,8 +344,8 @@ function formatDate(iso: string): string {
 
         <p v-if="recoveryError" class="save-error" role="alert">{{ recoveryError }}</p>
         <div class="drawer-body" :inert="deleting">
-          <strong v-if="knowledgeWarning(store.drawerMemory?.knowledge_state)">
-            {{ knowledgeWarning(store.drawerMemory?.knowledge_state) }}
+          <strong v-if="warning">
+            {{ warning }}
             <span v-if="store.drawerMemory?.superseded_by">Replacement {{ store.drawerMemory.superseded_by }}</span>
           </strong>
 

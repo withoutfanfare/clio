@@ -356,8 +356,14 @@ pub fn consolidate(
     config: &CaptureConfig,
     settings: &Settings,
 ) -> Result<ConsolidationResult> {
-    let generation = crate::occurrences::namespace_generation(conn, namespace)?;
-    let sources = load_source_memories(conn, namespace)?;
+    // Keep the namespace selection and the source text in one snapshot.
+    // Release it before the network call so writers can still make corrections.
+    let (generation, sources) = crate::db::read_snapshot(conn, || {
+        Ok((
+            crate::occurrences::namespace_generation(conn, namespace)?,
+            load_source_memories(conn, namespace)?,
+        ))
+    })?;
     if sources.is_empty() {
         return Err(ClioError::Validation(format!(
             "no memories to consolidate in namespace '{namespace}'"

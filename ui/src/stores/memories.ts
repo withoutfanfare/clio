@@ -26,7 +26,7 @@ export const useMemoryStore = defineStore("memories", () => {
   let listScope = "";
   let listInFlight = false;
   // A pin lookup can finish after a list snapshot was taken but before it arrives.
-  const replacedDuringList = new Set<string>();
+  let replacedDuringList = false;
   const canLoadMore = computed(() => items.value.length < total.value);
   const loading = ref(false);
   const error = ref<string | null>(null);
@@ -228,7 +228,7 @@ export const useMemoryStore = defineStore("memories", () => {
         pinnedIds.value = pinnedIds.value.filter(id => !superseded.has(id));
         searchCache.value.clear();
         cacheVersion++;
-        if (listInFlight) superseded.forEach(id => replacedDuringList.add(id));
+        if (listInFlight) replacedDuringList = true;
         if (collection.value === "active") {
           // The page can predate the more recent pin lookup.
           const previous = items.value.length;
@@ -508,33 +508,33 @@ export const useMemoryStore = defineStore("memories", () => {
   }
 
   async function searchMemories(query: string) {
+    const request = ++listRequest;
+    const namespace = selectedNamespace.value;
+    const current = () => request === listRequest && namespace === selectedNamespace.value;
+    listInFlight = false;
+    loadingMore.value = false;
     loading.value = true;
     error.value = null;
     try {
-      const cacheKey = JSON.stringify({
-        q: query || null,
-        ns: selectedNamespace.value,
-        v: cacheVersion,
-      });
-      const cached = getCachedSearch(cacheKey);
-      if (cached) {
-        items.value = cached.items;
-        total.value = cached.total;
+      while (current()) {
+        const version = cacheVersion;
+        const cacheKey = JSON.stringify({ q: query || null, ns: namespace, v: version });
+        const cached = getCachedSearch(cacheKey);
+        const result = cached ?? await api.recall({
+          query: query || undefined,
+          namespace: namespace ?? undefined,
+        });
+        if (!current()) return;
+        if (version !== cacheVersion) continue;
+        items.value = result.items;
+        total.value = result.total;
+        if (!cached) setCachedSearch(cacheKey, result);
         return;
       }
-      const version = cacheVersion;
-      const result = await api.recall({
-        query: query || undefined,
-        namespace: selectedNamespace.value ?? undefined,
-      });
-      if (version !== cacheVersion) return;
-      items.value = result.items;
-      total.value = result.total;
-      setCachedSearch(cacheKey, result);
     } catch (e) {
-      error.value = String(e);
+      if (current()) error.value = String(e);
     } finally {
-      loading.value = false;
+      if (current()) loading.value = false;
     }
   }
 
@@ -545,6 +545,7 @@ export const useMemoryStore = defineStore("memories", () => {
 
   function resetBrowsing() {
     listRequest++;
+    loading.value = false;
     listInFlight = false;
     requestedDepth = pageSize;
     pageEnd = 0;
@@ -571,13 +572,13 @@ export const useMemoryStore = defineStore("memories", () => {
     await loadRecent();
   }
 
-  async function loadRecent(silent = false) {
+  async function loadRecent(silent = false): Promise<void> {
     const scope = browsingScope();
     if (scope !== listScope) resetBrowsing();
     if (silent && listInFlight) return;
     const request = ++listRequest;
     listInFlight = true;
-    replacedDuringList.clear();
+    replacedDuringList = false;
     if (!silent && !items.value.length) loading.value = true;
     const params = {
       namespace: selectedNamespace.value ?? undefined,
@@ -598,6 +599,8 @@ export const useMemoryStore = defineStore("memories", () => {
       do {
         const result = await api.recent({ ...params, offset });
         if (!current()) return;
+        // A replacement can change every offset as well as the total.
+        if (!params.archived_only && replacedDuringList) return loadRecent();
         if (params.archived_only && result.archived_only !== true) {
           throw new Error("This backend has not confirmed Archive support. Archive browsing is unavailable.");
         }
@@ -613,14 +616,6 @@ export const useMemoryStore = defineStore("memories", () => {
         offset += result.items.length;
       } while (offset < depth && offset < resultTotal);
       if (!current()) return;
-      if (!params.archived_only) {
-        for (const id of replacedDuringList) {
-          if (loaded.delete(id)) {
-            offset--;
-            resultTotal = Math.max(loaded.size, resultTotal - 1);
-          }
-        }
-      }
       const nextItems = [...loaded.values()];
       if (collection.value === "active") checkForNewMemories(nextItems.slice(0, pageSize));
       // A pin that left the list may have been replaced on another client.
@@ -634,7 +629,7 @@ export const useMemoryStore = defineStore("memories", () => {
       error.value = null;
       if (focusedIndex.value >= navigableItems.value.length) focusedIndex.value = navigableItems.value.length - 1;
       if (!notificationsInitialised) initNotificationTracking();
-      void refreshPins(missingPins.length > 0);
+      void refreshPins(!silent || missingPins.length > 0);
     } catch (e) {
       if (current()) error.value = String(e);
     } finally {

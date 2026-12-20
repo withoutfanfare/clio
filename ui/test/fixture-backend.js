@@ -1,6 +1,8 @@
 // Synthetic data only. Loaded solely by fixture-server.mjs; all IPC is intercepted.
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 const now = () => new Date().toISOString();
+const qualityFeedback = [];
+const muted = new Set();
 const memories = Array.from({ length: 125 }, (_, i) => ({ id: `018f675c-379a-70cd-813d-${String(i + 1).padStart(12, '0')}`, namespace: i < 120 ? 'project:demo' : 'project:other', kind: ['fact', 'task', 'constraint', 'note', 'custom-kind'][i % 5], title: `Synthetic memory ${String(i + 1).padStart(3, '0')}`, summary: 'Disposable browser evidence.', content: `Synthetic evidence ${i + 1}. Safe to edit.`, tags: ['demo'], importance: 3, confidence: null, metadata: {}, source: 'fixture', source_ref: null, valid_from: null, valid_until: null, archived_at: i >= 115 && i < 120 ? now() : null, created_at: '2025-08-12T12:00:00Z', updated_at: '2026-09-01T12:00:00Z', rank: null, linked_from: null }));
 let inbox = [{ id: '018f675c-379a-70cd-813d-000000000900', content: 'Review this synthetic capture.', suggested_namespace: 'project:demo', suggested_kind: 'fact', suggested_title: 'Synthetic capture awaiting approval', suggested_tags: ['demo'], suggested_importance: 3, suggested_confidence: 0.5, suggested_summary: null, source_route: 'fixture', source_ref: null, metadata: {}, status: 'pending', created_at: now(), reviewed_at: null }];
 let action = { id: '018f675c-379a-70cd-813d-000000000800', memory_id: memories[0].id, namespace: 'project:demo', status: 'open', owner: null, trigger: null, waiting_on: null, external_system: null, external_ref: null, reason: 'overdue', completion_condition: 'Confirm synthetic behaviour', created_at: now(), updated_at: now(), due_at: '2026-09-01T09:00:00Z', remind_at: null, resolved_at: null };
@@ -51,9 +53,34 @@ mockIPC(async (command, a = {}) => {
             const tally = key => [...new Set(list.map(m => m[key]))].map(k => [k, list.filter(m => m[key] === k).length]);
             return { namespace: a.namespace || null, total_memories: list.length, active_memories: list.filter(m => !m.archived_at).length, archived_memories: list.filter(m => m.archived_at).length, total_embeddings: 0, embedding_coverage: 0, by_namespace: tally('namespace'), by_kind: tally('kind'), by_week: [], top_tags: [['demo', list.length]], total_links: 0, link_density: 0 };
         }
+        case 'cmd_quality_feedback': {
+            const m = find(a.memoryId);
+            if (a.updatedAt !== m.updated_at) throw Error('Changed');
+            if (a.verdict === 'mute') muted.add(m.id);
+            else if (a.verdict === 'unmute') muted.delete(m.id);
+            else qualityFeedback.push({ id: m.id, verdict: a.verdict });
+            return true;
+        }
+        case 'cmd_memory_quality': {
+            const recent = [memories[0], memories[1], memories[120]]
+                .filter(m => !a.namespace || m.namespace === a.namespace)
+                .map(m => ({
+                    id: m.id, title: m.title, namespace: m.namespace, source: m.source,
+                    reason: m.kind === 'task' ? 'reminder_due' : 'Relevant knowledge',
+                    updated_at: m.updated_at, shown_at: now(), muted: muted.has(m.id),
+                    verdict: qualityFeedback.findLast(row => row.id === m.id)?.verdict ?? null,
+                }));
+            const count = v => qualityFeedback.filter(row => row.verdict === v && recent.some(m => m.id === row.id)).length;
+            return {
+                namespace: a.namespace, generated_at: now(), days: 30, cap: 50, working_memory: true,
+                sessions: 2, shown: recent.length + 1, repeats: 1, measured: recent.length, estimated_tokens: 934,
+                useful: count('useful'), wrong: count('wrong'), stale: count('stale'),
+                overdue: 1, duplicates: 0, conflicts: 2, recent,
+            };
+        }
         case 'cmd_memory_health': return {
             generated_at: now(), cadence: 'historical', namespaces: 2, scanned: memories.length, warnings: [],
-            findings: ['duplicate', 'contradiction', 'workflow', 'follow_up', 'repository'].map((category, i) => ({
+            findings: ['duplicate', 'contradiction', 'workflow', 'follow_up', 'repository', 'revalidation'].map((category, i) => ({
                 category, namespace: i === 4 ? 'project:other' : 'project:demo',
                 reason: 'The disposable report contains a possible match.',
                 proposal: 'Compare the evidence and keep the original sources.',
@@ -89,6 +116,8 @@ mockIPC(async (command, a = {}) => {
         }
         case 'cmd_inbox_reject': {
             const i = inbox.find(i => i.id === a.reviewId);
+            if (!i || (i.revision ?? i.proposal_revision ?? 'initial') !== a.revision)
+                throw Error('The capture changed. Refresh before rejecting it.');
             inbox = inbox.filter(i => i.id !== a.reviewId);
             return i;
         }

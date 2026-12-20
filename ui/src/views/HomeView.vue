@@ -117,7 +117,6 @@ onMounted(() => {
   store.loadRecent();
   store.loadStats();
   store.loadNamespaceDetails();
-  store.refreshPins();
   store.startPolling(3000);
   document.addEventListener("visibilitychange", onVisibilityChange);
 });
@@ -415,7 +414,7 @@ watch(
       </template>
     </div>
 
-    <div v-if="store.error" class="river-error" role="alert">{{ store.error }} <button @click="store.loadRecent(true)">Retry</button></div>
+    <div v-if="store.error" class="river-error" role="alert">{{ store.error }} <button @click="store.loadRecent()">Retry</button></div>
     <div v-if="store.canLoadMore" class="load-more">
       <SButton variant="ghost" :disabled="store.loadingMore || store.loading" @click="store.loadMore()">{{ store.loadingMore ? "Loading…" : "Load more" }}</SButton>
       <span>{{ store.loadedCount }} of {{ store.total }} loaded</span>

@@ -39,7 +39,7 @@ async function preview(t, load) {
 test('health filters use exact workspaces and match evidence without reading live memories', async t => {
   const view = await preview(t, () => report);
   assert.equal(view.counts.value.duplicate, 2);
-  assert.equal(view.categories.value.length, 6);
+  assert.equal(view.categories.value.length, 7);
   assert.equal(view.counts.value.supersession, 0);
   view.workspace.value = 'project:test';
   view.search.value = 'REFRESH';
@@ -51,6 +51,15 @@ test('health filters use exact workspaces and match evidence without reading liv
   assert.equal(view.filtered.value.length, 0);
   view.clearFilters();
   assert.equal(view.filtered.value.length, 3);
+});
+
+test('monthly checks for older facts are filterable', async t => {
+  const fact = finding('revalidation', 'project:test', 'old');
+  const view = await preview(t, () => ({ ...report, cadence: 'monthly', findings: [...report.findings, fact] }));
+  assert.equal(view.labels.revalidation, 'Facts to verify');
+  assert.equal(view.counts.value.revalidation, 1);
+  view.category.value = 'revalidation';
+  assert.deepEqual(view.filtered.value, [fact]);
 });
 
 test('newer evidence can be reviewed weekly with or without a citing summary', async t => {
