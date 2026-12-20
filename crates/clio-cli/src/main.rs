@@ -724,6 +724,14 @@ struct CheckpointArgs {
     /// The redacted session-delta digest to distil. Pass `-` to read from stdin.
     text: String,
 
+    /// Read a redacted digest on stdin and return a prompt or completed checkpoint without inference.
+    #[arg(long, conflicts_with = "prepared")]
+    prepare: bool,
+
+    /// Commit an agent's JSON extraction from stdin without API calls.
+    #[arg(long)]
+    prepared: bool,
+
     /// Capturing agent recorded on the checkpoint and each memory,
     /// e.g. claude-session.
     #[arg(long)]
@@ -3094,7 +3102,14 @@ fn cmd_checkpoint(
     let s = settings::load(&path)?;
     let capture_config = capture_config_with_model(&s.capture, args.model.as_deref())?;
 
-    let text = if args.text == "-" {
+    let text = if args.prepare || args.prepared {
+        if args.text != "-" {
+            return Err("Use stdin (-) for subscription checkpoints.".into());
+        }
+        let mut buf = String::new();
+        io::stdin().take(1_048_577).read_to_string(&mut buf)?;
+        buf
+    } else if args.text == "-" {
         let mut buf = String::new();
         io::stdin().read_to_string(&mut buf)?;
         buf
@@ -3121,6 +3136,12 @@ fn cmd_checkpoint(
         branch: args.branch,
         ticket: args.ticket,
     };
+
+    if args.prepare || args.prepared {
+        let result = clio_core::checkpoint::agent_checkpoint(&conn, &request, &text, args.prepare, &s)?;
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
 
     let result = clio_core::checkpoint::checkpoint(&conn, &request, &text, &capture_config, &s)?;
 
@@ -5684,6 +5705,8 @@ mod tests {
     fn checkpoint_routes_to_the_shared_backend() {
         let checkpoint = Command::Checkpoint(CheckpointArgs {
             text: "-".into(),
+            prepare: false,
+            prepared: false,
             source: "claude-session".into(),
             session_id: "session-1".into(),
             cursor: 10,

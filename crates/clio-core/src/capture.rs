@@ -684,14 +684,19 @@ pub fn distill_measured(
 
 #[cfg(feature = "capture")]
 fn distill_response(text: &str, config: &CaptureConfig) -> Result<ChatResponse> {
+    let (prompt, evidence) = distillation_prompt(text);
+    chat_with_usage(&prompt, &evidence, config, true)
+}
+
+#[cfg(feature = "capture")]
+pub(crate) fn distillation_prompt(text: &str) -> (String, String) {
     let evidence = distillation_evidence(text);
     let intro = if has_proposal_reply(&evidence) {
         PROPOSAL_INTRO
     } else {
         ROUTINE_INTRO
     };
-    let prompt = format!("{intro}\n\n{DISTILLATION_SYSTEM_PROMPT}");
-    chat_with_usage(&prompt, &evidence, config, true)
+    (format!("{intro}\n\n{DISTILLATION_SYSTEM_PROMPT}"), evidence)
 }
 
 /// Parse the LLM's JSON response into a `ClassificationResult`, with
