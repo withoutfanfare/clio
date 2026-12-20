@@ -2,6 +2,7 @@
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 const now = () => new Date().toISOString();
 const qualityFeedback = [];
+let commitmentReviewed = false;
 const deliveryId = memory => `fixture-receipt-${memory.id}`;
 const muted = new Set();
 const memories = Array.from({ length: 125 }, (_, i) => ({ id: `018f675c-379a-70cd-813d-${String(i + 1).padStart(12, '0')}`, namespace: i < 120 ? 'project:demo' : 'project:other', kind: ['fact', 'task', 'constraint', 'note', 'custom-kind'][i % 5], title: `Synthetic memory ${String(i + 1).padStart(3, '0')}`, summary: 'Disposable browser evidence.', content: `Synthetic evidence ${i + 1}. Safe to edit.`, tags: ['demo'], importance: 3, confidence: null, metadata: {}, source: 'fixture', source_ref: null, valid_from: null, valid_until: null, archived_at: i >= 115 && i < 120 ? now() : null, created_at: '2025-08-12T12:00:00Z', updated_at: '2026-09-01T12:00:00Z', rank: null, linked_from: null }));
@@ -18,6 +19,33 @@ mockIPC(async (command, a = {}) => {
         return null;
     switch (command) {
         case 'cmd_connection_status': return { backend: 'local', label: 'Disposable fixture', connected: true, detail: 'Synthetic data only' };
+        case 'cmd_local_reliability': return { backup: 'Present · newest encrypted file 4 h old · integrity unverified', capture: '4 pending · 0 processing · 2 failed' };
+        case 'cmd_continuity': {
+            const active = action && action.namespace === a.namespace;
+            const current = memories.find(m => m.namespace === a.namespace);
+            if (!current) throw Error('Unknown project');
+            const evidence = memories[2];
+            return {
+                namespace: a.namespace, generated_at: now(), since: current.created_at,
+                next_step: active ? 'Check the handover notes' : null,
+                changes: [{ id: current.id, title: current.title, detail: current.content, kind: current.kind, at: current.updated_at }],
+                open: active ? [{ id: action.memory_id, title: current.title, detail: action.completion_condition, kind: 'task', at: action.updated_at }] : [],
+                reviews: active && !commitmentReviewed ? [{
+                    memory_id: action.memory_id, title: current.title, evidence_id: evidence.id,
+                    evidence: evidence.content, remaining: action.completion_condition, revision: 'first',
+                }] : [],
+            };
+        }
+        case 'cmd_review_commitment': {
+            if (!action || !a.namespace || action.namespace !== a.namespace || action.memory_id !== a.memoryId ||
+                a.evidenceId !== memories[2].id || a.revision !== 'first') throw Error('Stale review');
+            if (commitmentReviewed) return false;
+            if (a.action === 'resolve') action = null;
+            else if (a.action === 'partial' && a.remaining?.trim()) action.completion_condition = a.remaining;
+            else if (a.action !== 'keep') throw Error('Invalid review');
+            commitmentReviewed = true;
+            return true;
+        }
         case 'cmd_namespaces': return ['project:demo', 'project:other'];
         case 'cmd_namespace_details': return ['project:demo', 'project:other'].map(name => ({ name, memory_count: memories.filter(m => m.namespace === name).length, last_activity: now() }));
         case 'cmd_recent':
@@ -82,6 +110,9 @@ mockIPC(async (command, a = {}) => {
                 agent_rated: 0, agent_useful: 0, background_shown: 0, background_repeats: 0,
             }));
             if (!a.namespace || a.namespace === 'project:demo') {
+                weeks[5].missed = 1;
+                weeks[7].missed = 0;
+                weeks[8].missed = 2;
                 Object.assign(weeks[6], {
                     sessions: 4, shown: 10, repeats: 2, useful: 2, wrong: 1,
                     agent_rated: 2, agent_useful: 1, background_shown: 4, background_repeats: 1,

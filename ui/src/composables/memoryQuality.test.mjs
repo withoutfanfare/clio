@@ -195,6 +195,41 @@ test('a corrected rating counts once per suggestion and twice in submissions', a
   assert.equal(state.ratingCount.value, 2);
 });
 
+test('four-week comparison uses totals, skips the partial week and counts only measured suggestions for tokens', async t => {
+  const history = weeks();
+  Object.assign(history[8], { shown: 200, useful: 100, measured: 100, estimated_tokens: 700 });
+  Object.assign(history[7], { shown: 9, useful: 3, wrong: 1, repeats: 3, measured: 4, estimated_tokens: 500 });
+  Object.assign(history[6], { shown: 1, unhelpful: 1, repeats: 0, measured: 1, estimated_tokens: 100 });
+  Object.assign(history[0], { useful: 1, stale: 1 });
+  const { state } = await mount(t, () => ({ ...report(), weeks: history }));
+  const [latest, prior] = state.comparison.value;
+  assert.equal(latest.start, '7 Dec 2026');
+  assert.equal(latest.coverage, '20.8% (5 / 24)');
+  assert.equal(latest.useful, '60% (3 / 5)');
+  assert.equal(latest.repeats, '20.8% (5 / 24)');
+  assert.equal(latest.tokens, '120');
+  assert.equal(latest.measured, 5);
+  assert.equal(prior.start, '9 Nov 2026');
+  assert.equal(prior.coverage, '7.1% (2 / 28)');
+  assert.equal(prior.useful, '50% (1 / 2)');
+  assert.equal(prior.tokens, 'Not measured');
+});
+
+test('four-week comparison distinguishes no ratings, no deliveries and too few complete weeks', async t => {
+  const history = weeks();
+  for (const week of history.slice(0, 4)) Object.assign(week, { shown: 0, repeats: 0, sessions: 0 });
+  const { state } = await mount(t, (_, { namespace }) => ({
+    ...report(namespace), weeks: namespace ? history.slice(1) : history,
+  }));
+  const [latest, prior] = state.comparison.value;
+  assert.equal(latest.coverage, '0% (0 / 28)');
+  assert.equal(latest.useful, 'No ratings');
+  assert.equal(prior.coverage, null);
+  state.workspace.value = 'project:new';
+  await flush();
+  assert.deepEqual(state.comparison.value, []);
+});
+
 test('agent coverage and usefulness survive a desktop correction without doubling the overall count', async t => {
   const history = weeks();
   Object.assign(history[8], { shown: 1, sessions: 1, repeats: 0, unhelpful: 1, agent_rated: 1, agent_useful: 1 });
@@ -241,7 +276,18 @@ test('weekly rows follow the workspace and never divide by zero in a quiet proje
   await flush();
   assert.equal(state.expanded.value, false);
   assert.equal(state.weeks.value.some(w => w.shown), false);
+  assert.equal(state.hasWeeklyData.value, false);
   assert.ok(state.weeks.value.every(w => w.perSession === 'Unknown' && w.usefulRatio === 'Unknown' && w.repeatRate === null));
+});
+
+test('reported misses remain visible in quiet weeks and missing counts are unknown', async t => {
+  const history = weeks().map(w => ({ ...w, shown: 0, sessions: 0, repeats: 0 }));
+  history[8].missed = 2;
+  history[7].missed = 0;
+  const { state } = await mount(t, () => ({ ...report(), weeks: history }));
+  assert.equal(state.hasWeeklyData.value, true);
+  assert.deepEqual(state.visibleWeeks.value.map(w => w.missedCount), ['2', '0', 'Unknown']);
+  assert.ok(state.visibleWeeks.value.every(w => w.usefulRatio === 'Unknown'));
 });
 
 test('quick changes of workspace ignore late and out-of-scope responses', async t => {

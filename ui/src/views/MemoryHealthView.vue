@@ -1,34 +1,38 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from "vue";
 import { SButton, SHeading, SInput, SSelect } from "@stuntrocket/ui";
 import { memoryHealth, type Finding, type HealthReport } from "@/api/housekeeping";
 import { memoryDate, memoryTimestamp } from "@/utils/memoryPresentation";
+import ProjectContinuity from "@/components/ProjectContinuity.vue";
 import MemoryQuality from "@/components/MemoryQuality.vue";
 import QualityTrial from "@/components/QualityTrial.vue";
 
 type Category = Finding["category"];
 const labels: Record<Category, string> = {
-  duplicate: "Duplicates",
   contradiction: "Conflicts",
+  follow_up: "Older follow-ups",
   supersession: "Newer evidence",
-  follow_up: "Follow-ups",
   revalidation: "Facts to verify",
   repository: "Repositories",
   workflow: "Workflows",
+  duplicate: "Duplicates",
 };
+const priority = Object.keys(labels) as Category[];
 const supersessionRoles = ["Earlier memory", "Newer evidence", "Project summary citing the earlier memory"];
 const report = shallowRef<HealthReport | null>(null);
 const loading = ref(false);
 const error = ref("");
 const category = ref<Category | "">("");
+const checks = ref<HTMLElement | null>(null);
 const workspace = ref("");
 const search = ref("");
 const pageSize = 25;
 const limit = ref(pageSize);
 
-const findings = computed(() => report.value?.findings ?? []);
+const findings = computed(() => (report.value?.findings ?? []).slice()
+  .sort((a, b) => priority.indexOf(a.category) - priority.indexOf(b.category)));
 const workspaces = computed(() => [...new Set(findings.value.map(f => f.namespace))].sort());
-const categories = computed(() => (Object.keys(labels) as Category[])
+const categories = computed(() => priority
   .filter(key => report.value?.cadence !== "weekly" || !["repository", "workflow", "revalidation"].includes(key)));
 
 const matching = computed(() => {
@@ -53,6 +57,13 @@ const filtered = computed(() => category.value
   : matching.value);
 watch(filtered, () => { limit.value = pageSize; });
 
+async function showPriority(key: "contradiction" | "follow_up") {
+  category.value = key;
+  await nextTick();
+  checks.value?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus({ preventScroll: true });
+  checks.value?.scrollIntoView({ block: "center" });
+}
+
 function clearFilters() {
   workspace.value = "";
   search.value = "";
@@ -67,9 +78,9 @@ async function refresh() {
     report.value = await memoryHealth();
     if (!workspaces.value.includes(workspace.value)) workspace.value = "";
     if (category.value && !categories.value.includes(category.value)) category.value = "";
-  } catch (e) {
+  } catch {
     report.value = null;
-    error.value = String(e) || "The local report is unavailable.";
+    error.value = "Could not open the local preview. Check the report on this Mac and refresh.";
   } finally {
     loading.value = false;
   }
@@ -81,6 +92,13 @@ onMounted(refresh);
 <template>
   <div class="health">
     <SHeading :level="1">Memory health</SHeading>
+    <div v-if="report && !loading && (counts.contradiction || counts.follow_up)" class="categories priorities"
+      role="group" aria-label="Priority checks in the saved preview">
+      <p class="muted">Saved preview · {{ memoryDate(report.generated_at) }} · {{ workspace || "All workspaces" }}<template v-if="search.trim()"> · “{{ search.trim() }}”</template></p>
+      <button v-if="counts.contradiction" @click="showPriority('contradiction')">Review conflicts <span>{{ counts.contradiction }}</span></button>
+      <button v-if="counts.follow_up" @click="showPriority('follow_up')">Review older follow-ups <span>{{ counts.follow_up }}</span></button>
+    </div>
+    <ProjectContinuity />
     <MemoryQuality />
     <QualityTrial />
     <header class="preview" :aria-busy="loading">
@@ -90,7 +108,7 @@ onMounted(refresh);
       </SButton>
     </header>
     <p class="muted">Read-only preview from this Mac. Reviewing suggestions leaves memories and follow-ups unchanged.</p>
-    <p v-if="error" role="alert">Could not open the preview. {{ error }}</p>
+    <p v-if="error" role="alert">{{ error }}</p>
     <template v-else-if="report">
       <div class="snapshot">
         <p><strong>{{ findings.length.toLocaleString("en-GB") }}</strong> {{ findings.length === 1 ? "suggestion" : "suggestions" }}
@@ -110,7 +128,7 @@ onMounted(refresh);
             <option v-for="name in workspaces" :key="name" :value="name">{{ name }}</option>
           </SSelect>
         </div>
-        <div class="categories" role="group" aria-label="Filter by check">
+        <div ref="checks" class="categories" role="group" aria-label="Filter by check">
           <button :aria-pressed="!category" @click="category = ''">All <span>{{ matching.length }}</span></button>
           <button v-for="key in categories" :key="key" :aria-pressed="key === category" @click="category = key">
             {{ labels[key] }} <span>{{ counts[key] }}</span>
@@ -186,7 +204,7 @@ header, .results { justify-content: space-between; }
   cursor: pointer;
 }
 .categories button:hover, summary:hover { background: var(--colour-surface-overlay); }
-.categories [aria-pressed="true"] { background: var(--color-accent-subtle); color: var(--color-text-primary); font-weight: 600; }
+.priorities button, .categories [aria-pressed="true"] { background: var(--color-accent-subtle); color: var(--color-text-primary); font-weight: 600; }
 .categories span { margin-left: 4px; font-variant-numeric: tabular-nums; }
 .results { min-height: 42px; }
 details, article { border-top: 1px solid var(--glass-border); }

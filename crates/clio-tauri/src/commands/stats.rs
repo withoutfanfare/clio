@@ -109,3 +109,78 @@ pub async fn cmd_quality_feedback(
     .await
     .map_err(|e| CommandError::Core(format!("Quality feedback failed: {e}")))?
 }
+
+#[tauri::command]
+pub async fn cmd_continuity(
+    app: AppHandle,
+    namespace: String,
+) -> Result<clio_core::continuity::Report, CommandError> {
+    if let Some(remote) = app.state::<AppState>().remote() {
+        return remote
+            .call_json(
+                "memory_continuity",
+                serde_json::json!({ "namespace": namespace }),
+            )
+            .await;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let local = state.local()?;
+        Ok(clio_core::continuity::report(
+            &local.conn,
+            &namespace,
+            None,
+            None,
+            None,
+        )?)
+    })
+    .await
+    .map_err(|e| CommandError::Core(format!("Project handover failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn cmd_review_commitment(
+    app: AppHandle,
+    namespace: String,
+    memory_id: String,
+    evidence_id: String,
+    revision: String,
+    action: String,
+    remaining: Option<String>,
+) -> Result<bool, CommandError> {
+    let decision = clio_core::continuity::Decision {
+        namespace,
+        memory_id,
+        evidence_id,
+        revision,
+        action,
+        remaining,
+    };
+    if let Some(remote) = app.state::<AppState>().remote() {
+        return remote
+            .call_json("memory_review_commitment", serde_json::json!(decision))
+            .await;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let local = state.local()?;
+        Ok(clio_core::continuity::decide(&local.conn, &decision)?)
+    })
+    .await
+    .map_err(|e| CommandError::Core(format!("Commitment review failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn cmd_local_reliability() -> Result<serde_json::Value, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| CommandError::Core("Home folder unavailable.".into()))?;
+        let spool = std::env::var_os("CLIO_CAPTURE_SPOOL").map(std::path::PathBuf::from);
+        Ok(clio_core::continuity::reliability(
+            std::path::Path::new(&home),
+            spool.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| CommandError::Core(format!("Local checks failed: {e}")))?
+}

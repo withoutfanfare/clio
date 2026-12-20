@@ -44,8 +44,8 @@ const deliveryCount = computed(() => {
   return counts ? counts.useful + counts.unhelpful + counts.wrong + counts.stale : null;
 });
 const percentage = new Intl.NumberFormat("en-GB", { style: "percent", maximumFractionDigits: 1 });
-function repeatRate(repeats: number, shown: number) {
-  return shown ? `${percentage.format(repeats / shown)} (${fmt(repeats)} / ${fmt(shown)})` : null;
+function rate(count: number, total: number) {
+  return total ? `${percentage.format(count / total)} (${fmt(count)} / ${fmt(total)})` : null;
 }
 const expanded = ref(false);
 const weekStart = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" });
@@ -59,14 +59,15 @@ const weeks = computed(() => {
       useful: week.agent_rated ? `${fmt(week.agent_useful)} / ${fmt(week.agent_rated)}` : "Unknown",
     } : null;
     const split = week.background_shown != null && week.background_repeats != null ? {
-      routine: repeatRate(week.background_repeats, week.background_shown),
-      other: repeatRate(week.repeats - week.background_repeats, week.shown - week.background_shown),
+      routine: rate(week.background_repeats, week.background_shown),
+      other: rate(week.repeats - week.background_repeats, week.shown - week.background_shown),
     } : null;
     if (!week.partial) complete++;
     return {
       ...week,
+      rated,
       agents,
-      repeatRate: repeatRate(week.repeats, week.shown),
+      repeatRate: rate(week.repeats, week.shown),
       split,
       date: weekStart.format(new Date(week.start)),
       label: week.partial ? "In progress" : complete === 1 ? "Last full week" : complete === 2 ? "Week before" : "",
@@ -75,12 +76,35 @@ const weeks = computed(() => {
       unhelpfulCount: rated ? fmt(week.unhelpful) : "—",
       staleCount: rated ? fmt(week.stale) : "—",
       wrongCount: rated ? fmt(week.wrong) : "—",
+      missedCount: week.missed == null ? "Unknown" : fmt(week.missed),
       perSession: week.sessions ? (week.shown / week.sessions).toLocaleString("en-GB", { maximumFractionDigits: 1 }) : "Unknown",
       tokens: week.measured ? fmt(week.estimated_tokens) : "Unknown",
     };
   });
 });
 const visibleWeeks = computed(() => expanded.value ? weeks.value : weeks.value.slice(0, 3));
+const hasWeeklyData = computed(() => weeks.value.some(w => w.shown || w.missed != null));
+const comparison = computed(() => {
+  const full = weeks.value.filter(w => !w.partial);
+  if (full.length < 8) return [];
+  return [0, 4].map(offset => {
+    const period = full.slice(offset, offset + 4);
+    const sum = (field: "shown" | "rated" | "useful" | "repeats" | "measured" | "estimated_tokens") =>
+      period.reduce((total, week) => total + week[field], 0);
+    const shown = sum("shown");
+    const rated = sum("rated");
+    const measured = sum("measured");
+    return {
+      label: offset ? "Previous four weeks" : "Last four full weeks",
+      start: period[3].date,
+      coverage: rate(rated, shown),
+      useful: rate(sum("useful"), rated) ?? "No ratings",
+      repeats: rate(sum("repeats"), shown),
+      tokens: measured ? (sum("estimated_tokens") / measured).toLocaleString("en-GB", { maximumFractionDigits: 1 }) : "Not measured",
+      measured,
+    };
+  });
+});
 const review = ref<HTMLDetailsElement | null>(null);
 const hasUnrated = computed(() => report.value?.recent.some(item => item.shown_at && !item.verdict));
 
@@ -210,20 +234,45 @@ onUnmounted(() => { request++; });
           <SButton v-if="hasUnrated" size="sm" variant="secondary" aria-controls="quality-review" @click="openReview">
             Rate suggestions
           </SButton>
-          <SButton v-if="weeks.length > 3 && weeks.some(w => w.shown)" size="sm" variant="ghost"
+          <SButton v-if="weeks.length > 3 && hasWeeklyData" size="sm" variant="ghost"
             :aria-expanded="expanded" aria-controls="quality-weeks" @click="expanded = !expanded">
             {{ expanded ? "Show latest 3 weeks" : `Show all ${weeks.length} weeks` }}
           </SButton>
         </header>
         <p v-if="!weeks.length" class="note">Weekly history is unavailable on this backend.</p>
-        <p v-else-if="!weeks.some(w => w.shown)" class="note">
+        <p v-else-if="!hasWeeklyData" class="note">
           No suggestions have been acknowledged since {{ weeks[weeks.length - 1].date }}. Usefulness is unknown.
         </p>
         <template v-else>
+          <div v-if="comparison.length" class="week-table" tabindex="0" role="region" aria-label="Four-week comparison">
+            <table aria-label="Completed weeks compared">
+              <thead><tr>
+                <th scope="col">Period (UTC)</th>
+                <th scope="col">Rated / shown</th>
+                <th scope="col">Useful / rated</th>
+                <th scope="col">Repeats / shown</th>
+                <th scope="col">Est. tokens per measured suggestion</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="period in comparison" :key="period.start">
+                  <th scope="row">{{ period.label }}<span>From {{ period.start }}</span></th>
+                  <td v-if="!period.coverage" colspan="4">No suggestions acknowledged</td>
+                  <template v-else>
+                    <td>{{ period.coverage }}</td>
+                    <td>{{ period.useful }}</td>
+                    <td>{{ period.repeats }}</td>
+                    <td>{{ period.tokens }}<span v-if="period.measured">{{ fmt(period.measured) }} measured</span></td>
+                  </template>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="note">The four-week comparison needs eight full weeks of history.</p>
           <div class="week-table" tabindex="0" role="region" aria-label="Recall by delivery week">
             <table id="quality-weeks" aria-label="Weekly suggestions and feedback">
               <thead><tr>
                 <th scope="col">Week of (UTC)</th>
+                <th scope="col">Missed</th>
                 <th scope="col">Useful / rated</th>
                 <th scope="col">Rated / shown</th>
                 <th scope="col">Not helpful</th>
@@ -239,6 +288,7 @@ onUnmounted(() => { request++; });
                     <time :datetime="week.start">{{ week.date }}</time>
                     <span v-if="week.label">{{ week.label }}</span>
                   </th>
+                  <td>{{ week.missedCount }}</td>
                   <td v-if="!week.shown" colspan="8">No suggestions acknowledged</td>
                   <template v-else>
                     <td>{{ week.usefulRatio }}<span v-if="week.agents">Agents {{ week.agents.useful }}</span></td>
@@ -258,6 +308,7 @@ onUnmounted(() => { request++; });
               </tbody>
             </table>
           </div>
+          <p class="note">Missed counts memories reported as needed but absent, including sessions with no suggestions. Zero means no reports.</p>
           <p class="note">A dash means no ratings. Usefulness is unknown for unrated suggestions. Desktop ratings tied to a delivery count for up to 30 days. Agent ratings and other matching feedback count for seven days. Recent weeks can still change.</p>
           <details class="note">
             <summary>How weekly figures work</summary>

@@ -62,6 +62,24 @@ test('monthly checks for older facts are filterable', async t => {
   assert.deepEqual(view.filtered.value, [fact]);
 });
 
+test('conflicts and older follow-ups appear before duplicates without changing the saved order', async t => {
+  const findings = [
+    ...report.findings,
+    finding('contradiction', 'project:test', 'fourth'),
+    finding('contradiction', 'project:test-old', 'fifth'),
+  ];
+  const view = await preview(t, () => ({ ...report, findings }));
+  const ids = () => view.filtered.value.map(f => f.records[0].id);
+  assert.deepEqual(ids(), ['fourth', 'fifth', 'third', 'first', 'second']);
+  assert.equal(findings[0].category, 'duplicate');
+  view.workspace.value = 'project:test';
+  assert.deepEqual(ids(), ['fourth', 'third', 'first']);
+  await view.showPriority('follow_up');
+  assert.deepEqual(ids(), ['third']);
+  await view.showPriority('contradiction');
+  assert.deepEqual(ids(), ['fourth']);
+});
+
 test('newer evidence can be reviewed weekly with or without a citing summary', async t => {
   const make = id => finding('supersession', 'project:test', id);
   const pair = make('older');
@@ -91,10 +109,11 @@ test('refresh drops stale results and distinguishes a missing preview from failu
   response = { ...report, cadence: 'weekly' };
   await view.refresh();
   assert.equal(view.category.value, '');
-  assert.deepEqual(view.categories.value, ['duplicate', 'contradiction', 'supersession', 'follow_up']);
-  response = Error('Unavailable');
+  assert.deepEqual(view.categories.value, ['contradiction', 'follow_up', 'supersession', 'duplicate']);
+  response = Error('private diagnostic');
   await view.refresh();
-  assert.match(view.error.value, /Unavailable/);
+  assert.match(view.error.value, /Could not open/);
+  assert.doesNotMatch(view.error.value, /private diagnostic/);
   assert.equal(view.filtered.value.length, 0);
   response = null;
   await view.refresh();

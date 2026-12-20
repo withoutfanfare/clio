@@ -1,0 +1,50 @@
+import { invoke } from "@tauri-apps/api/core";
+
+interface ProjectItem {
+  id: string;
+  title: string;
+  detail: string;
+  at: string;
+  kind: string;
+}
+
+export interface CommitmentReview {
+  memory_id: string;
+  title: string;
+  evidence_id: string;
+  evidence: string;
+  remaining: string | null;
+  revision: string;
+}
+
+export interface ContinuityReport {
+  namespace: string;
+  generated_at: string;
+  since: string | null;
+  next_step?: string | null;
+  changes: ProjectItem[];
+  reviews: CommitmentReview[];
+  open: ProjectItem[];
+}
+
+export interface LocalReliability {
+  backup: string | null;
+  capture: string | null;
+}
+
+export type ReviewAction = "resolve" | "partial" | "keep";
+
+export function continuity(namespace: string): Promise<ContinuityReport> {
+  return invoke("cmd_continuity", { namespace });
+}
+
+export function reviewCommitment(namespace: string, review: CommitmentReview, action: ReviewAction, remaining: string | null): Promise<boolean> {
+  return invoke("cmd_review_commitment", {
+    namespace, memoryId: review.memory_id, evidenceId: review.evidence_id,
+    revision: review.revision, action, remaining,
+  });
+}
+
+export function localReliability(): Promise<LocalReliability> {
+  return invoke("cmd_local_reliability");
+}

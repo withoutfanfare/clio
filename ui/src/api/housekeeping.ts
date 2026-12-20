@@ -62,6 +62,7 @@ export interface QualityWeek extends QualityCounts {
   start: string;
   partial: boolean;
   unhelpful: number;
+  missed?: number | null;
   agent_rated?: number | null;
   agent_useful?: number | null;
   background_shown?: number | null;
