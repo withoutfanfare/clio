@@ -54,6 +54,40 @@ the complete answer in the first item of a separate prompt before acknowledgemen
 It measures retrieval against the fixture, never a person's judgement.
 Timings include local CLI startup and exclude the remote bridge.
 
+### Project continuity comparison on 20 December 2026
+
+Run the two suites against the same binaries. The smaller one uses only
+disposable local databases and returns a non-zero status for any failed case.
+
+```sh
+python3 -B scripts/bench/continuity-eval.py --clio "$work/before"
+python3 -B scripts/bench/continuity-eval.py --clio target/debug/clio
+```
+
+The baseline was built from `988197c` and the candidate from `f151054`,
+both with `--no-default-features`. The larger comparison used the same
+rating instructions for both builds, fixture
+`0fdeb6e819aaa1c1b3bdd1d9197c5afd662a8ee3d9f0fa755d21504cd723c677`.
+
+| Measure | Baseline | Candidate |
+| --- | ---: | ---: |
+| Current facts, history and scope, automatic | 8/12 | 12/12 |
+| Records without fact keys, automatic | 5/8 | 8/8 |
+| Records without fact keys, ordinary resume | 2/8 | 8/8 |
+| Existing retrieval suite | 250/250 | 250/250 |
+| Expected answer first | 210/215 | 210/215 |
+| Correctly silent | 35/35 | 35/35 |
+| Rendered characters in the existing suite | 77,822 | 77,822 |
+| Startup p95 in one sequential run | 11.36 ms | 10.73 ms |
+| Prompt p95 in one sequential run | 13.80 ms | 13.86 ms |
+
+The first twelve questions include eight from a separate reviewer. Eight
+more questions run in both modes. The fixtures were visible while tuning,
+so these are regression checks. They test which evidence the agent sees.
+They cannot establish live usefulness, answer accuracy or a speed change.
+Use the [four-week comparison](../../docs/guides/housekeeping.md#weekly-recall)
+to check real delivery coverage, ratings and repeated suggestions.
+
 ### Local comparison on 20 December 2026
 
 The previous build was frozen at `6c0682b`. Both runs used fixture

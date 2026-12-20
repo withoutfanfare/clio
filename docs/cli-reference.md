@@ -429,9 +429,10 @@ are capped at three: dated items first, then explicit next-session reminders,
 then dormant backlog. Items include `created_at` and `updated_at` when different.
 
 Prompt requests skip constraints and decisions already acknowledged in that
-session at the same revision. Clio also pauses background items of importance
-1–3 after three distinct sessions acknowledge them in seven days. This pause
-exempts useful items and warnings, and allows explicit task matches.
+session at the same revision. Unsolicited decisions and constraints of
+importance 1–4 pause for 24 hours across sessions. Items of importance 1–3
+also pause after three distinct sessions acknowledge them in seven days.
+Both pauses exempt useful items, warnings and explicit task matches.
 Selection alone never counts as acknowledgement.
 
 By default, a named ticket or code identifier takes priority. Within each
