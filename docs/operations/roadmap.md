@@ -22,6 +22,44 @@ as releases, hosts or operational reliance increase.
 
 ## Latest release — 20 December 2026
 
+Runtime `10396a21d5b549a66e9c952579c449c0284a0e9c` is on Atlas, the MacBook Pro
+and the Mac mini. All 47 findings in the consolidated review were fixed and
+recorded. Atlas retained its verified `20261220T103645Z-10396a2…` backup.
+No schema change or historical clean-up was required.
+
+Each installed CLI passed the [250-case retrieval check](../../scripts/bench/resume-eval.md#offline-quality-comparison).
+Both builds found all 215 answers. First-place answers went from 150 to 210,
+correct silence from 14 to 35 of 35, stale cases from eight to zero and
+characters from 124,930 to 45,728. The local 95th percentile for a prompt
+rose from 17.98 to 22.63 ms. A separate 29-question replay on Atlas used
+the installed MiniLM model and disposable databases. Complete answers rose
+from 22 to 24 of 25, extra results fell from 70 to zero and both releases
+stayed quiet for four unrelated questions. The new build missed a question
+about obscuring passenger surnames. These checks measure retrieval. The
+in-app exercise and voluntary ratings are for measuring usefulness to people.
+
+The installed MacBook Pro app showed live Memory health data and the 50-item
+cap. All nine fictional questions advanced to results, then cleared. On the
+Mac mini the app opened and connected to Atlas. Its screens were not inspected.
+
+On each host, a local model stub confirmed routine activity was discarded,
+completion evidence expired after three days, debugging notes after 14 days
+and preferences stayed durable. All three also passed current and historical
+recall, acknowledgement and short-confirmation checks. Both Macs verified
+their app signatures, existing daemons, recovery helpers and capture queues.
+The two installed bridges exchanged synthetic records in both directions
+on an isolated Atlas database. Muting, restoring and correcting feedback
+affected automatic recall across machines without crossing namespaces.
+
+Local verification passed 641 Rust tests, 170 UI tests, 52 Python tests
+plus 14 benchmark tests, and 25 health checks. All 33 CLI and MCP contract
+checks passed locally and on the installed Atlas binaries. The desktop
+transport test verified that fresh reads reconnect and writes are never
+replayed. These checks ran locally because pushes to `develop` do not
+trigger GitHub CI.
+
+## Working memory rollout — 20 December 2026
+
 Runtime `845910ea2887ed6b7957e8c413aa008f797bddc0` was pushed to
 `develop` and installed on Atlas, the MacBook Pro and the Mac mini. The
 review fixes cover private evidence, capture and approval retries, digest
@@ -158,8 +196,8 @@ The agent session ran every deploy and install command in this release.
 | ID | Priority | Status | Work | Trigger or next action | Finished when |
 |---|---:|---|---|---|---|
 | CLIO-OPS-001 | 1 | In progress | Off-host Atlas backups | **20 December 2026.** Two new encrypted generations passed separate decryption and integrity drills on the MacBook Pro. The destination now uses the absolute path of the existing folder. The four scheduled jobs exited successfully, including rotation with zero deletions. Offline identity custody and visible notification delivery still need confirmation. | Encrypted standalone SQLite snapshots leave Atlas automatically; retention is enforced; failures alert; and a restore drill passes. |
-| CLIO-OPS-002 | 1 | In progress | Install the current release on the Mac mini and MacBook Pro | **20 December 2026.** Both Macs installed `845910e`. Fresh bridges and isolated bidirectional writes passed. An existing chat connection was already closed before deployment and remained closed afterwards. A new bridge using the same configuration passed. Automatic reconnection of every existing client remains unverified. | Each machine checks out the same pushed SHA, runs `macos-install.sh`, reconnects its AI clients, and passes cross-machine write, recall and namespace checks. |
-| CLIO-REL-002 | 1 | In progress | Remove the workstation-only UI package registry dependency | **20 December 2026.** The local installer accepts a checksum-verified authorised archive via `CLIO_UI_TARBALL`. An isolated offline install with cached public packages installed all 74 packages and rejected missing or mismatched archives. A clean authorised Mac build is still unverified. | `npm ci` installs the pinned private `@stuntrocket/ui` release on a clean authorised machine without copying a developer's Verdaccio storage or committing credentials. |
+| CLIO-OPS-002 | 1 | In progress | Install the current release on the Mac mini and MacBook Pro | **20 December 2026.** Both Macs installed `10396a2`. Fresh bridges and isolated bidirectional writes passed. An existing chat connection stayed closed after Atlas drained 15 sessions. A new bridge with the same configuration worked. Automatic reconnection of every existing client remains unverified. | Each machine checks out the same pushed SHA, runs `macos-install.sh`, reconnects its AI clients, and passes cross-machine write, recall and namespace checks. |
+| CLIO-REL-002 | 1 | In progress | Remove the workstation-only UI package registry dependency | **20 December 2026.** The local installer accepts a checksum-verified authorised archive via `CLIO_UI_TARBALL`. An isolated offline install with cached public packages installed all 74 packages and rejected missing or mismatched archives. Both authorised Macs built and installed the app offline with matching cached packages. A first install without populated caches remains unverified. | `npm ci` installs the pinned private `@stuntrocket/ui` release on a clean authorised machine without copying a developer's Verdaccio storage or committing credentials. |
 | CLIO-SEC-001 | 1 | Planned | Update vulnerable UI build dependencies | Use the authorised private package workflow to update Vite, PostCSS, Picomatch and Brace Expansion without sending the private dependency graph to a public audit endpoint. | `npm audit` reports no high or critical findings, the production UI build passes, and the signed Tauri app and DMG package successfully. |
 | CLIO-OPS-003 | 1 | Planned | Manage Atlas infrastructure as code | Raised to priority 1 on 2026-07-30: Clio's schedule is now hand-managed in a crontab that Ansible already partly owns, so a playbook run can silently remove it. Scope is enumerated in the Things task "Bake Clio's Atlas configuration into Ansible" — both cron entries, the healthcheck binary, the Slack webhook and capture key as Vault secrets, the `sqlite3` package, the tuned settings file, ONNX Runtime, log rotation and backup retention. | A private Ansible setup recreates the user, packages, Rust toolchain, SSH and firewall policy, ONNX Runtime, both cron entries, the healthcheck and the backup job without committing secrets; a rebuild is proven; and removing the Clio cron entries by hand is detected by CLIO-OPS-005. |
 | CLIO-REL-001 | 2 | Planned | Publish release artefacts from CI | Implement when releases become frequent or more than a few Macs need updates. | CI publishes checksummed Linux `x86_64`, macOS `arm64` and macOS `x86_64` builds; the Mac app is Developer ID signed, notarised and stapled; Atlas migration remains an explicit operator step. |
@@ -168,7 +206,7 @@ The agent session ran every deploy and install command in this release.
 | CLIO-OPS-007 | 2 | Planned | Remove links pointing at archived memories | 55 such links exist after the 2026-07-30 prune (23 inbound, 32 outbound). The auto-linker only creates links, never removes them, so archiving leaves them behind. Linked recall is supposed to honour archive visibility; that has not been tested. | Auto-links to or from archived memories are removed, a test proves linked recall never surfaces an archived memory, and the auto-linker or a maintenance job prevents the backlog recurring. |
 | CLIO-OPS-008 | 1 | In progress | Make session capture outage-safe and recover retained dead letters | Recovery was verified against Atlas release `5e56565f55ffc22403950e1dfcbe40672f9edc2a`; all 487 historical dead-letter keys had exact checkpoints; SQLite `quick_check` is clean; and an isolated patched-hook canary confirmed against Atlas. The validated package passes 38 tests. The earlier restricted workspace denied the Mac installer. The 5 September release now updates the CLI, but did not install or revalidate the hook package. **14 November 2026:** a second outage (the OpenAI account had no credit, 1–5 November) dead-lettered 474 more jobs; 535 are retained in the Mac spool. The live hook package (`~/.claude` commit `a98b9f7`, 51 tests) now pauses the whole queue on an outage-class failure with a shared backoff of up to an hour and charges no attempts, shows dead or stuck jobs to the agent, and gives requeued jobs a fresh attempt budget. **15 November 2026:** the operator approved the replay. All 535 retained jobs were requeued in batches of 60 and confirmed with a checkpoint (0 retried, 0 dead; about 2,900 memories, 39 follow-ups and 14 review items created, all dated 15 November). Requeued jobs now carry `--recover-stale` (`~/.claude` commit `ccbbb2d`, 52 tests), so a job behind its session's latest cursor is no longer refused. The same day the Mac mini's hook package was brought up to `ccbbb2d` and all 31 of its retained jobs were replayed and confirmed (0 dead, 0 pending; 164 memories, 1 follow-up, 2 review items). One replayed session's six memories were stored under a new `project:Scooda` because the model's namespace was used as spelled; they were moved to `project:scooda`, and the parser now lower-cases the model's namespace (not yet deployed). **18 December 2026:** standalone capture checks and a [LaunchAgent](deployment.md#mac-capture-monitors) added. Synthetic stalled, dead and expired processing jobs were detected. Installation and live verification remain open on both Macs. | Transient backend failures remain pending with shared backoff; deleted-worktree jobs retain their namespace context; stale gaps recover through exact-once checkpoints; every retained or reconstructed job has a checkpoint; and a live canary succeeds. |
 | CLIO-QUAL-001 | 2 | Planned | Tune the scoring parameters | `scoring.decay_lambda` (0.01) and `scoring.access_boost_weight` (0.1) have never been tuned and directly affect recall ranking. `scripts/bench/resume-eval.py` now scores the path the hooks use against stored relevance judgements, and each arm can override settings. **15 November 2026:** the importance multiplier was measured (default, clamped to 1.25, off) and the three could not be separated for briefs; it was left unchanged. Decay and the access boost are still untested, and now matter more than expected: clearing the polluted access data on a copy of the store changed 15% to 30% of what the benchmark surfaced (see CLIO-QUAL-005 under Completed), so ranking leans heavily on them. | Both parameters are chosen from measured retrieval quality rather than defaults, with the result and method recorded in `scripts/bench/README.md`. |
-| CLIO-QUAL-003 | 1 | In progress | Make the hooks acknowledge what they inject and search more of the prompt | **19 December 2026.** Both Macs fetched session and short ticket briefs through the installed hooks. Isolated acknowledgement and suppression checks passed. **20 December 2026.** The [local recall comparison](../../scripts/bench/resume-eval.md#offline-quality-comparison) covers deferred selection. An isolated dashboard check counted acknowledged deliveries without storing prompts. Live acknowledgement coverage over a working day remains open. | The patch is applied on every Mac; after a session start and two prompts the `surfaced` events for that session are exactly the injected ids; the hook log shows no `[ack]` failures over a working day. |
+| CLIO-QUAL-003 | 1 | In progress | Make the hooks acknowledge what they inject and search more of the prompt | **19 December 2026.** Both Macs fetched session and short ticket briefs through the installed hooks. Isolated acknowledgement and suppression checks passed. **20 December 2026.** The [local recall comparison](../../scripts/bench/resume-eval.md#offline-quality-comparison) covers deferred selection. An isolated dashboard check counted acknowledged deliveries without storing prompts. Both Mac hook installations serialise local session delivery through acknowledgement and passed 66 tests each. The separate hook commits are local to each Mac because their repositories have unrelated unpublished changes. Live acknowledgement coverage over a working day remains open. | The patch is applied on every Mac; after a session start and two prompts the `surfaced` events for that session are exactly the injected ids; the hook log shows no `[ack]` failures over a working day. |
 
 ## Completed
 
