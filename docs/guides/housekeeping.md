@@ -1,7 +1,25 @@
 # Memory health
 
-Open **Memory health** in Clio. The live quality report and the local
-housekeeping preview refresh independently.
+Open **Memory health** in Clio. The project review, quality report and
+local housekeeping preview refresh independently.
+
+## Project review
+
+Choose a project to see recent changes, open commitments and a suggested
+next step. **Open commitment** and **Open evidence** show the original
+records. Check both before choosing and confirming an action.
+
+- **Keep open** records that you reviewed this evidence.
+- **Partly done** lets you edit or supply the remaining step. Use one
+  line of up to 400 characters without links or private details.
+  **Save next step** keeps the commitment open and updates future briefs.
+- **Mark complete** links the evidence and closes the follow-up when
+  you confirm. Clio archives an associated task and preserves its history.
+
+If a save is uncertain, choose **Refresh** and inspect the latest records
+before trying again. Capture counts and encrypted backup age come from
+this Mac even when the connection is remote. **Present** only confirms
+that Clio found a recent file. A recovery drill checks whether it works.
 
 ## Memory quality
 
@@ -47,19 +65,29 @@ rating the new suggestion.
 
 Clio builds the table from existing delivery receipts and explicit ratings.
 It records no extra prompt text and needs no scheduled job or model call.
+The comparison totals the last four complete weeks and the four before
+them. A week with few deliveries has proportionally less weight. Consumption
+uses estimated tokens per measured delivery. The current partial week is
+excluded from both periods.
+
 **Show all 9 weeks** includes eight complete weeks and the current week.
 Weeks begin on Monday at midnight UTC. Desktop ratings with a matching
 receipt count towards the delivery week for up to 30 days. Agent ratings
 and inferred matches have a seven-day window. The latest matching desktop
 rating takes precedence. Otherwise the latest matching agent rating counts.
 
+**Missed** counts [reported omissions](../cli-reference.md#feedback)
+in the week they were reported, including sessions with no suggestions.
+Zero means nobody reported a miss. **Unknown** means the server did
+not provide the count.
+
 Compare **Useful / rated** alongside **Rated / shown** in the same workspace.
 For example, two useful ratings from two reviews tell us little about a
 week with 200 suggestions. Look for sustained improvements across completed
 weeks with similar coverage. Check repeats, suggestions per session and
 measured token usage alongside the ratings. A smaller brief can still miss
-important evidence. These figures cannot identify missed suggestions in
-silent sessions or prove that a particular release caused a change.
+important evidence. These figures cannot identify unreported omissions or
+prove that a particular release caused a change.
 
 ### Try a recall comparison
 
@@ -72,7 +100,8 @@ the app. This small exercise cannot establish real-world agent accuracy.
 
 ## Local preview
 
-Inspect the latest preview on this Mac.
+Inspect the latest preview on this Mac. **Review conflicts** and
+**Review older follow-ups** jump to filtered results when available.
 Filter by workspace or check, then expand a suggestion to compare the evidence.
 **Refresh preview** rereads the local report. It does not start another scan.
 

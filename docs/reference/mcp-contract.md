@@ -67,14 +67,12 @@ tools the process offers:
 | Value | Tools |
 |---|---|
 | unset, empty, `full` | every tool in this document (the default) |
-| `core` | `memory_recall`, `memory_search`, `memory_get`, `memory_remember`, `memory_update`, `memory_resume`, `memory_context`, `memory_action`, `memory_feedback`, `memory_rate_suggestions`, `memory_archive`, `memory_unarchive` |
+| `core` | `memory_recall`, `memory_search`, `memory_get`, `memory_remember`, `memory_update`, `memory_resume`, `memory_continuity`, `memory_context`, `memory_action`, `memory_feedback`, `memory_rate_suggestions`, `memory_archive`, `memory_unarchive` |
 | any other value | startup error naming the valid values; never a silent fallback |
 
 Under `core` the other tools are absent from `tools/list` and calling one is an
 unknown-tool error. Tool behaviour is identical in both profiles. The server
-instructions describe only the tools on offer. Resources are unaffected. The
-full list measures about 28,200 characters of definitions and the core list
-about 14,800.
+instructions describe only the tools on offer. Resources are unaffected.
 
 ## Tool Design Rules
 
@@ -113,7 +111,7 @@ Auto-detection is controlled by `context.auto_detect` in settings (default `true
 
 Tools that accept `cwd`: `memory_remember`, `memory_recall`, `memory_capture`,
 `memory_session_checkpoint`, `memory_search`, `memory_context`, `memory_resume`,
-and `memory_action`.
+`memory_continuity` and `memory_action`. A handover requires a project.
 
 A bare project name is the same namespace as its `project:` form in every
 tool that takes `namespace` or `cwd` from the list above: `clio` and
@@ -755,6 +753,11 @@ Feedback applies to the reviewed revision. With a session ID only the first
 verdict per memory in that session counts. Success returns text such as
 `Recorded: stale.`
 
+Use `missed` with a non-empty `session_id` for an omitted memory found
+later. Clio rejects inactive, muted, flagged or already acknowledged revisions.
+It records one miss per memory revision and session, separately from
+accuracy feedback and ranking.
+
 ## `memory_rate_suggestions`
 
 Both profiles accept a batch of relevance ratings for one numbered hook brief.
@@ -790,6 +793,7 @@ Omitting it includes **all workspaces**. The output is JSON.
 - `weeks` contains eight full weeks and the current week, oldest first. Each row has `start` (Monday UTC), `partial`, `sessions`, `shown`, `repeats`, `measured`, `estimated_tokens`, `useful`, `unhelpful`, `stale` and `wrong`. Repeats restart each week. The four verdict counts cover only rated deliveries. Zero ratings means unknown usefulness.
 - A validated desktop receipt attributes the rating to that exact delivery for up to 30 days. Without a receipt, Clio matches the nearest preceding acknowledged delivery of the same workspace, memory and revision within seven days. Agents must pass the receiving `session_id` to `memory_feedback`. Desktop ratings can omit the session. The latest matching desktop verdict takes precedence over agent ratings. Otherwise the last matching agent verdict counts.
 - Weekly `agent_rated` and `agent_useful` count the latest agent verdict independently of any desktop correction. `background_shown` and `background_repeats` cover waiting, dormant and project-session follow-ups plus decisions and constraints with recorded importance below five. Old servers may omit these fields.
+- Weekly `missed` counts omissions by reporting week, including sessions with no acknowledged suggestions. Older servers may omit it.
 - `overdue`, `conflicts` and `duplicates` count current overdue work, linked contradictions and surplus copies with identical content within a workspace. Cross-workspace contradictions count in both affected workspaces and once in the unfiltered report.
 - `recent` includes up to 12 recent suggestions plus eligible muted records. Each entry has `id`, `namespace`, `title`, `reason`, `source`, `shown_at`, `delivery_id`, `updated_at`, `muted` and `verdict`. The source, delivery time, delivery ID and verdict can be null. Private flags, private or sensitive tags and sensitive-looking titles or sources cause the label to be withheld.
 
@@ -1328,6 +1332,50 @@ Linked recall (`memory_recall` with `include_links`) likewise returns each linke
 
 The recent namespace resource excludes expired records. Desktop remote connections remove the inherited `CLIO_MCP_TOOLS` filter so administrative tools stay available.
 
+## `memory_continuity`
+
+Both profiles return a read-only project handover as JSON. Supply a project
+`namespace` or a detectable `cwd`. Only [`clio continuity --here`](../cli-reference.md#project-continuity)
+adds local Git and project log entries.
+
+```json
+{"namespace":"project:demo","session_id":"visit-7","fact_key":"worker.production.version"}
+```
+
+Optional `since` sets the start of `changes` in RFC 3339 format. Future
+starts fail. By default Clio uses the first acknowledged delivery in the
+latest project session, excluding the supplied `session_id`. With no
+previous delivery, `since` is null.
+
+The report contains `namespace`, `since`, `generated_at`, `changes`, `open`,
+`reviews`, a nullable `next_step` and nullable `facts`. Changes and open
+items have `id`, `kind`, `title`, `detail` and `at`. Clio returns up to
+12 changes, 12 open items and 12 reviews. Each review has
+`memory_id`, `title`, `evidence_id`, `evidence`, `revision` and an optional
+suggested `remaining` step. Suggestions never close work.
+
+Supply a non-blank `fact_key` of up to 240 bytes. The `facts` object contains
+`key`, up to 25 dated `observations`, `status` and `current`.
+Only `supported` includes a current memory ID. For
+`insufficient` or `conflicting` evidence, `current` is null.
+
+## `memory_review_commitment`
+
+Full profile only. Obtain explicit human approval for the exact decision.
+Copy `namespace` from the handover and `memory_id`, `evidence_id` and
+`revision` from one review. Add an `action`. No other fields are accepted
+except `remaining` for a partial decision.
+
+- `keep` records the review and leaves the commitment open.
+- `partial` requires `remaining`, one safe line of up to 400 characters.
+  Briefs show that step while preserving the original commitment.
+- `resolve` closes the follow-up, adds a `resolved_by` link and archives
+  the associated memory if it is a task.
+
+Returns `true` for a new decision and `false` for an exact retry. A changed
+commitment, follow-up state or evidence can invalidate the review. Refresh
+the handover and check the sources before deciding again.
+
 ## `memory_resume`
 
 The response namespace is canonicalised, including bare project names and global casing.
@@ -1366,7 +1414,8 @@ The core selects open work, blocked items, constraints, recent decisions and pro
 8. Constraints select project items first, plus up to two global constraints within the section budget.
 9. Attention reasons are `overdue` (past due date), `reminder_due` (reminder or snooze due), `project_session` (project-session trigger in the same namespace) and `dormant` (untouched beyond the configured interval).
 10. By default, named identifiers lead the task matches. Within each priority band, current matches precede warnings and useful items rank first. The `reason` explains identifier matches, useful feedback and warnings.
-11. Background constraints and decisions of importance 1–3 pause after acknowledgements in three distinct sessions in seven days for the same revision. The pause exempts useful items and warnings. Task matches remain eligible.
+11. After acknowledgement, unsolicited constraints and decisions of importance 1–4 pause across sessions for 24 hours. Importance 1–3 items also pause after acknowledgements in three distinct sessions in seven days for the same revision. Both pauses exempt explicitly useful items and warnings. Edits and direct task matches remain eligible.
+12. Current-state questions can find other observations under the same project and `fact_key`. Other project prompts may include one [approved shared lesson](../cli-reference.md#share-a-lesson).
 
 ### Deferred preview
 
@@ -2031,6 +2080,8 @@ Recommended annotation intent:
 | `memory_context` | true | false | true |
 | `memory_inbox` | false | false | false |
 | `memory_resume` | true | false | true |
+| `memory_continuity` | true | false | true |
+| `memory_review_commitment` | false | false | true |
 | `memory_action` | false | false | false |
 | `memory_cache_clear` | false | false | true |
 

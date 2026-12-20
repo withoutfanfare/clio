@@ -50,6 +50,22 @@ disconnect.
 The optional macOS daemon is separate. It operates on a Mac's local database;
 it does not provide or maintain the Atlas MCP connection.
 
+### Recovering a broken SSH connection
+
+After a successful initialisation, the updated `clio remote-mcp` bridge
+keeps the client open if SSH drops. On the next request it tries once to
+reconnect and repeat the MCP handshake within 12 seconds. It never replays
+interrupted tool calls.
+
+- **Outcome unknown** means a write may have reached the server. Read back
+  the affected record or refresh the project review before retrying.
+- **Request was not sent** means the new call did not reach Clio. Retry
+  after connectivity returns.
+
+If the initial handshake failed, restart the MCP integration. Set
+`CLIO_MCP_RECONNECT=0` on the bridge to let a client manage reconnects.
+The desktop app already does this. A fresh read can reopen its connection.
+
 ## What belongs in Git
 
 Keep these in this repository:
@@ -704,6 +720,46 @@ to its existing crontab. Retain local job output for diagnostics.
 10 6 * * 1 . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --drill
 10 6 * * 4 . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --rotate-backups
 ```
+
+### Subscription capture on a Mac
+
+This opt-in adapter covers project checkpoints from the Mac capture queue.
+The installer does not enable it. Both the Mac and remote `clio` binaries
+must support [two-stage checkpoints](../cli-reference.md#checkpoint-exact-once-session-capture).
+Sign in to `~/.local/bin/claude` with Claude.ai or `~/.local/bin/codex`
+with ChatGPT. Check the chosen sign-in and local budget from the repository
+root without sending a prompt.
+
+```bash
+CLIO_CAPTURE_PROVIDER=claude scripts/clio_subscription.py --check-subscription
+```
+
+To opt in, set these variables in the environment of the process that
+drains the queue on each Mac.
+
+| Variable | Value |
+|---|---|
+| `CLIO_BIN` | Absolute path to the executable `scripts/clio_subscription.py` in a stable checkout. |
+| `CLIO_CAPTURE_PROVIDER` | `claude` or `codex`, matching the sign-in check. |
+| `CLIO_REAL_BIN` | Optional absolute path to Clio. Defaults to `~/.cargo/bin/clio`. |
+| `CLIO_CAPTURE_DAILY_LIMIT` | Optional limit of 0–12 model attempts per UTC day, shared across providers for this Mac account. Defaults to 12. |
+
+The provider receives the prepared prompt, including redacted session
+evidence and any prior titles. The adapter accepts digests up to 128 KiB
+and prompts up to 48,000 characters. Failed model attempts count towards the
+limit. Zero pauses new model calls. Sign-in failures and exhausted limits
+pause processing without switching to a paid API. **Check provider overage
+settings separately.** A subscription sign-in cannot guarantee zero cost.
+
+If SSH fails, retry the same queued job. Clio first checks for a completed
+checkpoint. The adapter keeps unconfirmed extractions privately under
+`~/Library/Application Support/clio/subscription/` for reuse. It removes
+them on confirmation and clears entries older than 24 hours on the next
+checkpoint run.
+
+The adapter skips `consolidate --if-due`. Other commands pass through,
+including explicit consolidation, which may incur API charges. Restoring
+the previous `CLIO_BIN` resumes the original capture and billing settings.
 
 ### Mac capture monitors
 

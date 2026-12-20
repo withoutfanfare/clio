@@ -78,8 +78,10 @@ AI coding assistants forget everything between sessions. You re-explain your pro
 - **Full-text search** — FTS5 with BM25 ranking and temporal relevance scoring
 - **Semantic search** — vector embeddings via local fastembed or OpenAI
 - **Namespaces** — automatic project scoping from working directory
+- **[Project continuity](docs/cli-reference.md#project-continuity)** — run `clio continuity --here` to review changes, open work and local evidence. Confirm progress in [Memory health](docs/guides/housekeeping.md#project-review).
 - **Knowledge graph** — typed directional links between memories with auto-link inference
 - **Selective capture** — keep new knowledge and explicit commitments. [Group inbox proposals](docs/guides/inbox.md) with `clio inbox groups` to compare changes with the current memory.
+- **[Optional subscription capture on a Mac](docs/operations/deployment.md#subscription-capture-on-a-mac)** — use a signed-in Claude or Codex CLI for queued project checkpoints.
 - **Corrections** — link a replacement to its predecessor with `supersedes`. Briefs flag disputes and stale claims, and prioritise ticket matches and useful feedback.
 - **[Memory health](docs/guides/housekeeping.md)** — inspect delivery and feedback in Clio, mute unwanted suggestions or try a nine-question recall comparison. Review housekeeping suggestions separately before acting.
 - **[Automatic briefs](docs/cli-reference.md#resume-pick-up-where-you-left-off)** — start with up to five items and add up to three per prompt. Check [recall quality offline](scripts/bench/resume-eval.md#offline-quality-comparison) on synthetic projects.

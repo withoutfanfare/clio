@@ -59,8 +59,10 @@ Clio is a local-first memory backbone for AI tooling. One Rust core, multiple ac
 The AI client launches `clio remote-mcp` as its stdio MCP command. The local
 bridge detects the project namespace from each tool call's `cwd`, then forwards
 the request over SSH. Explicit namespaces and `global: true` still take
-precedence. Each newline-delimited request is capped at 2 MiB so a malformed
-client cannot make the bridge buffer an unbounded line.
+precedence. The bridge bounds requests at 8 MiB, replies at 32 MiB and
+outstanding requests at 128. After a disconnect it can repeat the handshake
+on a fresh request. It never replays an interrupted tool call. The desktop
+app manages its own reconnection.
 
 The server owns `clio-mcp`, its settings, and the single SQLite database. SSH
 uses non-interactive key authentication, so Clio does not expose a network
@@ -72,8 +74,11 @@ configuration to MCP clients, and lets the desktop app connect when opened from
 Finder. The desktop app's bulk, import/export, database maintenance,
 deduplication, and namespace administration operations remain local only. The
 daemon is local-only and should stay disabled on shared-memory clients.
-Embeddings and capture run on the server. There is no offline cache or
-synchronisation.
+Embeddings and ordinary capture run on the server. The optional
+[Mac adapter](../docs/operations/deployment.md#subscription-capture-on-a-mac)
+uses a signed-in CLI for extraction between checkpoint preparation and
+commit. The server retains the checkpoint and validates project scope.
+Clients have no offline copy of the shared database.
 
 For a headless server, both binaries can be built with `--no-default-features`.
 This omits local fastembed support while retaining storage, keyword recall,
@@ -148,6 +153,7 @@ Modules:
 - `assembly.rs` — context assembly for agent consumption: `ContextPreset` (6 variants), `ContextRequest`, `ContextSection`, `ContextBrief`; `build_context()` combines kind-filtered and recent memories into sectioned briefs. Also the resume policy: `ResumeRequest`/`ResumeBrief` and `build_resume_brief()` — eligible open work with reasons, blocked items, constraints with a global prior, recent decisions, query-relevant knowledge and activity, budget-allocated with critical-section reservations, all reads untracked
 - `prompt.rs` — ranks automatic knowledge by task, matching terms and dated evidence before the deferred brief applies its limits.
 - `quality.rs` — reads delivery and feedback measures, records revision-specific ratings and controls automatic suggestions.
+- `continuity/` — builds project handovers and fact histories, validates review decisions and checks approval for shared lessons. Git, project logs and Mac health checks stay on the client.
 - `validate.rs` — input validation helpers (private to core)
 
 Must NOT depend on: Tauri UI code, MCP-specific types, CLI formatting.
@@ -164,7 +170,7 @@ Must NOT: open ad hoc SQL queries, implement its own validation rules.
 
 Thin MCP adapter. Maps MCP payloads to core input types.
 
-Tools: `memory_remember`, `memory_update`, `memory_recall`, `memory_get`, `memory_recent`, `memory_link`, `memory_archive`, `memory_unarchive`, `memory_delete`, `memory_move`, `memory_namespaces`, `memory_get_links`, `memory_capture`, `memory_session_checkpoint`, `memory_action`, `memory_resume`, `memory_search`, `memory_stats`, `memory_activity`, `memory_suggest_links`, `memory_context`, `memory_inbox`, `memory_cache_clear`
+Tools include `memory_remember`, `memory_update`, `memory_recall`, `memory_get`, `memory_recent`, `memory_link`, `memory_archive`, `memory_unarchive`, `memory_delete`, `memory_move`, `memory_namespaces`, `memory_get_links`, `memory_capture`, `memory_session_checkpoint`, `memory_action`, `memory_resume`, `memory_continuity`, `memory_review_commitment`, `memory_search`, `memory_stats`, `memory_activity`, `memory_suggest_links`, `memory_context`, `memory_inbox`, `memory_cache_clear`. See [tool profiles](../docs/reference/mcp-contract.md#tool-profiles) for availability.
 
 The process reuses one SQLite connection, a bounded namespace cache, cached
 settings and one embedding backend. Semantic search, capture, checkpoint and

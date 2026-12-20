@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Project handovers](docs/cli-reference.md#project-continuity) show changes,
+  evidence, open commitments and the history of a fact. Review progress
+  in Memory health, through the CLI or with the full MCP profile.
+- Preview and approve a shared lesson with `clio lesson`. Weekly recall
+  counts reported omissions separately from ratings.
+- [Optional Mac capture](docs/operations/deployment.md#subscription-capture-on-a-mac)
+  uses a subscription for queued project checkpoints with a daily limit.
 - Numbered suggestions let agents report what helped. Memory health separates
   agent ratings from manual reviews and counts each corrected delivery once.
 - Unchanged routine suggestions pause for a day across sessions. Direct
@@ -34,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The SSH bridge can reconnect on a fresh MCP request after a disconnect.
+  It reports interrupted calls without replaying them.
+- Current-state briefs check for later observations of the same project fact.
 - Automatic recall can recognise paraphrased questions about hiding personal
   details before sharing a photograph of a register.
 - Deferred resume prioritises evidence relevant to the task and limits
