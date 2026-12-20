@@ -20,6 +20,40 @@ operate the current system; this file records what still needs to change.
 Priority 1 is the next resilience or usability work. Priority 2 becomes useful
 as releases, hosts or operational reliance increase.
 
+## Latest release — 20 December 2026
+
+Runtime `845910ea2887ed6b7957e8c413aa008f797bddc0` was pushed to
+`develop` and installed on Atlas, the MacBook Pro and the Mac mini. The
+review fixes cover private evidence, capture and approval retries, digest
+publication, inventory coverage, recovery and report accuracy. Both Red Pen
+reports were archived after verification.
+
+The old CLI and Atlas MCP could still read and write a disposable database
+upgraded from 019 to 021. A verified copy of the Atlas database also passed
+the migration rehearsal. Atlas retained the `20261220T012612Z-845910e…`
+backup, applied migrations 020 and 021, and closed five old connections.
+Database integrity and foreign keys passed. The MacBook Pro verified the
+encrypted generations from 01:17:50 and 01:26:40 UTC, including decryption.
+
+Atlas now has `scoring.working_memory` enabled. At activation there were
+24,005 current project records. Of these, 3,155 occupied ordinary working
+slots, 2,153 were protected and 18,697 remained searchable in long-term
+storage. The limit affected 39 projects. The whole database held 36,589
+records including 11,607 archived, 34 superseded, 10 expired and 933
+current non-project records. Enabling the limit changed no archive flags.
+Automatic digests and hosted advice remain unscheduled.
+
+All 930 live MCP totals across 186 projects matched the preview. Both Macs
+agreed on 50 ordinary Clio records plus 80 protected records. Their desktop
+windows opened with Atlas connections. Both daemons, app signatures,
+capture queues, inbox, keyword and semantic searches passed. Each Mac read
+the other's test write using a temporary database on Atlas. The MacBook Pro
+ran the installed scheduler and verified a fresh private placement report.
+
+Local checks passed for 596 Rust tests, 159 UI tests, 56 Python tests,
+23 health checks and 31 CLI and MCP contract checks. The installed Atlas
+binaries also passed the 31 contract checks on disposable data.
+
 ## Memory health previews — 19 December 2026
 
 The MacBook Pro now schedules [review-only housekeeping](../guides/housekeeping.md)
@@ -38,7 +72,7 @@ application step superseded 32 duplicates and two outdated workflow records,
 then resolved and archived 59 follow-ups. All 36,544 records remained present.
 The first follow-up preview produced 425 suggestions.
 
-## Latest release — 19 December 2026
+## Review safeguards — 19 December 2026
 
 Runtime `447eadd6514b702cf260cad24a8c7fc0508f11b0` was pushed to `develop`
 and deployed on Atlas, the MacBook Pro and the Mac mini. Local checks
@@ -123,8 +157,8 @@ The agent session ran every deploy and install command in this release.
 
 | ID | Priority | Status | Work | Trigger or next action | Finished when |
 |---|---:|---|---|---|---|
-| CLIO-OPS-001 | 1 | In progress | Off-host Atlas backups | **19 December 2026.** Two real encrypted generations passed separate decryption and integrity drills on the MacBook Pro. The four scheduled jobs exited successfully, including rotation with zero deletions. Offline identity custody and visible notification delivery still need confirmation. | Encrypted standalone SQLite snapshots leave Atlas automatically; retention is enforced; failures alert; and a restore drill passes. |
-| CLIO-OPS-002 | 1 | In progress | Install the current release on the Mac mini and MacBook Pro | **19 December 2026.** Both Macs installed `447eadd`. Fresh bridges, isolated bidirectional writes, recall and namespace checks passed. Reconnection of every existing client remains unverified. | Each machine checks out the same pushed SHA, runs `macos-install.sh`, reconnects its AI clients, and passes cross-machine write, recall and namespace checks. |
+| CLIO-OPS-001 | 1 | In progress | Off-host Atlas backups | **20 December 2026.** Two new encrypted generations passed separate decryption and integrity drills on the MacBook Pro. The destination now uses the absolute path of the existing folder. The four scheduled jobs exited successfully, including rotation with zero deletions. Offline identity custody and visible notification delivery still need confirmation. | Encrypted standalone SQLite snapshots leave Atlas automatically; retention is enforced; failures alert; and a restore drill passes. |
+| CLIO-OPS-002 | 1 | In progress | Install the current release on the Mac mini and MacBook Pro | **20 December 2026.** Both Macs installed `845910e`. Fresh bridges and isolated bidirectional writes passed. An existing chat connection was already closed before deployment and remained closed afterwards. A new bridge using the same configuration passed. Automatic reconnection of every existing client remains unverified. | Each machine checks out the same pushed SHA, runs `macos-install.sh`, reconnects its AI clients, and passes cross-machine write, recall and namespace checks. |
 | CLIO-REL-002 | 1 | Planned | Remove the workstation-only UI package registry dependency | Complete before building the app on another clean Mac or in CI. | `npm ci` installs the pinned private `@stuntrocket/ui` release on a clean authorised machine without copying a developer's Verdaccio storage or committing credentials. |
 | CLIO-SEC-001 | 1 | Planned | Update vulnerable UI build dependencies | Use the authorised private package workflow to update Vite, PostCSS, Picomatch and Brace Expansion without sending the private dependency graph to a public audit endpoint. | `npm audit` reports no high or critical findings, the production UI build passes, and the signed Tauri app and DMG package successfully. |
 | CLIO-OPS-003 | 1 | Planned | Manage Atlas infrastructure as code | Raised to priority 1 on 2026-07-30: Clio's schedule is now hand-managed in a crontab that Ansible already partly owns, so a playbook run can silently remove it. Scope is enumerated in the Things task "Bake Clio's Atlas configuration into Ansible" — both cron entries, the healthcheck binary, the Slack webhook and capture key as Vault secrets, the `sqlite3` package, the tuned settings file, ONNX Runtime, log rotation and backup retention. | A private Ansible setup recreates the user, packages, Rust toolchain, SSH and firewall policy, ONNX Runtime, both cron entries, the healthcheck and the backup job without committing secrets; a rebuild is proven; and removing the Clio cron entries by hand is detected by CLIO-OPS-005. |
