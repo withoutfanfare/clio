@@ -308,7 +308,10 @@ def rating_context(brief):
     if not 1 <= len(ids) <= 5 or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
         return {}, ""
     labels = {item: f"[{n}] " for n, item in enumerate(ids, 1)}
-    return labels, f'Call memory_rate_suggestions({receipt})\n'
+    return labels, (
+        f'Before answering, call memory_rate_suggestions with receipt="{receipt}" '
+        'and useful/unhelpful number lists. Skip uncertain items.\n'
+    )
 
 
 def render(brief, seen, start=False):

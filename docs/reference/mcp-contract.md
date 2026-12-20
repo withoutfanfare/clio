@@ -1366,7 +1366,7 @@ The core selects open work, blocked items, constraints, recent decisions and pro
 8. Constraints select project items first, plus up to two global constraints within the section budget.
 9. Attention reasons are `overdue` (past due date), `reminder_due` (reminder or snooze due), `project_session` (project-session trigger in the same namespace) and `dormant` (untouched beyond the configured interval).
 10. By default, named identifiers lead the task matches. Within each priority band, current matches precede warnings and useful items rank first. The `reason` explains identifier matches, useful feedback and warnings.
-11. Background constraints and decisions of importance 1–3 pause after acknowledgements in three distinct sessions in seven days for the same revision. The pause exempts useful items and warnings. Task matches remain eligible.
+11. After acknowledgement, unsolicited constraints and decisions of importance 1–4 pause across sessions for 24 hours. Importance 1–3 items also pause after acknowledgements in three distinct sessions in seven days for the same revision. Both pauses exempt explicitly useful items and warnings. Edits and direct task matches remain eligible.
 
 ### Deferred preview
 
