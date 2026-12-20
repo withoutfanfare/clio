@@ -35,7 +35,7 @@ fn safe(value: &str) -> bool {
         && !value.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| {
             matches!(
                 s.to_ascii_lowercase().as_str(),
-                "login" | "auth" | "private" | "confidential"
+                "login" | "auth" | "private" | "sensitive" | "confidential"
             )
         })
 }
@@ -54,6 +54,7 @@ fn sources(conn: &Connection, namespace: &str, ids: &[String]) -> Result<Vec<Mem
            AND coalesce(m.source,'') != ?3
            AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday('now'))
            AND length(CAST(m.content AS BLOB)) BETWEEN 1 AND 600
+           AND NOT EXISTS (SELECT 1 FROM memory_tags t WHERE t.memory_id=m.id AND lower(t.tag) IN ('private','sensitive'))
            AND NOT EXISTS (SELECT 1 FROM attention_items a WHERE a.memory_id=m.id)",
     )?;
     let eligible = stmt
@@ -191,7 +192,13 @@ pub fn summarise(
     let local = local_summary(conn, namespace, groups)?;
     match model {
         None => Ok(local),
-        Some(config) => refine(local, config, || Ok(true))?.ok_or_else(stale),
+        Some(config) if conn.is_autocommit() => refine(local, config, || {
+            super::confirm_sources(conn, namespace, groups, false)
+        })?
+        .ok_or_else(stale),
+        Some(_) => Err(ClioError::Validation(
+            "Run digest generation outside a transaction.".into(),
+        )),
     }
 }
 
@@ -449,6 +456,51 @@ mod tests {
                 .unwrap(),
             "hosted"
         );
+    }
+
+    #[test]
+    fn a_paid_result_can_replace_a_concurrent_local_digest_but_not_an_identical_paid_result() {
+        use crate::working_memory::{group_candidates, publish_digest};
+        let (db, _) = sample(55);
+        let groups = group_candidates(&db, PROJECT).unwrap();
+        let doc = local_summary(&db, PROJECT, &groups).unwrap();
+        let publish = |model| publish_digest(&db, PROJECT, &groups, model, &doc, true).unwrap();
+        assert!(publish("local"));
+        assert!(publish("gpt-4.1-mini"));
+        assert!(!publish("gpt-4.1-mini"));
+        assert!(!publish("local"));
+    }
+
+    #[test]
+    fn changed_membership_prevents_dispatch_and_refreshes_a_recent_local_digest() {
+        use crate::working_memory::{
+            confirm_sources, current_digest, group_candidates, refresh_digest,
+        };
+        let (db, _) = sample(55);
+        let mut settings = crate::settings::Settings::default();
+        settings.scoring.working_memory = true;
+        assert!(refresh_digest(&db, PROJECT, &settings, false, true).unwrap());
+        let groups = group_candidates(&db, PROJECT).unwrap();
+        let doc = local_summary(&db, PROJECT, &groups).unwrap();
+        // Removing an unrelated working item promotes a long-term source.
+        db.execute(
+            "UPDATE memories SET archived_at=updated_at WHERE id='source-00'",
+            [],
+        )
+        .unwrap();
+        assert!(current_digest(&db, PROJECT).unwrap().is_none());
+        assert!(
+            refine_with(
+                doc,
+                || confirm_sources(&db, PROJECT, &groups, true),
+                |_| panic!("outdated payload")
+            )
+            .is_err()
+        );
+        assert!(super::super::claim_week(&db, PROJECT).unwrap());
+        assert!(refresh_digest(&db, PROJECT, &settings, false, true).unwrap());
+        assert!(current_digest(&db, PROJECT).unwrap().is_some());
+        assert!(!refresh_digest(&db, PROJECT, &settings, false, true).unwrap());
     }
 
     #[test]

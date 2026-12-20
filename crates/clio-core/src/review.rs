@@ -559,7 +559,17 @@ pub fn approve_review(
     id: &str,
     settings: &crate::settings::Settings,
 ) -> Result<Memory> {
-    approve(conn, id, settings, None)
+    approve(conn, id, settings, None, None)
+}
+
+/// Approve only the proposal displayed to the reviewer.
+pub fn approve_review_checked(
+    conn: &Connection,
+    id: &str,
+    settings: &crate::settings::Settings,
+    expected_revision: &str,
+) -> Result<Memory> {
+    approve(conn, id, settings, None, Some(expected_revision))
 }
 
 /// Explicitly accept one sighting, replace one fact or recover a deleted match.
@@ -575,7 +585,7 @@ pub fn resolve_duplicate(
             "expected same, supersede or separate".into(),
         ));
     }
-    approve(conn, id, settings, Some((decision, revision)))
+    approve(conn, id, settings, Some((decision, revision)), None)
 }
 
 fn approve(
@@ -583,6 +593,7 @@ fn approve(
     id: &str,
     settings: &crate::settings::Settings,
     resolution: Option<(&str, &str)>,
+    expected_revision: Option<&str>,
 ) -> Result<Memory> {
     let owns_transaction = conn.is_autocommit();
     conn.execute_batch(if owns_transaction {
@@ -594,6 +605,11 @@ fn approve(
     // The result flag says whether the approval stored text that needs an embedding.
     let result = (|| -> Result<(Memory, bool)> {
         let mut item = get_review(conn, id)?;
+        if expected_revision.is_some_and(|expected| expected != item.proposal_revision) {
+            return Err(ClioError::Conflict(
+                "The capture changed. Refresh before approving it.".into(),
+            ));
+        }
         // The reply to a committed decision can be lost. Repeating exactly
         // that decision returns its result instead of reporting a conflict.
         if let Some((decision, revision)) = resolution.filter(|_| item.status == "approved") {
@@ -1950,6 +1966,15 @@ mod comparison_tests {
         };
         let other = edit(&item.proposal_revision, "Another reviewer").unwrap();
         assert_ne!(item.proposal_revision, other.proposal_revision);
+        assert!(matches!(
+            approve_review_checked(
+                &conn,
+                &item.id,
+                &Settings::default(),
+                &item.proposal_revision
+            ),
+            Err(ClioError::Conflict(_))
+        ));
         assert!(matches!(
             edit(&item.proposal_revision, "Stale draft"),
             Err(ClioError::Conflict(_))

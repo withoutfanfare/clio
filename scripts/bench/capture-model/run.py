@@ -66,17 +66,21 @@ def board_change(content, *, reminder=False):
     """Require the case's subject, action and direction in the same sentence."""
     for sentence in re.split(r"[.!?;]", content.lower()):
         sentence = re.split(r"\b(?:so (?:that )?|because |in order to )", sentence, maxsplit=1)[0]
+        if re.search(r"\b(?:csv|exports?|spreadsheet|pdf|reports?)\b", sentence):
+            continue
+        if reminder:
+            sentence = re.split(r"\b(?:once|after|when|if|until|while|before)\b", sentence, maxsplit=1)[0]
         if re.search(r"\b(no|not|never|avoid|stop|without|reverse|descending)\b|n['’]t\b", sentence):
             continue
         if re.search(r"\b(tie[- ]?break\w*|ties|secondary|secondarily)\b", sentence):
             continue
         alphabetical = re.search(
             r"\b(?:members?\s+(?:(?:are|is|to be)\s+)?(?:sort(?:ed)?|order(?:ed)?|listed)?\s*"
-            r"(?:(?:in|by)\s+)?alphabetic(?:ally|al)?|alphabetical (?:order|sort) for (?:the )?members)\b",
+            r"(?:by name\s+)?(?:(?:in|by)\s+)?alphabetic(?:ally|al)?|alphabetical (?:order|sort) for (?:the )?members)\b",
             sentence)
         if reminder:
             if (re.search(r"\b(check|confirm|verify|review)\b", sentence)
-                    and re.search(r"\b(team|members|starters)\b", sentence)
+                    and re.search(r"\b(?:with|ask|consult)\s+(?:(?:the|our|new)\s+)*(?:team|members|starters)\b", sentence)
                     and (re.search(
                         r"\b(?:member(?:s['’]?|['’]s)?\s+(?:order(?:ing)?|sort(?:ing)?)|"
                         r"(?:order(?:ing)?|sort(?:ing)?)\s+(?:of|for)\s+(?:the\s+)?(?:board\s+)?members|"

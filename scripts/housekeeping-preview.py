@@ -12,11 +12,15 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 HERE = Path(__file__).resolve().parent
 REPORTS = Path.home() / "Library/Application Support/Clio/Housekeeping"
 MAX_REPORT = 16 * 1024 * 1024
+
+spec = importlib.util.spec_from_file_location("recovery", HERE / "clio-recovery.py")
+recovery = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(recovery)
 
 
 def due(today, previous):
@@ -49,9 +53,6 @@ def publish(name, data):
 
 def snapshot(work):
     # Reuse the recovery drill's key custody, integrity and schema checks.
-    spec = importlib.util.spec_from_file_location("recovery", HERE / "clio-recovery.py")
-    recovery = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(recovery)
     recipient = os.environ["CLIO_BACKUP_RECIPIENT"]
     encrypted, database = work / "snapshot.age", work / "snapshot.db"
     with encrypted.open("xb") as destination:
@@ -92,7 +93,10 @@ def scheduled_cadence(today, latest):
         stamp = datetime.fromisoformat(prior["generated_at"].replace("Z", "+00:00"))
         if stamp.tzinfo is None:
             return "quarterly"
-        cadence = due(today, stamp.astimezone(timezone.utc).date())
+        previous = stamp.astimezone(timezone.utc).date()
+        if "cadence_date" in prior:
+            previous = date.fromisoformat(prior["cadence_date"])
+        cadence = due(today, previous)
     except (OSError, ValueError, AttributeError, KeyError, TypeError, OverflowError):
         return "quarterly"
     warnings = prior.get("warnings")
@@ -103,54 +107,48 @@ def scheduled_cadence(today, latest):
     return cadence
 
 
-def preview(cadence, binary, review_limit=None, terra=False, scopes=None):
-    scratch = Path(os.environ["TMPDIR"])
+def preview(cadence, binary, review_limit=None, terra=False, scopes=None, approval=None, *, work=None):
+    if cadence == "working-set" and (review_limit or terra or scopes or approval):
+        raise ValueError("Working memory previews are local only")
     expected = int(os.environ["CLIO_SCRATCH_DEVICE"])
-    if (not scratch.is_absolute() or not scratch.is_dir() or scratch.stat().st_mode & 0o077
-            or scratch.stat().st_dev != expected):
-        raise ValueError("Recovery scratch storage unavailable")
-    with tempfile.TemporaryDirectory(prefix="clio-health-", dir=scratch) as directory:
-        work = Path(directory)
-        if work.stat().st_dev != expected:
-            raise ValueError("Recovery volume changed")
-        command = [binary, "--json", "--db-path", work / "snapshot.db",
-                   "housekeeping", "preview", "--cadence", cadence]
-        if cadence == "working-set":
-            if review_limit or terra or scopes:
-                raise ValueError("Working memory previews are local only")
-            command = [binary, "--local", "--json", "--db-path", work / "snapshot.db",
-                       "housekeeping", "working-set"]
-        elif cadence != "weekly":
-            inventory = work / "inventory.json"
-            with inventory.open("xb") as output:
-                subprocess.run([sys.executable, "-B", HERE / "housekeeping-inventory.py"],
-                               stdout=output, check=True, timeout=300)
-            command += ["--inventory", inventory]
-        if review_limit:
-            command += ["--review-limit", str(review_limit)]
-            for scope in scopes:
-                command += ["--review-namespace", scope]
-            if terra:
-                command += ["--terra"]
-        if work.stat().st_dev != expected:
-            raise ValueError("Recovery volume changed during inventory")
-        snapshot(work)
-        data = read_report(command)
-        report = json.loads(data)
-        if cadence == "working-set":
-            if (not isinstance(report, dict) or report.get("preview_only") is not True
-                    or report.get("cap") != 50 or not isinstance(report.get("projects"), list)):
-                raise ValueError("Invalid working set")
-            return data, report
-        if (not isinstance(report, dict) or type(report.get("scanned")) is not int
-                or report["scanned"] < 1 or report.get("cadence") != cadence
-                or type(report.get("namespaces")) is not int
-                or not isinstance(report.get("findings"), list)
-                or not isinstance(report.get("warnings"), list)
-                or not all(isinstance(w, str) for w in report["warnings"])
-                or not isinstance(report.get("generated_at"), str)
-                or datetime.fromisoformat(report["generated_at"].replace("Z", "+00:00")).tzinfo is None):
-            raise ValueError("Invalid report")
+    command = [binary, "--json", "--db-path", work / "snapshot.db",
+               "housekeeping", "preview", "--cadence", cadence]
+    if cadence == "working-set":
+        command = [binary, "--local", "--json", "--db-path", work / "snapshot.db",
+                   "housekeeping", "working-set"]
+    elif cadence != "weekly":
+        inventory = work / "inventory.json"
+        with inventory.open("xb") as output:
+            subprocess.run([sys.executable, "-B", HERE / "housekeeping-inventory.py"],
+                           stdout=output, check=True, timeout=300)
+        command += ["--inventory", inventory]
+    if review_limit:
+        command += ["--review-limit", str(review_limit)]
+        for scope in scopes:
+            command += ["--review-namespace", scope]
+        if terra:
+            command += ["--terra"]
+        if approval:
+            command += ["--approve-review", approval]
+    if work.stat().st_dev != expected:
+        raise ValueError("Recovery volume changed during inventory")
+    snapshot(work)
+    data = read_report(command)
+    report = json.loads(data)
+    if cadence == "working-set":
+        if (not isinstance(report, dict) or report.get("preview_only") is not True
+                or report.get("cap") != 50 or not isinstance(report.get("projects"), list)):
+            raise ValueError("Invalid working set")
+        return data, report
+    if (not isinstance(report, dict) or type(report.get("scanned")) is not int
+            or report["scanned"] < 1 or report.get("cadence") != cadence
+            or type(report.get("namespaces")) is not int
+            or not isinstance(report.get("findings"), list)
+            or not isinstance(report.get("warnings"), list)
+            or not all(isinstance(w, str) for w in report["warnings"])
+            or not isinstance(report.get("generated_at"), str)
+            or datetime.fromisoformat(report["generated_at"].replace("Z", "+00:00")).tzinfo is None):
+        raise ValueError("Invalid report")
     return data, report
 
 
@@ -165,41 +163,53 @@ def main():
     parser.add_argument("--review-limit", type=int)
     parser.add_argument("--review-namespace", action="append")
     parser.add_argument("--terra", action="store_true")
+    parser.add_argument("--approve-review")
     args = parser.parse_args()
     if args.review_limit is not None and (not args.historical or not 1 <= args.review_limit <= 100):
         parser.error("Use --review-limit 1–100 for a manual historical preview only")
     if bool(args.review_namespace) != bool(args.review_limit):
         parser.error("Use --review-namespace with --review-limit")
-    if args.terra and not args.review_limit:
-        parser.error("--terra requires --review-limit")
+    if (args.terra or args.approve_review is not None) and not args.review_limit:
+        parser.error("Review options require --review-limit")
     os.umask(0o077)
     REPORTS.mkdir(mode=0o700, parents=True, exist_ok=True)
     if REPORTS.is_symlink() or REPORTS.stat().st_mode & 0o077 or REPORTS.stat().st_uid != os.getuid():
         raise ValueError("Use a private report directory")
     with (REPORTS / "preview.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        now = datetime.now(timezone.utc)
-        if args.working_set:
-            data, report = preview("working-set", args.binary)
-            name = now.strftime("working-set-%Y%m%dT%H%M%SZ")
-            publish(name + ".json", data)
-            subprocess.run([sys.executable, "-B", HERE / "working-memory-report.py",
-                            REPORTS / (name + ".json"), REPORTS / (name + ".html")], check=True)
-            print(f"{name} preview only. {len(report['projects'])} projects. No changes applied.")
-            return
-        cadence = "historical"
-        latest = REPORTS / "latest.json"
-        if args.scheduled:
-            cadence = scheduled_cadence(now.date(), latest)
-            if not cadence:
-                print("No housekeeping due")
-                return
-        data, report = preview(cadence, args.binary, args.review_limit, args.terra, args.review_namespace)
-        name = now.strftime("historical-%Y%m%dT%H%M%SZ") if args.historical else cadence
+        with recovery.workspace("health") as work:
+            run_preview(args, work)
+
+
+def run_preview(args, work):
+    now = datetime.now(timezone.utc)
+    if args.working_set:
+        data, report = preview("working-set", args.binary, work=work)
+        name = now.strftime("working-set-%Y%m%dT%H%M%SZ")
         publish(name + ".json", data)
-        publish("latest.json", data)
-        print(f"{name} preview only. {report['scanned']} memories, "
-              f"{len(report['findings'])} proposals, {len(report['warnings'])} warnings.")
+        subprocess.run([sys.executable, "-B", HERE / "working-memory-report.py",
+                        REPORTS / (name + ".json"), REPORTS / (name + ".html")], check=True)
+        print(f"{name} preview only. {len(report['projects'])} projects. No changes applied.")
+        return
+    cadence = "historical"
+    latest = REPORTS / "latest.json"
+    if args.scheduled:
+        cadence = scheduled_cadence(now.date(), latest)
+        if not cadence:
+            print("No housekeeping due")
+            return
+    data, report = preview(cadence, args.binary, args.review_limit, args.terra,
+                           args.review_namespace, args.approve_review, work=work)
+    # The scan may have crossed a calendar boundary after selecting its scope.
+    report["cadence_date"] = now.date().isoformat()
+    data = json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(data) > MAX_REPORT:
+        raise ValueError("Report too large for desktop")
+    name = now.strftime("historical-%Y%m%dT%H%M%SZ") if args.historical else cadence
+    publish(name + ".json", data)
+    publish("latest.json", data)
+    print(f"{name} preview only. {report['scanned']} memories, "
+          f"{len(report['findings'])} proposals, {len(report['warnings'])} warnings.")
 
 
 if __name__ == "__main__":

@@ -389,6 +389,8 @@ struct ArchiveParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct QualityFeedbackParams {
     memory_id: String,
+    /// Receipt from memory_quality. Required for unhelpful.
+    delivery_id: Option<String>,
     updated_at: String,
     verdict: String,
 }
@@ -621,10 +623,10 @@ struct ContextParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct InboxParams {
-    /// list | groups | same | supersede | separate | approve | reject | reject_checked | edit.
+    /// list | groups | same | supersede | separate | approve | approve_checked | reject | reject_checked | edit | edit_checked.
     action: String,
 
-    /// Proposal revision from list or groups to protect an edit.
+    /// Proposal revision from list or groups for edit_checked and approve_checked.
     #[serde(default)]
     expected_revision: Option<String>,
 
@@ -2197,27 +2199,27 @@ fn review_item_md(item: &clio_core::review::ReviewItem) -> String {
     } else {
         preview.to_string()
     };
-    md.push_str(&format!("> {}\n", quoted_lines(&truncated)));
+    literal_review_text(&mut md, &truncated);
 
     md
 }
 
-fn quoted_lines(value: &str) -> String {
-    value
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\n', "\n> ")
+// A block quote still interprets HTML and Markdown. The fence must also
+// survive any literal code blocks in the captured text.
+fn literal_review_text(md: &mut String, value: &str) {
+    let longest = value.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    let body = value.replace("\r\n", "\n").replace('\r', "\n");
+    md.push_str(&format!("\n{fence}\n{body}\n{fence}\n"));
 }
 
 fn comparison_md(md: &mut String, label: &str, content: &str, summary: Option<&str>) {
     if let Some(summary) = summary.filter(|text| *text != content) {
-        md.push_str(&format!(
-            "\n**{label} summary**\n\n> {}\n",
-            quoted_lines(summary)
-        ));
+        md.push_str(&format!("\n**{label} summary**\n"));
+        literal_review_text(md, summary);
         md.push_str(&format!("\n**{label} content**\n"));
     }
-    md.push_str(&format!("\n> {}\n", quoted_lines(content)));
+    literal_review_text(md, content);
 }
 
 /// Render a list of review items as Markdown.
@@ -3092,7 +3094,7 @@ impl ClioServer {
     }
 
     #[tool(
-        description = "Read 30 days of delivery and feedback measures, live quality counts and recent suggestion titles as JSON. Optional namespace filter."
+        description = "Read 30 days of delivery and feedback measures, weekly trends, live quality counts and recent suggestion titles as JSON. Optional namespace filter."
     )]
     async fn memory_quality(
         &self,
@@ -3111,7 +3113,7 @@ impl ClioServer {
     }
 
     #[tool(
-        description = "Apply a requested quality control on the exact displayed revision. Verdict is useful, stale, wrong, mute or unmute. Mute affects automatic suggestions only."
+        description = "Apply a requested quality control on the exact displayed revision. Verdict is useful, unhelpful (irrelevant), stale, wrong, mute or unmute. Mute affects automatic suggestions only."
     )]
     async fn memory_quality_feedback(
         &self,
@@ -3121,11 +3123,12 @@ impl ClioServer {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
-            clio_core::quality::feedback(
+            clio_core::quality::feedback_for_delivery(
                 &conn,
                 &params.memory_id,
                 &params.updated_at,
                 &params.verdict,
+                params.delivery_id.as_deref(),
             )
             .map(|ok| ok.to_string())
             .map_err(|e| format_clio_error(&e))
@@ -3302,7 +3305,7 @@ impl ClioServer {
 
     /// Review and compare captures.
     #[tool(
-        description = "Review captures with groups (compare with current memory) or list (raw items). approve, reject and edit require review_id. Prefer reject_checked with review_id and the displayed revision (proposal_revision if none). Supply proposal_revision as expected_revision for edit. To keep a matched capture separately, use separate with review_id and revision from groups. Only when no revision is shown, pass proposal_revision instead. For one comparison supply review_id and revision from groups with same (record a sighting) or supersede (store a replacement and retain the old memory as history)."
+        description = "Review captures with groups (compare with current memory) or list (raw items). approve, reject and edit require review_id. Prefer reject_checked with review_id and the displayed revision (proposal_revision if none). Prefer edit_checked and approve_checked with review_id and proposal_revision as expected_revision. To keep a matched capture separately, use separate with review_id and revision from groups. Only when no revision is shown, pass proposal_revision instead. For one comparison supply review_id and revision from groups with same (record a sighting) or supersede (store a replacement and retain the old memory as history)."
     )]
     async fn memory_inbox(
         &self,
@@ -3322,7 +3325,8 @@ impl ClioServer {
                 }
             }
             "list" => validate_response_format(&params.response_format)?,
-            "approve" | "reject" | "reject_checked" | "edit" | "same" | "supersede" | "separate" => {
+            "approve" | "approve_checked" | "reject" | "reject_checked" | "edit"
+            | "edit_checked" | "same" | "supersede" | "separate" => {
                 let id = params
                     .review_id
                     .as_deref()
@@ -3335,7 +3339,14 @@ impl ClioServer {
                         "inbox action '{action}' requires revision from groups"
                     ));
                 }
-                if action == "edit" {
+                if matches!(action.as_str(), "edit_checked" | "approve_checked")
+                    && params.expected_revision.is_none()
+                {
+                    return Err(format!(
+                        "inbox action '{action}' requires expected_revision"
+                    ));
+                }
+                if matches!(action.as_str(), "edit" | "edit_checked") {
                     if let Some(importance) = params.importance {
                         validate_importance(importance)?;
                     }
@@ -3346,7 +3357,7 @@ impl ClioServer {
             }
             other => {
                 return Err(format!(
-                    "unknown inbox action '{other}'. Expected list, groups, same, supersede, separate, approve, reject, reject_checked, or edit."
+                    "unknown inbox action '{other}'. Expected list, groups, same, supersede, separate, approve, approve_checked, reject, reject_checked, edit, or edit_checked."
                 ));
             }
         }
@@ -3399,8 +3410,8 @@ impl ClioServer {
                                 review_label(&item.suggested_namespace), review_label(item.suggested_title.as_deref().unwrap_or(&item.suggested_kind)), item.created_at));
                             let tags = item.suggested_tags.iter()
                                 .map(|tag| review_label(tag)).collect::<Vec<_>>().join(", ");
-                            md.push_str(&format!("**Suggested kind** {}  \n**Suggested tags** {}\n",
-                                review_label(&item.suggested_kind),
+                            md.push_str(&format!("**Suggested kind** {}  \n**Suggested importance** {}  \n**Suggested tags** {}\n",
+                                review_label(&item.suggested_kind), item.suggested_importance,
                                 if tags.is_empty() { "None" } else { &tags }));
                             md.push_str(&format!("Proposal revision `{}`\n", item.proposal_revision));
                             if proposal.changed_target {
@@ -3444,10 +3455,13 @@ impl ClioServer {
                         Ok(review_list_md(&items))
                     }
                 }
-                "approve" => {
+                "approve" | "approve_checked" => {
                     let id = params.review_id.as_deref().expect("validated present");
-                    let memory = clio_core::review::approve_review(&conn, id, &settings)
-                        .map_err(|e| format_clio_error(&e))?;
+                    let memory = if let Some(expected) = params.expected_revision.as_deref() {
+                        clio_core::review::approve_review_checked(&conn, id, &settings, expected)
+                    } else {
+                        clio_core::review::approve_review(&conn, id, &settings)
+                    }.map_err(|e| format_clio_error(&e))?;
                     cache.clear_all();
                     serde_json::to_string(&memory).map_err(|e| format!("Serialisation error: {e}"))
                 }
@@ -3463,7 +3477,7 @@ impl ClioServer {
                         .map_err(|e| format_clio_error(&e))?;
                     serde_json::to_string(&item).map_err(|e| format!("Serialisation error: {e}"))
                 }
-                "edit" => {
+                "edit" | "edit_checked" => {
                     let id = params.review_id.clone().expect("validated present");
                     let edits = clio_core::review::ReviewEdits {
                         namespace: params.namespace,
@@ -4657,11 +4671,16 @@ mod surface_tests {
     use super::*;
 
     #[test]
-    fn comparison_quotes_every_markdown_line() {
+    fn comparison_shows_literal_html_and_nested_fences() {
         let mut md = String::new();
-        comparison_md(&mut md, "Proposed", "one\r# two\r\nthree", Some("a\rb"));
-        assert!(md.contains("> a\n> b"));
-        assert!(md.contains("> one\n> # two\n> three"));
+        comparison_md(
+            &mut md,
+            "Proposed",
+            "one\r```\r\n<!-- hidden -->",
+            Some("a\rb"),
+        );
+        assert!(md.contains("```\na\nb\n```"));
+        assert!(md.contains("````\none\n```\n<!-- hidden -->\n````"));
         assert!(!md.contains('\r'));
     }
     use serde_json::json;

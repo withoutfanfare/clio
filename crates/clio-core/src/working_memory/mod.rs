@@ -187,8 +187,9 @@ pub fn preview(path: &Path) -> Result<Preview> {
     let mut stmt = conn.prepare(&format!(
         "SELECT r.namespace,r.id,r.kind,r.updated_at,r.importance,r.protection,r.position,
             r.verdict,r.recent_read,coalesce(m.title,''),
-            (json_extract(m.metadata_json,'$.private') IS NOT NULL OR
-             json_extract(m.metadata_json,'$.sensitive') IS NOT NULL)
+            (json_type(m.metadata_json,'$.private') IS NOT NULL OR
+             json_type(m.metadata_json,'$.sensitive') IS NOT NULL OR
+             EXISTS (SELECT 1 FROM memory_tags t WHERE t.memory_id=m.id AND lower(t.tag) IN ('private','sensitive')))
          FROM ({}) r JOIN memories m ON m.id=r.id
          ORDER BY r.namespace,r.protection IS NOT NULL,r.position",
         ranked("")
@@ -330,6 +331,28 @@ fn claim_week(conn: &Connection, namespace: &str) -> Result<bool> {
     )? == 1)
 }
 
+// The selection may have changed while preparing the request, even if
+// every selected revision still exists. Check before spending a claim.
+fn confirm_sources(
+    conn: &Connection,
+    namespace: &str,
+    groups: &[digest::Group],
+    if_due: bool,
+) -> Result<bool> {
+    crate::db::with_savepoint(conn, "confirm_sources", || {
+        if group_candidates(conn, namespace)? != groups {
+            return Err(ClioError::Conflict(
+                "The long-term sources changed. Retry the digest.".into(),
+            ));
+        }
+        if if_due {
+            claim_week(conn, namespace)
+        } else {
+            Ok(true)
+        }
+    })
+}
+
 /// Generate one project's digest without holding a database lock during a
 /// model request. Compare the inputs again inside the publication transaction.
 pub fn refresh_digest(
@@ -348,22 +371,22 @@ pub fn refresh_digest(
         ));
     }
     let model = if hosted { "gpt-4.1-mini" } else { "local" };
-    let groups = crate::db::read_snapshot(conn, || group_candidates(conn, namespace))?;
-    if groups.is_empty() {
+    let Some((groups, mut doc)) = crate::db::read_snapshot(conn, || {
+        let groups = group_candidates(conn, namespace)?;
+        if groups.is_empty()
+            || (if_due && digest_current(conn, namespace, &digest::fingerprint(&groups), model)?)
+        {
+            return Ok(None);
+        }
+        let doc = digest::local_summary(conn, namespace, &groups)?;
+        Ok(Some((groups, doc)))
+    })?
+    else {
         return Ok(false);
-    }
-    let key = digest::fingerprint(&groups);
-    if if_due && digest_current(conn, namespace, &key, model)? {
-        return Ok(false);
-    }
-    let mut doc = digest::local_summary(conn, namespace, &groups)?;
+    };
     if hosted {
         let Some(refined) = digest::refine(doc, &settings.capture, || {
-            if if_due {
-                claim_week(conn, namespace)
-            } else {
-                Ok(true)
-            }
+            confirm_sources(conn, namespace, &groups, if_due)
         })?
         else {
             return Ok(false);
@@ -376,8 +399,10 @@ pub fn refresh_digest(
 fn digest_current(conn: &Connection, namespace: &str, key: &str, model: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM working_memory_digests WHERE namespace=?1
-          AND (julianday(generated_at) > julianday('now','-7 days') OR (fingerprint=?2 AND (?3='local' OR model=?3))))",
-        rusqlite::params![namespace,key,model], |r| r.get::<_,bool>(0))?)
+          AND fingerprint=?2 AND (?3='local' OR model=?3))",
+        rusqlite::params![namespace, key, model],
+        |r| r.get::<_, bool>(0),
+    )?)
 }
 
 fn publish_digest(

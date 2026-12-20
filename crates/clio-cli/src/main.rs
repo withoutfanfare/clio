@@ -81,9 +81,12 @@ enum HousekeepingCommand {
         /// JSON repository inventory from both Macs and GitHub.
         #[arg(long)]
         inventory: Option<PathBuf>,
-        /// Send up to this many pairs of excerpts to the configured hosted capture provider using GPT-4.1 mini.
+        /// Preview up to this many pairs for GPT-4.1 mini. Use --json to inspect the excerpts.
         #[arg(long, requires = "review_namespace", value_parser = clap::value_parser!(u16).range(1..=100))]
         review_limit: Option<u16>,
+        /// Send the exact pairs approved by the digest from a prior JSON preview.
+        #[arg(long, requires = "review_limit")]
+        approve_review: Option<String>,
         /// Limit paid review to these project namespaces. Repeat for each project.
         #[arg(long, requires = "review_limit")]
         review_namespace: Vec<String>,
@@ -1721,6 +1724,7 @@ fn cmd_housekeeping(
         cadence,
         inventory,
         review_limit,
+        approve_review,
         review_namespace,
         terra,
     } = command else { unreachable!() };
@@ -1728,8 +1732,11 @@ fn cmd_housekeeping(
     let cadence: Cadence = serde_json::from_value(cadence.into())?;
     let mut report = housekeeping::preview(Path::new(path), cadence, inventory.as_ref())?;
     if let Some(limit) = review_limit {
+        if approve_review.is_none() && !json {
+            return Err("Use --json to review the exact excerpts privately before sending.".into());
+        }
         let config = settings::load(&resolve_db_path(None)?)?.capture;
-        housekeeping::advise(&mut report, &config, &review_namespace, limit, terra)?;
+        housekeeping::advise(&mut report, &config, &review_namespace, limit, terra, approve_review.as_deref())?;
     }
     if json {
         serde_json::to_writer(io::stdout().lock(), &report)?;
@@ -1741,18 +1748,19 @@ fn cmd_housekeeping(
             report.findings.len()
         );
         for warning in report.warnings {
-            eprintln!("{warning}");
+            eprintln!("{}", review_text(&warning));
         }
         for finding in report.findings {
             println!(
                 "{} [{}] {} {}",
-                finding.namespace, finding.category, finding.reason, finding.proposal
+                review_text(&finding.namespace), review_text(&finding.category),
+                review_text(&finding.reason), review_text(&finding.proposal)
             );
             for record in finding.records {
-                println!("  {} {}", record.id, record.title);
+                println!("  {} {}", review_text(&record.id), review_text(&record.title));
             }
             if let Some(advice) = finding.advice {
-                println!("  {advice}");
+                println!("  {}", review_text(&advice));
             }
         }
     }
@@ -3542,8 +3550,9 @@ fn cmd_inbox(
                             review_text(&item.created_at)
                         );
                         println!(
-                            "Suggested kind {} · tags {}",
+                            "Suggested kind {} · importance {} · tags {}",
                             review_text(&item.suggested_kind),
+                            item.suggested_importance,
                             review_text(&item.suggested_tags.join(", "))
                         );
                         println!("Proposal revision {}", item.proposal_revision);

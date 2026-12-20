@@ -143,17 +143,23 @@ mod tests {
 pub async fn cmd_inbox_approve(
     state: State<'_, AppState>,
     review_id: String,
+    expected_revision: String,
 ) -> Result<Memory, CommandError> {
     if let Some(remote) = state.remote() {
         return remote
             .call_json(
                 "memory_inbox",
-                serde_json::json!({"action": "approve", "review_id": review_id}),
+                serde_json::json!({"action": "approve_checked", "review_id": review_id, "expected_revision": expected_revision}),
             )
             .await;
     }
     let app = state.local()?;
-    let memory = clio_core::review::approve_review(&app.conn, &review_id, &app.settings)?;
+    let memory = clio_core::review::approve_review_checked(
+        &app.conn,
+        &review_id,
+        &app.settings,
+        &expected_revision,
+    )?;
     app.cache.clear_all();
     Ok(memory)
 }
@@ -203,7 +209,7 @@ pub async fn cmd_inbox_edit(
     }
     if let Some(remote) = state.remote() {
         return remote.call_json("memory_inbox", serde_json::json!({
-            "action": "edit", "review_id": review_id, "expected_revision": expected_revision,
+            "action": "edit_checked", "review_id": review_id, "expected_revision": expected_revision,
             "namespace": namespace,
             "kind": kind, "title": title, "summary": summary, "tags": tags, "importance": importance,
         })).await;

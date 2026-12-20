@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Weekly recall](docs/guides/housekeeping.md#weekly-recall) shows nine weeks
+  of suggestions, ratings, repeats and estimated token use by workspace.
+  Choose **Not helpful** for an accurate suggestion that missed the point.
 - Clio’s Memory health view shows acknowledged suggestions, repeated
   deliveries and explicit feedback. Rate or mute suggestions, or try a
   local comparison with nine fictional questions.
@@ -24,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Automatic recall can recognise paraphrased questions about hiding personal
+  details before sharing a photograph of a register.
 - Deferred resume prioritises evidence relevant to the task and limits
   automatic context per request and session. Explicit search remains available.
 - Session capture skips unchanged routine work. New temporary diagnoses expire

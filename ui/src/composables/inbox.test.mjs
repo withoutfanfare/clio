@@ -42,10 +42,10 @@ test('suggestions are saved before approval and the confirmed server destination
     if (command === 'cmd_inbox_edit') {
       assert.equal(args.reviewId, 'review-one');
       assert.equal(args.namespace, 'explicit');
-      saved = review({ suggested_namespace: 'server-confirmed', status: 'edited' });
+      saved = review({ suggested_namespace: 'server-confirmed', status: 'edited', proposal_revision: 'confirmed' });
       return saved;
     }
-    if (command === 'cmd_inbox_approve') { assert.equal(saved.suggested_namespace, 'server-confirmed'); resolved = true; return memory({ namespace: saved.suggested_namespace }); }
+    if (command === 'cmd_inbox_approve') { assert.equal(args.expectedRevision, 'confirmed'); assert.equal(saved.suggested_namespace, 'server-confirmed'); resolved = true; return memory({ namespace: saved.suggested_namespace }); }
     throw new Error(command);
   });
   view.draft.value.namespace = 'explicit';
@@ -585,4 +585,21 @@ test('pending revival shows current reminder first and preserves older suggestio
     additional_attention: [{ explicitness: 'suggested', due_at: '2026-07-01' }],
   } })]);
   assert.deepEqual(view.reminderDetails.value, ['Requested · Due 2026-07-03', 'Suggested · Due 2026-07-01']);
+});
+
+test('refresh retains a selected capture beyond the first evidence page', async t => {
+  const current = memory({ id: 'existing' });
+  const view = await setup(t, (command, args) => {
+    assert.equal(command, 'cmd_inbox_groups');
+    const later = args.proposalCursor || args.reviewId === 'later';
+    return [{
+      group_id: 'group', current, items: [review({ id: later ? 'later' : 'first' })],
+      next_cursor: later ? undefined : 'after-first',
+    }];
+  });
+  await view.load('after-first');
+  view.selectItem(view.items.value.find(item => item.id === 'later'));
+  await view.load();
+  assert.equal(view.selected.value.id, 'later');
+  assert.equal(view.items.value.length, 2);
 });

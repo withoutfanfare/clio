@@ -127,7 +127,10 @@ fn contradictions(
             ids.get(link.get::<_, String>(0)?.as_str()),
             ids.get(link.get::<_, String>(1)?.as_str()),
         ) {
-            if a != b && rows[a].namespace == rows[b].namespace {
+            if a != b && rows[a].namespace != rows[b].namespace {
+                // Keep cross-project evidence out of the scoped findings.
+                pairs.blocked.extend([a, b]);
+            } else if a != b {
                 pairs.record(
                     (a.min(b), a.max(b)),
                     "The records have an explicit contradiction link.",
@@ -138,6 +141,7 @@ fn contradictions(
     let policies: Vec<_> = rows.iter().map(|row| policy(&row.content)).collect();
     let mut subjects = HashMap::new();
     let mut limits = HashMap::new();
+    let mut disputed = HashSet::new();
     for (i, row) in rows.iter().enumerate() {
         let (subject, negative) = &policies[i];
         if subject.split_whitespace().count() < 2 {
@@ -147,6 +151,7 @@ fn contradictions(
             for template in limit_templates(subject) {
                 let j = *limits.entry((&row.namespace, template)).or_insert(i);
                 if j != i && numbers(&rows[j].content).ne(numbers(&row.content)) {
+                    disputed.insert(j);
                     pairs.record((j, i), "The same limit appears with different values.");
                 }
             }
@@ -155,10 +160,29 @@ fn contradictions(
             .entry((&row.namespace, subject))
             .or_insert((i, negative));
         if *previous != negative {
+            disputed.insert(*j);
             pairs.record(
                 (*j, i),
                 "The same statement has opposing instructions or polarity.",
             );
+        }
+    }
+    // A representative stands in for all matching copies, including those
+    // seen before the conflict. Avoid generating every possible pair.
+    if !disputed.is_empty() {
+        for (i, row) in rows.iter().enumerate() {
+            let subject = &policies[i].0;
+            if subjects
+                .get(&(&row.namespace, subject))
+                .is_some_and(|(j, _)| disputed.contains(j))
+                || limit_templates(subject).any(|key| {
+                    limits
+                        .get(&(&row.namespace, key))
+                        .is_some_and(|j| disputed.contains(j))
+                })
+            {
+                pairs.blocked.insert(i);
+            }
         }
     }
     Ok(pairs)
@@ -323,6 +347,9 @@ pub(super) fn scan(
     let mut exact_copies = HashSet::new();
     for &i in &order {
         let row = &rows[i];
+        if row.questioned || conflicts.blocked.contains(&i) {
+            continue;
+        }
         let key = (
             &row.namespace,
             row.content.trim(),
@@ -354,7 +381,8 @@ pub(super) fn scan(
             } else {
                 &space.seen
             };
-            let copy = exact_copies.contains(&i);
+            let eligible =
+                !row.questioned && !conflicts.blocked.contains(&i) && !exact_copies.contains(&i);
             let mut matched = None;
             let mut best = 0.0;
             for &(j, other, keeper) in candidates {
@@ -371,7 +399,7 @@ pub(super) fn scan(
                         (i.min(j), i.max(j)),
                         "Closely matching statements differ in their instructions or polarity.",
                     );
-                } else if !copy
+                } else if eligible
                     && keeper
                     && score > best
                     && (!cross_kind || deep)
@@ -384,7 +412,7 @@ pub(super) fn scan(
                     matched = Some((j, reason));
                 }
             }
-            space.add((i, v, !copy && matched.is_none()), deep);
+            space.add((i, v, eligible && matched.is_none()), deep);
             if let Some((j, reason)) = matched {
                 duplicates.push((j, i, reason));
             }
@@ -488,6 +516,44 @@ mod tests {
             })
             .collect();
         (conn, rows)
+    }
+
+    #[test]
+    fn disputed_copies_do_not_become_keepers() {
+        for (instruction, opposite) in [
+            ("Enable exports", "Disable exports"),
+            ("Timeout is 30", "Timeout is 40"),
+        ] {
+            let (db, mut rows) = sample(&[instruction, instruction, opposite, instruction]);
+            rows[1].importance = 5;
+            let findings = scan(&db, &rows, true, &mut vec![]).unwrap();
+            assert!(!findings.is_empty());
+            assert!(findings.iter().all(|f| f.category == "contradiction"));
+        }
+    }
+
+    #[test]
+    fn cross_project_disputes_block_both_ends_without_revealing_either() {
+        let (db, mut rows) = sample(&["Shared fact"; 4]);
+        rows[2].namespace = "project:two".into();
+        rows[3].namespace = "project:two".into();
+        db.execute(
+            "INSERT INTO memory_links(from_memory_id,to_memory_id,relationship,created_at)
+            VALUES ('m0','m2','contradicts',datetime('now'))",
+            [],
+        )
+        .unwrap();
+        assert!(scan(&db, &rows, true, &mut vec![]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_questioned_copy_cannot_outrank_current_evidence() {
+        let (db, mut rows) = sample(&["Shared fact"; 3]);
+        rows[1].questioned = true;
+        rows[1].importance = 5;
+        let findings = scan(&db, &rows, true, &mut vec![]).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].records.iter().all(|r| r.id != "m1"));
     }
 
     #[test]

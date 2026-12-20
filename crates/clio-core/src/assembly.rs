@@ -1008,23 +1008,34 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
             // The query is usually a whole prompt, so match on any of its
             // meaningful terms; requiring every word would match nothing.
             // With a query vector, semantic results are fused in.
-            resume_recall(
-                conn,
-                RecallQuery {
-                    match_any_term: true,
-                    ..resume_query(
-                        Some(&namespace),
-                        None,
-                        Some(query),
-                        KNOWLEDGE_SLOTS,
-                        &request.scoring,
-                    )
-                },
-                "matches task terms",
-                suppression_scope,
-                request.query_embedding.as_ref(),
-                intent.as_ref(),
-            )?
+            let lookup = |text: &str, embedding, context| {
+                resume_recall(
+                    conn,
+                    RecallQuery {
+                        match_any_term: true,
+                        ..resume_query(
+                            Some(&namespace),
+                            None,
+                            Some(text),
+                            KNOWLEDGE_SLOTS,
+                            &request.scoring,
+                        )
+                    },
+                    "matches task terms",
+                    suppression_scope,
+                    embedding,
+                    context,
+                )
+            };
+            let found = lookup(query, request.query_embedding.as_ref(), intent.as_ref())?;
+            match intent
+                .as_ref()
+                .filter(|_| found.is_empty())
+                .and_then(|i| i.redaction_query())
+            {
+                Some((retry, context)) => lookup(&retry, None, Some(&context))?,
+                None => found,
+            }
         }
         None => Vec::new(),
     };
@@ -1066,7 +1077,11 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
     let sections = if record {
         allocate_resume_budget(ordered, request.max_items, request.char_budget, !has_query)
     } else {
-        automatic_sections(conn, request, ordered, &cooling, &task_matches, has_query)?
+        let urgent: std::collections::HashSet<_> = surfaced.iter()
+            .filter(|(_, reason)| matches!(reason.as_str(), "overdue" | "reminder_due"))
+            .map(|(item, _)| item.memory_id.as_str())
+            .collect();
+        automatic_sections(conn, request, ordered, &cooling, &task_matches, has_query, &urgent)?
     };
 
     let mut pending_delivery = Vec::new();
@@ -1132,6 +1147,7 @@ fn automatic_sections(
     cooling: &std::collections::HashSet<String>,
     task_matches: &std::collections::HashSet<String>,
     has_query: bool,
+    urgent: &std::collections::HashSet<&str>,
 ) -> Result<Vec<ResumeSection>> {
     let session = request
         .session_id
@@ -1155,32 +1171,23 @@ fn automatic_sections(
         // startup backlog into unrelated prompts. A changed safeguard that
         // was previously shown must still be allowed back.
         items.retain(|item| {
-            !cooling.contains(&item.memory_id) && (urgent(item) || (!quiet && (
+            !cooling.contains(&item.memory_id) && (urgent.contains(item.memory_id.as_str()) || (!quiet && (
                 !has_query || shown.is_empty() || task_matches.contains(&item.memory_id)
                 || (item.kind == "constraint" && shown.contains(&item.memory_id)))))
         });
     }
-    if has_query {
-        let active = ordered
-            .iter()
-            .filter(|(section, items)| {
-                !items.is_empty()
-                    && matches!(
-                        *section,
-                        "Relevant knowledge" | "Active constraints" | "Needs attention"
-                    )
-            })
-            .count();
-        if active >= request.max_items.min(3) as usize {
-            ordered.retain(|(heading, _)| *heading != "Waiting on");
-        }
-    }
-    let cap = if has_query { 3 } else { 5 };
-    // Allocation reserves critical sections and leaves unused knowledge slots
-    // quiet. Reallocate only when an unaffordable item would waste a slot.
+    let cap = request.max_items.min(if has_query { 3 } else { 5 }).max(1);
+    // Withdraw the waiting slot only for this attempt. A priority item
+    // that cannot fit the byte budget frees its slot on the next pass.
     loop {
-        let selected = allocate_resume_budget(ordered.clone(), request.max_items.min(cap), None, !has_query);
-        let (sections, dropped) = fund_automatic(selected, request, has_query, spent);
+        let mut candidates = ordered.clone();
+        if has_query && candidates.iter().filter(|(section, items)| {
+            !items.is_empty() && matches!(*section, "Relevant knowledge" | "Active constraints" | "Needs attention")
+        }).count() >= cap as usize {
+            candidates.retain(|(heading, _)| *heading != "Waiting on");
+        }
+        let selected = allocate_resume_budget(candidates, cap, None, !has_query);
+        let (sections, dropped) = fund_automatic(selected, request, has_query, spent, urgent);
         if dropped.is_empty() {
             return Ok(sections);
         }
@@ -1195,6 +1202,7 @@ fn fund_automatic(
     request: &ResumeRequest,
     has_query: bool,
     spent: usize,
+    urgent: &std::collections::HashSet<&str>,
 ) -> (Vec<ResumeSection>, std::collections::HashSet<String>) {
     let mut allowance =
         request
@@ -1212,7 +1220,7 @@ fn fund_automatic(
                     4
                 } else if item.kind == "constraint" {
                     0
-                } else if urgent(item) {
+                } else if urgent.contains(item.memory_id.as_str()) {
                     1
                 } else if section.heading == "Relevant knowledge" {
                     2
@@ -1227,7 +1235,7 @@ fn fund_automatic(
     let mut dropped = std::collections::HashSet::new();
     let mut reserved = candidates.iter().take_while(|(p, _)| *p <= 2).count();
     for (priority, item) in candidates {
-        let protected = item.kind == "constraint" || urgent(item);
+        let protected = item.kind == "constraint" || urgent.contains(item.memory_id.as_str());
         let mut cost = automatic_cost(item);
         if priority <= 2 && reserved > 0 && cost > allowance / reserved {
             let space = (allowance / reserved).saturating_sub(cost - item.content.len() + 3);
@@ -1256,10 +1264,6 @@ fn fund_automatic(
 // A byte allowance is a conservative estimate, not a model token count.
 fn automatic_cost(item: &ResumeItem) -> usize {
     resume_item_len(item) + item.kind.len() + item.memory_id.len() + 128
-}
-
-fn urgent(item: &ResumeItem) -> bool {
-    item.reason.starts_with("overdue:") || item.reason.starts_with("reminder due since")
 }
 
 fn reminder_cooling(

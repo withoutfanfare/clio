@@ -286,3 +286,39 @@ fn short_subjects_and_replacement_instructions_are_not_discarded() {
         assert_eq!(automatic(&db, topic).len(), 1, "{topic}");
     }
 }
+
+#[test]
+fn wording_does_not_revive_old_evidence_or_hide_the_current_revision() {
+    let db = db::open_in_memory().unwrap();
+    put(
+        &db,
+        "fact",
+        "serving red",
+        "runtime",
+        "2026-12-10T12:00:00Z",
+        "server",
+    );
+    assert!(automatic(&db, "What is Parcel serving now?").is_empty());
+    put(
+        &db,
+        "fact",
+        "London version 1",
+        "runtime",
+        "2026-12-15T11:00:00Z",
+        "build",
+    );
+    let new = put(&db, "fact", "version 2", "runtime", NOW, "build");
+    let items = automatic(&db, "Which version is deployed in London now?");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].memory_id, new);
+    put(
+        &db,
+        "fact",
+        "Moonrise sailing timetable before boarding. This rule is obsolete!",
+        "user",
+        NOW,
+        "ship",
+    );
+    assert!(automatic(&db, "Check the Moonrise sailing timetable before boarding").is_empty());
+    assert!(automatic(&db, "Check the Moonrise sailing timetable").is_empty());
+}

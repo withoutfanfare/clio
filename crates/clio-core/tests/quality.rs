@@ -273,3 +273,76 @@ fn dashboard_redacts_flagged_and_sensitive_suggestions() {
             .all(|item| item.title == "[withheld]" && item.source.is_none())
     );
 }
+
+#[test]
+fn weekly_ratings_distinguish_relevance_from_accuracy_and_allow_rating_a_new_delivery() {
+    let db = db::open_in_memory().unwrap();
+    let m = store(&db, A, "Quince");
+    let report = || quality::report(&db, Some(A), true).unwrap();
+    let rate = |verdict| {
+        quality::feedback_for_delivery(
+            &db,
+            &m.id,
+            &m.updated_at,
+            verdict,
+            report().recent[0].delivery_id.as_deref(),
+        )
+        .unwrap()
+    };
+    assert!(quality::feedback(&db, &m.id, &m.updated_at, "unhelpful").is_err());
+    deliver(&db, &m, "delivery-one");
+    let prior = report().recent[0].delivery_id.clone().unwrap();
+    rate("unhelpful");
+    assert_eq!(report().unhelpful, 1);
+    assert_eq!(report().recent[0].verdict.as_deref(), Some("unhelpful"));
+    assert_eq!(brief(&db, &m, "delivery-two").total_items, 1);
+    deliver(&db, &m, "delivery-two");
+    assert!(
+        quality::feedback_for_delivery(&db, &m.id, &m.updated_at, "useful", Some(&prior)).is_err()
+    );
+    assert_eq!(report().recent[0].verdict, None);
+    rate("wrong");
+    rate("unhelpful");
+    assert_eq!(brief(&db, &m, "delivery-three").total_items, 0);
+    rate("useful");
+    let total = report();
+    assert_eq!(
+        (total.shown, total.unhelpful, total.wrong, total.useful),
+        (2, 2, 1, 1)
+    );
+    let week = total.weeks.last().unwrap();
+    assert_eq!(
+        (week.shown, week.unhelpful, week.wrong, week.useful),
+        (2, 1, 0, 1)
+    );
+    let json = serde_json::to_string(&total.weeks).unwrap();
+    assert!(!json.contains("Quince") && !json.contains("delivery-one") && !json.contains(&m.id));
+}
+
+#[test]
+fn exact_receipts_credit_late_reviews_and_global_conflicts_include_both_projects() {
+    let db = db::open_in_memory().unwrap();
+    let a = store(&db, A, "Apple");
+    let b = store(&db, B, "Pear");
+    link(&db, &a, &b, "contradicts");
+    assert_eq!(quality::report(&db, None, true).unwrap().conflicts, 1);
+    assert_eq!(quality::report(&db, Some(A), true).unwrap().conflicts, 0);
+    let m = store(&db, A, "Quince");
+    deliver(&db, &m, "earlier");
+    db.execute(
+        "UPDATE memory_events SET created_at=datetime('now','-12 days') WHERE actor='resume:ack'",
+        [],
+    )
+    .unwrap();
+    let report = || quality::report(&db, Some(A), true).unwrap();
+    let receipt = report().recent[0].delivery_id.clone().unwrap();
+    for verdict in ["useful", "unhelpful"] {
+        quality::feedback_for_delivery(&db, &m.id, &m.updated_at, verdict, Some(&receipt)).unwrap();
+        let total = report();
+        let week = total.weeks.iter().find(|w| w.shown == 1).unwrap();
+        assert_eq!(
+            (week.useful, week.unhelpful),
+            if verdict == "useful" { (1, 0) } else { (0, 1) }
+        );
+    }
+}

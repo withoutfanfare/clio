@@ -428,8 +428,8 @@ export async function inboxResolve(reviewId: string, decision: "same" | "superse
   return invoke<Memory>("cmd_inbox_resolve", { reviewId, decision, revision });
 }
 
-export async function inboxApprove(reviewId: string): Promise<Memory> {
-  return invoke<Memory>("cmd_inbox_approve", { reviewId });
+export async function inboxApprove(reviewId: string, expectedRevision: string): Promise<Memory> {
+  return invoke<Memory>("cmd_inbox_approve", { reviewId, expectedRevision });
 }
 
 export async function inboxReject(reviewId: string, revision: string): Promise<ReviewItem> {

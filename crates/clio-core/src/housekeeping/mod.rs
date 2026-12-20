@@ -112,6 +112,10 @@ pub(crate) fn sensitive(value: &str) -> bool {
         "asia",
         "xoxb-",
         "passwd",
+        "mysql_pwd",
+        "wi-fi code",
+        "wifi code",
+        "recovery phrase",
         "bearer ",
         "api_key",
         "api key",
@@ -234,7 +238,8 @@ fn scan(conn: &Connection, cadence: Cadence, inventory: Option<&Inventory>) -> R
         CASE WHEN json_valid(m.metadata_json) THEN
             json_type(m.metadata_json,'$.private') IS NOT NULL
             OR json_type(m.metadata_json,'$.sensitive') IS NOT NULL
-        ELSE 1 END,
+        ELSE 1 END OR EXISTS (SELECT 1 FROM memory_tags t WHERE t.memory_id=m.id
+            AND lower(t.tag) IN ('private','sensitive')),
         CASE WHEN json_valid(m.metadata_json) THEN coalesce(json_extract(m.metadata_json,'$.pinned')=1,0) ELSE 0 END
         OR EXISTS (SELECT 1 FROM memory_tags t WHERE t.memory_id=m.id AND t.tag='pinned'),
         EXISTS (SELECT 1 FROM memory_events e WHERE e.memory_id=m.id
@@ -553,7 +558,11 @@ fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
         if r.open || r.questioned || r.kind == "task" {
             continue;
         }
+        // A question about completion is not evidence that it happened.
         let text = format!("{} {}", r.title, r.content).to_lowercase();
+        if text.contains(['?', '？']) {
+            continue;
+        }
         let words = format!(
             " {} ",
             text.split(|c: char| !c.is_alphanumeric())
@@ -606,6 +615,9 @@ fn disputed_evidence_cannot_corroborate_completion() {
         ..Default::default()
     };
     assert_eq!(signals(&[&r], &["verified"]).records.len(), 1);
+    r.content = "Has copper invoice reconciliation shipped?".into();
+    assert!(signals(&[&r], &["shipped"]).records.is_empty());
+    r.content = "Copper invoice reconciliation verified".into();
     r.questioned = true;
     assert!(signals(&[&r], &["verified"]).records.is_empty());
 }

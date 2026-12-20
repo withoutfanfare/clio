@@ -19,22 +19,46 @@ pub async fn cmd_memory_health() -> Result<Option<Report>, CommandError> {
         .map_err(|_| CommandError::Core("Could not load the memory health preview.".into()))?
 }
 
+#[cfg(unix)]
+fn open_preview(path: &Path) -> std::io::Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    let invalid = || std::io::Error::from(ErrorKind::InvalidInput);
+    let name = CString::new(path.file_name().ok_or_else(invalid)?.as_bytes())?;
+    let directory = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path.parent().ok_or_else(invalid)?)?;
+    // SAFETY: the directory descriptor and nul-terminated basename stay
+    // alive through openat. A directory swap cannot redirect the read.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: this is a newly opened file descriptor with no other owner.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn open_preview(path: &Path) -> std::io::Result<File> {
+    if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    File::open(path)
+}
+
 fn read_preview(path: &Path) -> Result<Option<Report>, CommandError> {
     let inaccessible =
         || CommandError::Core("Cannot read the local preview. Check its permissions.".into());
-    let mut options = File::options();
-    options.read(true);
-    // A replaced path must not redirect the read or block on a pipe.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(not(unix))]
-    if path.is_symlink() {
-        return Err(inaccessible());
-    }
-    let file = match options.open(path) {
+    let file = match open_preview(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         _ => return Err(inaccessible()),
@@ -101,6 +125,9 @@ mod tests {
             let link = dir.path().join("link");
             std::os::unix::fs::symlink(&path, &link).unwrap();
             assert!(read_preview(&link).is_err());
+            let redirected = dir.path().join("Housekeeping");
+            std::os::unix::fs::symlink(dir.path(), &redirected).unwrap();
+            assert!(read_preview(&redirected.join("latest.json")).is_err());
         }
     }
 

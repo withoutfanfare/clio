@@ -20,6 +20,18 @@ class InventoryTest(unittest.TestCase):
         self.herd.mkdir()
         (self.home / "Development/Code").mkdir(parents=True)
 
+    def test_linked_checkout_keeps_alias_and_prunes_cycles(self):
+        checkout = self.home / "External"
+        (checkout / ".git").mkdir(parents=True)
+        (checkout / "back").symlink_to(self.herd)
+        (self.herd / "First").symlink_to(checkout)
+        (self.herd / "Second").symlink_to(checkout)
+        self.assertEqual(inventory.local(self.home), {
+            "complete": True, "projects": ["external", "first", "second"],
+        })
+        (self.herd / "Missing").symlink_to(self.home / "absent")
+        self.assertFalse(inventory.local(self.home)["complete"])
+
     def test_nested_worktree_has_directory_repository_namespace_and_origin(self):
         path = self.herd / "sample-worktrees/One.Ticket"
         path.mkdir(parents=True)

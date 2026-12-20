@@ -68,6 +68,9 @@ The empty control supplied zero answers and stayed silent on all 35 negatives.
 | Total rendered characters | 124,930 | 45,728 |
 | Prompt latency, 95th percentile | 17.98 ms | 22.63 ms |
 
+Run both binaries through the same evaluator and renderer. Changing
+either script invalidates saved baselines, even with identical fixtures.
+
 The CI command adds `--check`. It requires all 250 cases, every expected
 answer, at least 95% first-place accuracy and 95% silence, at least 80%
 answer hits per item, and no stale or wrong-workspace results. Timing
@@ -79,8 +82,18 @@ alone, both builds retrieved all required evidence for 22 of 25 questions.
 With the local MiniLM model, complete answers rose from 22 to 24 of 25.
 One paraphrase about obscuring personal details still returned nothing.
 All four negative cases stayed quiet with the revised build in both modes.
-These are retrieval tests. Whether the notes help people finish real work
-requires independent use and feedback.
+
+A follow-up replay against the same questions compared `10396a2` with the
+redaction fix. With local MiniLM, automatic recall went from 24 to 25
+complete matches out of 25, with no extra items. With keywords alone it
+went from 22 to 23, with one extra item in both builds. All four negative
+cases stayed quiet and neither mode crossed workspace boundaries. This is
+a regression check on a known miss. The retry only runs after an empty
+automatic match and requires evidence about hiding details before sharing
+an image of a list of people. Explicit search thresholds are unchanged.
+
+For independent evidence from everyday use, compare [Weekly recall](../../docs/guides/housekeeping.md#weekly-recall)
+with its rating coverage and delivery counts.
 
 ### Desktop exercise
 

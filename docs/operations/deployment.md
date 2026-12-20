@@ -566,7 +566,8 @@ Install the pair together on each participating host from the same release.
 They require Bash and Python 3.9 or later with SQLite. Keep the existing alert
 configuration private and use a dedicated Clio webhook. Each job reports a
 failure and recovery independently, with retry on the next run if delivery fails.
-The recovery checks store only alert state under `~/.local/state/clio`.
+Each recovery check holds a lock from sampling through notification and
+alert state publication. Its state and lock live under `~/.local/state/clio`.
 
 ```sh
 install -d -m 700 "$HOME/bin"
@@ -598,7 +599,7 @@ only the variables for that host.
 | `CLIO_BACKUP_RECIPIENT` | Atlas | Public age recipient beginning with `age1` |
 | `CLIO_BACKUP_IDENTITY` | Recovery host | Absolute path to the matching private identity |
 | `CLIO_BACKUP_KEEP` | Recovery host | Generations to retain when rotating, for example 30. Minimum 2 |
-| `TMPDIR` | Both | Private encrypted local storage with room for three database copies |
+| `TMPDIR` | Both | Absolute, private (0700) encrypted scratch folder with room for three database copies |
 | `CLIO_SCRATCH_DEVICE` | Both | Device number recorded while the encrypted volume is mounted |
 
 Record the number once with `python3 -c 'import os; print(os.stat(os.environ["TMPDIR"]).st_dev)'`.
@@ -623,8 +624,14 @@ the encrypted bytes to the Mac. The private key stays on the Mac. This mode
 requires a Mac with a named local rclone backend on a separate encrypted
 volume. Use an absolute destination such as
 `vault:/Users/dannyharding/.local/share/clio-recovery/generations`. Update
-the helpers on both hosts together. The Mac sends its configured database
-path over SSH and Atlas verifies that it matches the active database.
+the helpers on both hosts together. The destination folder must already
+exist. After independently verifying the mounted volume, create a private
+file named `.clio-recovery-volume` inside that folder, owned by the recovery
+user at mode 0600. Its contents are the single line `clio-recovery-v1`
+with a trailing newline. Do this once at provisioning. Never recreate a
+missing marker in a scheduled job. The Mac checks the marker, folder and
+device before and after each rclone operation. The Mac sends its configured
+database path over SSH and Atlas verifies that it matches the active database.
 The next locked stream removes an interrupted copy from its private RAM
 directory before starting. Set both the
 recipient and identity on the Mac. It verifies decryption before publishing
@@ -638,9 +645,13 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   file for integrity, references, a supported schema (018 through 021),
   stored knowledge (archived included) and working inbox, tag, link, attention, checkpoint and search queries, encrypts
   it, uploads just the ciphertext and checks the downloaded bytes against
-  the original ciphertext digest. A failed readback leaves the ciphertext in
-  a private `.clio-upload-*` directory under the configured scratch directory.
-  A retry checks the same generation before taking another snapshot.
+  the original ciphertext digest. A transient readback failure keeps the
+  ciphertext in a private `.clio-upload-*` directory for that route under
+  scratch. A retry verifies the same generation. If the recovered copy is
+  stale, the same job takes a fresh snapshot. A completed readback with
+  mismatched bytes quarantines the local ciphertext for inspection and
+  triggers one fresh attempt. Earlier remote copies remain untouched.
+  Generation timestamps include microseconds. Older names remain valid.
   Settings, credentials and hooks stay out
   of the copy. Provision those separately for recovery.
 - `--check-backup` downloads and checks the newest ciphertext against its
@@ -652,7 +663,10 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   drill on an older copy leaves the freshness alert in place. It verifies the ciphertext
   digest, decrypts it in a private temporary directory and repeats the
   standalone SQLite checks. It never opens the live database or writes back.
-  The temporary files are removed on exit. A real restore is a separate
+  Temporary files are removed on exit. After a hard stop the next locked
+  backup, drill or rotation clears abandoned work under `.clio-recovery-scratch`.
+  The preview scheduler does the same under `.clio-health-scratch`.
+  Reserve these two directories for the helpers. A real restore is a separate
   human operation during a controlled outage. To test a previous copy
   when the newest is damaged, run `python3 "$HOME/bin/clio-recovery.py" --drill "$generation"`
   with the exact encrypted filename. Only that generation's clock is checked.

@@ -50,6 +50,118 @@ class TestRecovery(unittest.TestCase):
         self.assertFalse(list(self.root.glob("clio-recovery-*")))
         return output
 
+    def test_pending_upload_is_bound_to_route_and_replaced_after_damage_or_staleness(self):
+        recovery = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))
+        settings = self.root / "clio-settings.json"
+        destination = "fixture:vault/"
+        uploaded = {}
+        routes = []
+
+        def configure(path):
+            settings.write_text(json.dumps({"remote": {"host": "atlas", "db_path": path}}))
+
+        def prepare(stage, atlas):
+            routes.append(atlas)
+            item = stage / "encrypted.age"
+            item.write_text(str(len(routes)))
+            stamp = "20200101T000000Z" if len(routes) == 2 else datetime.now(timezone.utc).strftime(recovery["STAMP"])
+            return item, f"clio-v1-{stamp}-{recovery['digest'](item)}.db.age"
+
+        def rclone(tool, operation, *args):
+            self.assertEqual(tool, "rclone")
+            if operation == "lsjson":
+                return json.dumps([{"Path": key[len(destination):]} for key in uploaded])
+            self.assertEqual(operation, "copyto")
+            if isinstance(args[-1], Path):
+                args[-1].write_bytes(uploaded[args[-2]])
+            else:
+                uploaded[args[-1]] = args[-2].read_bytes()
+
+        def interrupted(*args):
+            raise TimeoutError
+
+        backup = recovery["backup"]
+        with patch.dict(os.environ, {**self.env, "CLIO_PULL_ATLAS": "1",
+                                    "CLIO_BACKUP_RECIPIENT": "age1fixture"}, clear=True), \
+                patch.dict(backup.__globals__, prepare_backup=prepare, run=rclone), patch("builtins.print"):
+            configure("/one")
+            with patch.dict(backup.__globals__, download=interrupted):
+                with self.assertRaises(TimeoutError):
+                    backup(destination, self.root)
+            damaged = next(iter(uploaded))
+            uploaded[damaged] = b"mismatch"
+            configure("/two")
+            with patch.dict(backup.__globals__, download=interrupted):
+                with self.assertRaises(TimeoutError):
+                    backup(destination, self.root)
+            backup(destination, self.root)
+            self.assertEqual(routes, [("atlas", "/one"), ("atlas", "/two"), ("atlas", "/two")])
+            configure("/one")
+            backup(destination, self.root)
+            self.assertEqual(routes[-1], ("atlas", "/one"))
+            self.assertEqual(len(uploaded), 4)
+            self.assertEqual(uploaded[damaged], b"mismatch")
+            self.assertEqual(len(list(self.root.glob(".clio-upload-*/*.quarantined"))), 1)
+            self.assertFalse(list(self.root.glob(".clio-upload-*/*.age")))
+
+    def test_replacement_recovery_marker_disallows_credit_for_transfer(self):
+        recovery = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))
+        self.remote.mkdir()
+        marker = self.remote / ".clio-recovery-volume"
+        marker.write_bytes(b"clio-recovery-v1\n")
+        marker.chmod(0o600)
+
+        def replace(*args, **kwargs):
+            marker.rename(self.root / "previous")
+            marker.write_bytes(b"clio-recovery-v1\n")
+            marker.chmod(0o600)
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.dict(os.environ, CLIO_PULL_ATLAS="1", CLIO_BACKUP_REMOTE="fixture:" + str(self.remote)), \
+                patch.object(subprocess, "run", side_effect=replace), \
+                self.assertRaisesRegex(SystemExit, "destination changed"):
+            recovery["run"]("rclone", "copyto")
+
+    def test_legacy_and_subsecond_generation_order(self):
+        recovery = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))
+        timestamps = ["120000Z", "120000.123456Z", "120000.987654Z"]
+        names = ["clio-v1-20261201T" + stamp + "-" + suffix * 64 + ".db.age"
+                 for stamp, suffix in zip(timestamps, "fba")]
+        listing = json.dumps([{"Path": name} for name in names])
+        with patch.dict(recovery["remote_names"].__globals__, run=lambda *_: listing):
+            self.assertEqual(recovery["remote_names"]("test:"), names[::-1])
+
+    def test_recover_scratch_after_hard_stop_without_following_links(self):
+        workspace = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))["workspace"]
+        private = self.root / ".clio-recovery-scratch"
+        abandoned = private / "clio-recovery-abcdefgh"
+        private.mkdir(mode=0o700)
+        abandoned.mkdir(mode=0o700)
+        (abandoned / "memory.db").write_bytes(b"fixture")
+        with patch.dict(os.environ, self.env, clear=True):
+            with workspace("recovery"):
+                self.assertFalse(abandoned.exists())
+            abandoned.symlink_to(self.root)
+            with self.assertRaises(ValueError), workspace("recovery"):
+                self.fail("Linked scratch accepted")
+            self.assertTrue(abandoned.is_symlink())
+
+    def test_spool_samples_only_after_alert_lock_is_released(self):
+        state = self.root / ".local/state/clio"
+        state.mkdir(parents=True)
+        with (state / "check-spool-state.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with subprocess.Popen(["bash", str(CHECK), "--check-spool"], cwd=self.root,
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as check:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        check.wait(timeout=0.5)
+                    for bucket in ("dead", "processing", "pending"):
+                        (self.spool / bucket).mkdir(parents=True)
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                self.assertEqual(check.wait(timeout=10), 0)
+
     def test_pinned_destination_rejects_loopback_and_local_interfaces(self):
         config = Path(self.env["RCLONE_CONFIG"])
         with config.open("a") as file:
@@ -136,6 +248,7 @@ module['main']('--backup')
         self.assertEqual(list(self.remote.iterdir()), [pending])
         self.invoke("--check-backup")
         self.invoke("--drill")
+        self.invoke("--drill", True, pending.name)
         [uploaded] = self.remote.iterdir()
         self.assertTrue(uploaded.read_bytes().startswith(b"age-encryption.org/"))
         self.assertNotIn(b"private fixture", uploaded.read_bytes())
@@ -210,6 +323,12 @@ module['main']('--backup')
         self.env.update(CLIO_BACKUP_REMOTE="fixture:" + str(self.remote))
         self.invoke("--backup", False)
         self.assertFalse(self.remote.exists())
+        self.remote.mkdir()
+        self.assertIn("failed", self.invoke("--backup", False))
+        marker = self.remote / ".clio-recovery-volume"
+        marker.write_text("clio-recovery-v1\n")
+        marker.chmod(0o600)
+        self.assertIn("age --decrypt failed", self.invoke("--backup", False))
         ssh.write_text(f"""#!/bin/sh
 export CLIO_DB_PATH="$FAKE_ATLAS_DB"
 exec "{sys.executable}" -c 'import runpy,sys,pathlib
@@ -220,7 +339,7 @@ runpy.run_path(sys.argv[1])["stream_backup"](sys.argv[-1], pathlib.Path(sys.stdi
         self.invoke("--backup", False, FAKE_ATLAS_DB=str(self.source))  # disagreement
         self.env["FAKE_ATLAS_DB"] = str(live)
         self.invoke("--backup", False, CLIO_REMOTE_DB_PATH=str(self.source))
-        self.assertFalse(self.remote.exists())
+        self.assertFalse(list(self.remote.glob("*.age")))
         stream = self.root / f"clio-stream-{os.getuid()}"
         stream.mkdir(mode=0o700)
         snapshot = stream / "snapshot.db"

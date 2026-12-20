@@ -32,7 +32,10 @@ pub const FEEDBACK_VERDICTS: &[&str] = &["useful", "wrong", "stale"];
 
 pub(crate) const EVENT_SUGGESTION: &str = "suggestion_preference";
 
+pub(crate) const EVENT_SUGGESTION_RATING: &str = "suggestion_rating";
+
 const KNOWN_EVENT_TYPES: &[&str] = &[
+    EVENT_SUGGESTION_RATING,
     EVENT_SUGGESTION,
     EVENT_ATTENTION_OPENED,
     EVENT_SURFACED,
@@ -56,6 +59,17 @@ pub fn record_feedback(
     session_id: Option<&str>,
     actor: Option<&str>,
 ) -> Result<()> {
+    record_feedback_with_receipt(conn, memory_id, verdict, session_id, actor, None)
+}
+
+pub(crate) fn record_feedback_with_receipt(
+    conn: &Connection,
+    memory_id: &str,
+    verdict: &str,
+    session_id: Option<&str>,
+    actor: Option<&str>,
+    receipt: Option<&str>,
+) -> Result<()> {
     if !FEEDBACK_VERDICTS.contains(&verdict) {
         return Err(ClioError::Validation(format!(
             "verdict must be one of {}",
@@ -64,6 +78,10 @@ pub fn record_feedback(
     }
     crate::db::with_savepoint(conn, "feedback", || {
         let memory = crate::repository::get_raw(conn, memory_id)?;
+        let mut metadata = serde_json::json!({ "memory_updated_at": memory.updated_at });
+        if let Some(receipt) = receipt {
+            metadata["delivery_id"] = receipt.into();
+        }
         let event = record_event(
             conn,
             &EventInput {
@@ -74,7 +92,7 @@ pub fn record_feedback(
                 session_id: session_id.map(String::from),
                 event_type: EVENT_FEEDBACK.into(),
                 reason: Some(verdict.into()),
-                metadata: serde_json::json!({ "memory_updated_at": memory.updated_at }),
+                metadata,
                 ..EventInput::default()
             },
         )?;

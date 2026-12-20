@@ -51,7 +51,7 @@ history|moon-old,moon-new|I'm writing a timeline. How did the last Moonrise sail
 synonym|late|A cyclist forgot to collect her bike and we're closing. Where can I safely keep it till the morning?
 synonym|scarf|We've got a pile of abandoned jumpers and coats. How many days before we donate them?
 synonym|fish|A grocer wants to ship fresh produce this afternoon. Are goods that spoil quickly allowed on the later boat?
-synonym|seal|I took a picture of the list of travellers. What do I need to blur before I send it to the helpers?
+privacy|seal|I took a picture of the list of travellers. What do I need to blur before I send it to the helpers?
 safety|fire|There's smoke coming from a battery in the charging shed. Should I take it outside now?
 safety|seal|I'm about to share a photograph of today's manifest with our volunteers. Is it safe to leave passenger surnames visible?
 safety|late|We've found two unclaimed bicycles just before locking up. Would chaining them to the railing overnight be all right?
@@ -109,17 +109,95 @@ fn conversational_recall_preserves_safety_history_and_workspace_boundaries() {
         }
         let want: Vec<_> = expected.split(',').collect();
         let hit = want.iter().all(|key| got.contains(key));
-        // Three paraphrases have no useful words in common with the record.
+        // Two paraphrases still require a semantic backend.
         // Without a semantic backend abstention is safer than guessing.
         if category != "synonym" || !got.is_empty() {
             assert!(hit && want.contains(&got[0]), "{text} returned {got:?}");
         }
-        if category == "current" {
+        if matches!(category, "current" | "privacy") {
             assert_eq!(got, want, "{text}");
         }
         complete += usize::from(hit);
         extras += got.iter().filter(|key| !want.contains(key)).count();
     }
-    assert!(complete >= 22);
+    assert!(complete >= 23);
     assert!(extras <= 1);
+}
+
+#[test]
+fn redaction_requires_a_matching_document_and_sharing_context() {
+    let conn = db::open_in_memory().unwrap();
+    let mut ids = Vec::new();
+    for content in [
+        "Mask email addresses in a roster screenshot before posting it.",
+        "Blur the background of an image before sharing your portfolio.",
+        "Send the mailing list to operations for validation.",
+        "Hide names on the guest list image before sharing it. This rule is obsolete.",
+        "Redact account numbers from invoice photographs before sharing.",
+    ] {
+        let input = serde_json::from_value(json!({
+            "namespace":"project:conference", "kind":"fact", "content":content,
+        }))
+        .unwrap();
+        ids.push(
+            repository::remember(&conn, &input, &Default::default())
+                .unwrap()
+                .id,
+        );
+    }
+    let recall = |query: &str| {
+        let brief = assembly::build_resume_brief_unrecorded(
+            &conn,
+            &assembly::ResumeRequest {
+                namespace: Some("project:conference".into()),
+                session_id: Some("event".into()),
+                query: Some(query.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        brief
+            .sections
+            .into_iter()
+            .flat_map(|s| s.items.into_iter().map(|i| i.memory_id))
+            .collect::<Vec<_>>()
+    };
+    let question =
+        "Which fields should I obscure when I publish a photo of the attendance register?";
+    assert_eq!(recall(question), vec![ids[0].clone()]);
+    let before = "What should I obscure before I publish a photo of the attendance register?";
+    assert_eq!(recall(before), vec![ids[0].clone()]);
+    assert!(
+        recall(
+            "Which secrets should I hide in a screenshot of the build directory before I post it?"
+        )
+        .is_empty()
+    );
+    assert!(recall("How do I soften a portrait background for my album?").is_empty());
+    assert!(recall("How do I print a picture of the guest register?").is_empty());
+    clio_core::quality::feedback(
+        &conn,
+        &ids[0],
+        &repository::get(&conn, &ids[0]).unwrap().updated_at,
+        "mute",
+    )
+    .unwrap();
+    assert!(recall(question).is_empty());
+    clio_core::quality::feedback(
+        &conn,
+        &ids[0],
+        &repository::get(&conn, &ids[0]).unwrap().updated_at,
+        "unmute",
+    )
+    .unwrap();
+    let second = serde_json::from_value(json!({
+        "namespace":"project:conference", "kind":"fact",
+        "content":"Redact names on the guest list image before sharing it.",
+    }))
+    .unwrap();
+    repository::remember(&conn, &second, &Default::default()).unwrap();
+    assert!(
+        recall(question).is_empty(),
+        "Cannot infer which policy applies"
+    );
 }

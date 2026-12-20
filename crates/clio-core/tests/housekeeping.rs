@@ -27,12 +27,19 @@ fn explicitly_private_evidence_is_withheld_from_duplicate_review() {
         )
         .unwrap();
     }
+    record(&db, "tag", "project:test", "Unannounced date");
+    db.execute_batch(
+        "UPDATE memories SET tags_text='PRivAtE' WHERE id='tag';
+         INSERT INTO memory_tags VALUES ('tag','PRivAtE','2020-01-01')",
+    )
+    .unwrap();
     let report = preview(&path, Cadence::Historical, None).unwrap();
-    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings.len(), 2);
     assert!(
-        report.findings[0]
-            .records
+        report
+            .findings
             .iter()
+            .flat_map(|finding| &finding.records)
             .all(|r| !r.provider_eligible && r.excerpt == "[withheld]")
     );
 }

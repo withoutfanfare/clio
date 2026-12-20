@@ -29,6 +29,11 @@ class CeilingTests(unittest.TestCase):
         self.assertTrue(judge("11", [rule]))
         self.assertTrue(judge("12", [rule]))
         self.assertEqual(judge("12", [rule, check]), [])
+        self.assertEqual(judge("12", [{**rule, "content": "Sort members by name in alphabetical order."}, check]), [])
+        self.assertTrue(judge("12", [{**rule, "content": "Sort members alphabetically in the CSV export."}, check]))
+        for text in ("Review the order of the members on my own.",
+                     "Check the release totals with the team once members are sorted alphabetically."):
+            self.assertTrue(judge("12", [rule, {**check, "content": text}]))
         self.assertEqual(judge("12", [rule, {**check, "content":
             "Check with the team that members are sorted alphabetically."}]), [])
         self.assertTrue(judge("12", [{**rule, "content":

@@ -31,7 +31,7 @@ export function memoryHealth(): Promise<HealthReport | null> {
   return invoke("cmd_memory_health");
 }
 
-export type Rating = "useful" | "wrong" | "stale";
+export type Rating = "useful" | "unhelpful" | "wrong" | "stale";
 export type Feedback = Rating | "mute" | "unmute";
 
 export interface QualityItem {
@@ -41,17 +41,13 @@ export interface QualityItem {
   reason: string;
   source: string | null;
   shown_at: string | null;
+  delivery_id?: string | null;
   updated_at: string;
   muted: boolean;
   verdict: Rating | null;
 }
 
-export interface QualityReport {
-  namespace: string | null;
-  generated_at: string;
-  days: number;
-  working_memory: boolean;
-  cap: number;
+interface QualityCounts {
   sessions: number;
   shown: number;
   repeats: number;
@@ -60,6 +56,22 @@ export interface QualityReport {
   useful: number;
   wrong: number;
   stale: number;
+}
+
+export interface QualityWeek extends QualityCounts {
+  start: string;
+  partial: boolean;
+  unhelpful: number;
+}
+
+export interface QualityReport extends QualityCounts {
+  namespace: string | null;
+  generated_at: string;
+  days: number;
+  working_memory: boolean;
+  cap: number;
+  unhelpful?: number;
+  weeks?: QualityWeek[];
   overdue: number;
   conflicts: number;
   duplicates: number;
@@ -71,5 +83,9 @@ export function memoryQuality(namespace: string | null): Promise<QualityReport> 
 }
 
 export function qualityFeedback(item: QualityItem, verdict: Feedback): Promise<boolean> {
-  return invoke("cmd_quality_feedback", { memoryId: item.id, updatedAt: item.updated_at, verdict });
+  const rating = verdict !== "mute" && verdict !== "unmute";
+  return invoke("cmd_quality_feedback", {
+    memoryId: item.id, updatedAt: item.updated_at, verdict,
+    ...(rating && item.delivery_id ? { deliveryId: item.delivery_id } : {}),
+  });
 }

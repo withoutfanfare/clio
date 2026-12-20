@@ -17,6 +17,13 @@ function report(namespace = null) {
   return { namespace, shown: 22, useful: 0, wrong: 0, stale: 0, measured: 0,
     recent: [{ ...item, namespace: namespace || item.namespace }] };
 }
+function weeks() {
+  return Array.from({ length: 9 }, (_, i) => ({
+    start: new Date(Date.UTC(2026, 10, 9 + i * 7)).toISOString().slice(0, 10),
+    partial: i === 8, sessions: 3, shown: 7, repeats: 1, measured: 0, estimated_tokens: 0,
+    useful: 0, unhelpful: 0, stale: 0, wrong: 0,
+  }));
+}
 async function mount(t, handler, namespace = null) {
   setActivePinia(createPinia());
   const store = useMemoryStore();
@@ -35,6 +42,8 @@ test('suggestions do not imply usefulness and opening a memory checks eligibilit
     return report(item.namespace);
   }, item.namespace);
   assert.equal(state.ratingCount.value, 0);
+  assert.deepEqual(state.visibleWeeks.value, [], 'older backends have no weekly history');
+  assert.equal(state.ratings.value.some(([key]) => key === 'unhelpful'), false);
   assert.equal(state.report.value.shown, 22);
   let opened;
   store.openDrawer = async (id, options) => { opened = { id, ...options }; return true; };
@@ -45,6 +54,131 @@ test('suggestions do not imply usefulness and opening a memory checks eligibilit
   assert.equal(opened.isCurrent(), true);
   await state.refresh();
   assert.equal(opened.isCurrent(), false);
+});
+
+test('Not helpful counts a rating without marking an accurate suggestion wrong or stale', async t => {
+  const data = { ...report(), weeks: weeks(), unhelpful: 0 };
+  data.recent[0].delivery_id = 'receipt-1';
+  const writes = [];
+  const { state } = await mount(t, (cmd, args) => {
+    if (cmd === 'cmd_memory_quality') return structuredClone(data);
+    writes.push(args);
+    data.unhelpful = 1;
+    data.weeks.at(-1).unhelpful = 1;
+    data.recent[0].verdict = args.verdict;
+    return true;
+  });
+  assert.ok(state.ratings.value.some(([key]) => key === 'unhelpful'));
+  assert.equal(state.hasUnrated.value, true);
+  await state.respond(state.report.value.recent[0], 'unhelpful');
+  assert.deepEqual(writes, [{ memoryId: item.id, updatedAt: item.updated_at, deliveryId: 'receipt-1', verdict: 'unhelpful' }]);
+  assert.equal(state.ratingCount.value, 1);
+  assert.equal(state.hasUnrated.value, false);
+  const current = state.visibleWeeks.value[0];
+  assert.equal(current.coverage, '1 / 7');
+  assert.equal(current.usefulRatio, '0 / 1');
+  assert.equal(current.unhelpfulCount, '1');
+  assert.equal(current.staleCount, '0');
+  assert.equal(current.wrongCount, '0');
+});
+
+test('ratings use the displayed receipt while mute preferences stay independent of delivery', async t => {
+  const writes = [];
+  const { state } = await mount(t, (cmd, args) => {
+    if (cmd === 'cmd_memory_quality') return {
+      ...report(), weeks: weeks(), recent: [{ ...item, delivery_id: `receipt-${writes.length}` }],
+    };
+    writes.push(args);
+    return true;
+  });
+  for (const verdict of ['useful', 'wrong', 'stale', 'mute', 'unmute']) {
+    await state.respond(state.report.value.recent[0], verdict);
+  }
+  assert.deepEqual(writes.map(w => w.deliveryId), ['receipt-0', 'receipt-1', 'receipt-2', undefined, undefined]);
+});
+
+test('muted memories without a delivery retain source ratings and unmute but cannot rate relevance', async t => {
+  const writes = [];
+  const { state } = await mount(t, (cmd, args) => {
+    if (cmd === 'cmd_memory_quality') return {
+      ...report(), weeks: weeks(), recent: [{ ...item, delivery_id: null, shown_at: null, muted: true }],
+    };
+    writes.push(args);
+    return true;
+  });
+  const muted = state.report.value.recent[0];
+  assert.deepEqual(state.ratingsFor(muted).map(([key]) => key), ['useful', 'wrong', 'stale']);
+  await state.respond(muted, 'unhelpful');
+  await state.respond(muted, 'wrong');
+  await state.respond(state.report.value.recent[0], 'unmute');
+  assert.deepEqual(writes.map(w => w.verdict), ['wrong', 'unmute']);
+  assert.ok(writes.every(write => !('deliveryId' in write)));
+});
+
+test('Rate suggestions focuses the existing review without a second request and ignores undelivered memories', async t => {
+  let reads = 0;
+  const { state } = await mount(t, () => {
+    reads++;
+    return { ...report(), weeks: weeks(), recent: [{ ...item, shown_at: reads === 1 ? item.shown_at : null }] };
+  });
+  const calls = [];
+  state.review.value = {
+    open: false,
+    querySelector(selector) {
+      assert.equal(selector, 'summary');
+      assert.equal(this.open, true);
+      return {
+        focus: options => calls.push(['focus', options]),
+        scrollIntoView: options => calls.push(['scroll', options]),
+      };
+    },
+  };
+  assert.equal(state.hasUnrated.value, true);
+  state.openReview();
+  assert.deepEqual(calls, [['focus', { preventScroll: true }], ['scroll', { block: 'start' }]]);
+  assert.equal(reads, 1);
+  await state.refresh();
+  assert.equal(state.hasUnrated.value, false);
+});
+
+test('weekly history separates partial weeks, coverage and measured volume without inferring usefulness', async t => {
+  const history = weeks();
+  Object.assign(history[7], { useful: 2, stale: 1, wrong: 1, measured: 3, estimated_tokens: 1345 });
+  Object.assign(history[6], { stale: 1 });
+  const { state } = await mount(t, () => ({ ...report(), useful: 99, weeks: history }));
+  const [current, last, previous] = state.visibleWeeks.value;
+  assert.equal(state.visibleWeeks.value.length, 3);
+  assert.deepEqual(state.visibleWeeks.value.map(w => w.label), ['In progress', 'Last full week', 'Week before']);
+  assert.equal(current.date, '4 Jan 2027');
+  assert.equal(current.usefulRatio, 'Unknown');
+  assert.equal(current.staleCount, '—');
+  assert.equal(current.wrongCount, '—');
+  assert.equal(current.coverage, '0 / 7');
+  assert.equal(current.tokens, 'Unknown');
+  assert.equal(last.usefulRatio, '2 / 4');
+  assert.equal(last.coverage, '4 / 7');
+  assert.equal(last.tokens, '1,345');
+  assert.equal(last.measured, 3);
+  assert.equal(last.perSession, '2.3');
+  assert.equal(previous.usefulRatio, '0 / 1');
+  assert.equal(previous.wrongCount, '0');
+  state.expanded.value = true;
+  assert.equal(state.visibleWeeks.value.length, 9);
+  assert.equal(state.visibleWeeks.value.at(-1).start, '2026-11-09');
+  assert.equal(history[0].start, '2026-11-09');
+});
+
+test('weekly rows follow the workspace and never divide by zero in a quiet project', async t => {
+  const { state } = await mount(t, (_, { namespace }) => ({
+    ...report(namespace),
+    weeks: namespace ? weeks().map(w => ({ ...w, shown: 0, sessions: 0, repeats: 0 })) : weeks(),
+  }));
+  state.expanded.value = true;
+  state.workspace.value = 'project:quiet';
+  await flush();
+  assert.equal(state.expanded.value, false);
+  assert.equal(state.weeks.value.some(w => w.shown), false);
+  assert.ok(state.weeks.value.every(w => w.perSession === 'Unknown' && w.usefulRatio === 'Unknown'));
 });
 
 test('quick changes of workspace ignore late and out-of-scope responses', async t => {
@@ -112,4 +246,18 @@ test('offline reads can be retried but an uncertain write is never resubmitted',
   await state.refresh();
   assert.equal(writes, 1);
   assert.equal(state.error.value, '');
+});
+
+test('opening a newly archived memory explains its absence and refreshes the report', async t => {
+  let reads = 0;
+  const { state } = await mount(t, cmd => {
+    if (cmd === 'cmd_get') return { ...item, archived_at: '2026-12-15T01:00:00Z' };
+    assert.equal(cmd, 'cmd_memory_quality');
+    reads++;
+    return { ...report(), recent: reads === 1 ? [item] : [] };
+  });
+  await state.viewMemory(item);
+  assert.match(state.message.value, /no longer be available/);
+  assert.equal(reads, 2);
+  assert.deepEqual(state.report.value.recent, []);
 });

@@ -456,3 +456,17 @@ test('a newer search or namespace cancels a stale retry', async t => {
   assert.deepEqual(store.items, []);
   assert.equal(store.loading, false);
 });
+
+test('saved pins load even when the recent list request fails', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['older']));
+  let gets = 0;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') { gets++; return row(args.memoryId); }
+    throw new Error('Recent list unavailable');
+  });
+  await store.loadRecent();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(store.error, /Recent list unavailable/);
+  assert.deepEqual(store.pinnedItems.map(item => item.id), ['older']);
+  assert.equal(gets, 1);
+});

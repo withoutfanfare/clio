@@ -82,6 +82,8 @@ fn preview_is_private_read_only_and_matches_the_live_projection() {
         r#"UPDATE memories SET kind='constraint' WHERE id='a054';
            UPDATE memories SET title='docker login -p dummy' WHERE id='a052';
            UPDATE memories SET metadata_json='{"private":true}',title='Private fixture' WHERE id='a053';
+           UPDATE memories SET title='Tagged fixture',tags_text='SeNsItIvE' WHERE id='a050';
+           INSERT INTO memory_tags VALUES ('a050','SeNsItIvE','2020-01-01');
            UPDATE memories SET content='Hidden raw content' WHERE id='a051';"#,
     ).unwrap();
     let version = || {
@@ -111,7 +113,12 @@ fn preview_is_private_read_only_and_matches_the_live_projection() {
         .collect();
     assert_eq!(offloaded, long_term(&db));
     let rendered = serde_json::to_string(&report).unwrap();
-    for private in ["dummy", "Private fixture", "Hidden raw content"] {
+    for private in [
+        "dummy",
+        "Private fixture",
+        "Tagged fixture",
+        "Hidden raw content",
+    ] {
         assert!(!rendered.contains(private));
     }
     let accesses: i64 = db

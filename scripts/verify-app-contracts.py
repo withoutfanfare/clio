@@ -287,7 +287,8 @@ def run(cli_binary, mcp_binary):
             check(cli("inbox", "list") == legacy, "CLI/MCP inbox lists must agree")
             passed_check("inbox legacy array and opt-in status envelope")
 
-            edited = mcp.tool("memory_inbox", action="edit", review_id=review_ids[0],
+            edited = mcp.tool("memory_inbox", action="edit_checked", review_id=review_ids[0],
+                              expected_revision=legacy[0]["proposal_revision"],
                               title="Reviewed suggestion", namespace=beta, importance=4)
             check(edited["status"] == "edited", "Edit must remain unresolved")
             pending = cli("inbox", "list")
@@ -299,7 +300,14 @@ def run(cli_binary, mcp_binary):
                   "Edited review remains included in attention depth")
             passed_check("edited suggestions stay unresolved and visible across adapters")
 
-            approved = mcp.tool("memory_inbox", action="approve", review_id=review_ids[0])
+            for action in ("edit_checked", "approve_checked"):
+                for extra in ({}, {"expected_revision": legacy[0]["proposal_revision"]}):
+                    attempt = mcp.request("tools/call", {"name": "memory_inbox", "arguments": {
+                        "action": action, "review_id": review_ids[0], **extra,
+                        **({"title": "Stale edit"} if action == "edit_checked" else {})}})
+                    check(attempt.get("isError"), f"{action} must reject stale or missing revisions")
+            approved = mcp.tool("memory_inbox", action="approve_checked", review_id=review_ids[0],
+                                expected_revision=edited["proposal_revision"])
             check(approved["title"] == "Reviewed suggestion" and approved["namespace"] == beta
                   and approved["importance"] == 4, "Approval must use edited suggestions")
             check(cli("show", approved["id"])["content"] == "Review content 0",
@@ -335,9 +343,17 @@ def run(cli_binary, mcp_binary):
             markdown = mcp.request("tools/call", {"name": "memory_inbox", "arguments": {
                 "action": "groups", "response_format": "markdown"}})
             text = markdown["content"][0]["text"]
-            check("**Suggested kind** fact" in text and "**Suggested tags**" in text,
-                  "Reviewers must see the classification even with a title")
             comparisons = groups[0]["items"]
+            importance = comparisons[0]["suggested_importance"]
+            check("**Suggested kind** fact" in text and "**Suggested tags**" in text
+                  and f"**Suggested importance** {importance}" in text,
+                  "Reviewers must see the classification and importance even with a title")
+            terminal = subprocess.run(
+                [str(cli_binary), "--local", "--db-path", str(db), "inbox", "groups"],
+                cwd=directory, env=env, capture_output=True, text=True, timeout=TIMEOUT, check=True,
+            )
+            check(f"Suggested kind fact · importance {importance} · tags" in terminal.stdout,
+                  "Terminal comparisons must show proposed importance")
             check(len(groups) == 1 and len(comparisons) == 2 and groups[0]["current"]["id"] == target,
                   "One group includes all its evidence before pagination")
             cursor = None
@@ -410,12 +426,20 @@ def run(cli_binary, mcp_binary):
             passed_check("CLI deferred delivery and retry count once in the desktop quality report")
 
             revision = report["recent"][0]["updated_at"]
-            for verdict, count in (("mute", 0), ("unmute", 1), ("wrong", 0), ("useful", 1)):
+            for verdict, count in (("mute", 0), ("unmute", 1), ("unhelpful", 1), ("wrong", 0), ("useful", 1)):
                 check(mcp.tool("memory_quality_feedback", memory_id=memory, updated_at=revision,
-                               verdict=verdict) is True, "Quality action must return a JSON boolean")
+                               verdict=verdict, delivery_id=report["recent"][0]["delivery_id"]) is True, "Quality action must return a JSON boolean")
                 check(automatic("next")["total_items"] == count and memory in ids(recall(namespace=scope)),
                       f"Quality action {verdict} affects automatic suggestions and preserves explicit recall")
-            check(quality()["recent"][0]["verdict"] == "useful", "Latest desktop verdict is visible")
+            updated = quality()
+            weeks = updated["weeks"]
+            check(len(weeks) == 9 and weeks[-1]["partial"] and not weeks[-2]["partial"]
+                  and sum(w["shown"] for w in weeks) == sum(w["useful"] for w in weeks) == 1
+                  and sum(w["wrong"] + w["unhelpful"] + w["stale"] for w in weeks) == 0
+                  and memory not in json.dumps(weeks) and updated["unhelpful"] == 1,
+                  "Weekly trend attributes a revised verdict once without exposing records")
+            passed_check("nine UTC delivery weeks with corrected ratings through MCP")
+            check(updated["recent"][0]["verdict"] == "useful", "Latest desktop verdict is visible")
             passed_check("desktop mute, unmute and revised feedback govern automatic CLI recall")
 
         check(mcp.process.poll() is not None, "MCP must stop before temporary data is removed")

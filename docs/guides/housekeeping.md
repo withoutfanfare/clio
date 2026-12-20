@@ -29,6 +29,30 @@ warnings can remain. **Don’t suggest automatically** mutes a memory across
 edits. **Unmute suggestions** reverses this. Deliberate search and reminders
 remain available.
 
+### Weekly recall
+
+Use **Rate suggestions** to review recent deliveries. Choose **Not helpful**
+when a memory was accurate but irrelevant. It counts towards usefulness
+without changing the memory's ranking or clearing an accuracy warning.
+If the same version arrives again while the panel is open, refresh before
+rating the new suggestion.
+
+Clio builds the table from existing delivery receipts and explicit ratings.
+It records no extra prompt text and needs no scheduled job or model call.
+**Show all 9 weeks** includes eight complete weeks and the current week.
+Weeks begin on Monday at midnight UTC. Ratings with a matching receipt
+count towards the week of delivery for up to 30 days. Without a receipt
+Clio can infer a match for up to seven days. Past figures can change.
+Only the latest matching verdict counts for each delivery.
+
+Compare **Useful / rated** alongside **Rated / shown** in the same workspace.
+For example, two useful ratings from two reviews tell us little about a
+week with 200 suggestions. Look for sustained improvements across completed
+weeks with similar coverage. Check repeats, suggestions per session and
+measured token usage alongside the ratings. A smaller brief can still miss
+important evidence. These figures cannot identify missed suggestions in
+silent sessions or prove that a particular release caused a change.
+
 ### Try a recall comparison
 
 The optional exercise uses nine fictional questions and saved excerpts
@@ -124,10 +148,12 @@ Local summaries use shorter existing summaries or source text and combine
 identical statements. Each statement cites its sources. Originals remain
 available under their existing IDs.
 
-Use `--if-due` to skip a cached digest less than seven days old, or one
-whose source selection, revisions and model are unchanged. Clio rechecks
+Use `--if-due` to reuse a digest when the selected sources and their
+revisions still match and the cached model meets the request. Changed
+sources can refresh locally straight away. Hosted generation still needs
+an available weekly slot. Clio rechecks
 the sources before publishing. A stale digest is hidden until refreshed.
-If needed, omit `--if-due` for a single project to regenerate immediately.
+Omit `--if-due` to regenerate a local digest for a single project.
 MCP clients can read a current digest with the
 [`long-term` context preset](../reference/mcp-contract.md#memory_context).
 
@@ -208,6 +234,13 @@ target/release/clio --db-path "$snapshot" --json housekeeping preview \
   --cadence historical --inventory "$work/inventory.json" \
   --review-namespace project:clio --review-limit 10 --terra > "$work/review.json"
 ```
+
+This first command stays local. Inspect both excerpts in every proposed
+pair in the private JSON report. If all are suitable for transmission,
+repeat the command with `--approve-review` followed by the exact digest
+in the report warning. Write the result to a different private file.
+The approval covers the selected pairs, provider, model and escalation
+choice. If these change, review a fresh local preview first.
 
 Supply one `--review-namespace project:slug` flag per approved project.
 This restricts hosted review. The local scan still covers all workspaces.

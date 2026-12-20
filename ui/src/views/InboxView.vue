@@ -274,7 +274,7 @@ async function load(cursor?: string, focusId?: string) {
   try {
     const result = await api.inboxGroups(cursor);
     if (current !== request) return;
-    const focus = recovery.value?.reviewId ?? focusId;
+    const focus = recovery.value?.reviewId ?? focusId ?? selectedId.value;
     if (!cursor && focus) {
       await includeFocused(result, focus);
       if (current !== request) return;
@@ -374,6 +374,7 @@ async function resolveItem(action: Decision) {
     return;
   }
   const id = selected.value.id;
+  const proposalRevision = selected.value.proposal_revision;
   const revision = (action === "separate" || action === "reject") && !selected.value.revision
     ? selected.value.proposal_revision : selected.value.revision;
   const group = selectedGroup.value;
@@ -396,7 +397,8 @@ async function resolveItem(action: Decision) {
       };
       store.pushToast(messages[action], "success");
     } else if (action === "approve") {
-      const memory = await api.inboxApprove(id);
+      if (!proposalRevision) throw new Error("Refresh the capture before approving it.");
+      const memory = await api.inboxApprove(id, proposalRevision);
       store.invalidateSearchCache();
       store.pushToast(`Approved into ${memory.namespace}`, "success");
     } else {

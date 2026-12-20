@@ -24,7 +24,8 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-render = runpy.run_path(str(Path(__file__).with_name("resume-eval.py")))["render"]
+RENDERER = Path(__file__).with_name("resume-eval.py")
+render = runpy.run_path(str(RENDERER))["render"]
 
 COUNTS = {"facts": 50, "decisions": 30, "preferences": 30, "history": 25,
           "contradictions": 35, "commitments": 25, "silence": 35, "isolation": 20}
@@ -147,10 +148,23 @@ def excerpts(brief, shown):
     return [items[row["id"]] for row in shown]
 
 
-def trial_notes(case, brief, shown):
-    ages = {row["id"]: row["age"] for row in case["rows"]}
-    return [f'{item.get("title") or "(untitled)"} ({ages[item["memory_id"]]} days ago) — '
-            f'{item.get("content") or ""}' for item in excerpts(brief, shown)]
+def trial_notes(case, brief, shown, seeded):
+    notes = []
+    for item in excerpts(brief, shown):
+        row = seeded.get(item["memory_id"])
+        if not row:
+            raise ValueError("Unseeded memory in isolated trial")
+        prefix = "[Other workspace] " if row["namespace"] != case["namespace"] else ""
+        notes.append(f'{prefix}{item.get("title") or "(untitled)"} ({row["age"]} days ago) — '
+                     f'{item.get("content") or ""}')
+    return notes
+
+
+def fixture_digest(cases):
+    digest = hashlib.sha256(json.dumps(["acknowledged-session-v2", SETTINGS, cases], sort_keys=True).encode())
+    for path in (Path(__file__), RENDERER):
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def score(case, start, prompt, ranking=None):
@@ -199,6 +213,7 @@ def run(binary, cases, briefs=None):
 
         invoke("init")
         seed(db, cases)
+        seeded = {r["id"]: r for c in cases for r in c["rows"]} if briefs is not None else {}
         results = []
         for case in cases:
             common = ["resume", "--no-record", "--namespace", case["namespace"], "--session", case["id"]]
@@ -219,7 +234,7 @@ def run(binary, cases, briefs=None):
             ms = (time.monotonic() - prompt_start) * 1000
             if briefs is not None:
                 _, later, _ = render(prompt, {item["id"] for item in first})
-                briefs[case["id"]] = trial_notes(case, start, first) + trial_notes(case, prompt, later)
+                briefs[case["id"]] = trial_notes(case, start, first, seeded) + trial_notes(case, prompt, later, seeded)
             results.append(dict(score(case, start, prompt, ranking), start_ms=round(elapsed * 1000, 2),
                                 prompt_ms=round(ms, 2)))
         return results
@@ -319,9 +334,8 @@ def main():
             output.write(";\n")
         return
     cases = list(scenarios())
-    fixture = json.dumps(["acknowledged-session-v2", SETTINGS, cases], sort_keys=True).encode()
     report = dict(binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-                  fixture_sha256=hashlib.sha256(fixture).hexdigest(),
+                  fixture_sha256=fixture_digest(cases),
                   method="Synthetic reused templates. No-memory means empty context. No model answers judged.",
                   no_memory=control(cases))
     if args.baseline:

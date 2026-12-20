@@ -315,3 +315,35 @@ fn unaffordable_first_choice_releases_its_slot_for_a_shorter_answer() {
     req.session_id = Some("a".into());
     assert_eq!(deferred(&db, &req).pending_delivery[0].memory_id, short);
 }
+
+#[test]
+fn warning_does_not_hide_a_due_reminder_on_confirmation() {
+    let db = db::open_in_memory().unwrap();
+    let id = reminder(&db);
+    events::record_feedback(&db, &id, "stale", None, Some("desktop")).unwrap();
+    let brief = deferred(&db, &request("quiet", Some("OK!")));
+    assert_eq!(brief.total_items, 1);
+    assert_eq!(brief.sections[0].items[0].memory_id, id);
+}
+
+#[test]
+fn waiting_can_use_an_unfunded_priority_slot() {
+    let db = db::open_in_memory().unwrap();
+    let id = put(&db, "task", "Wait", None);
+    attention::create_attention(
+        &db,
+        &attention::AttentionInput {
+            memory_id: id.clone(),
+            waiting_on: Some("Lee".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    put(&db, "constraint", &"Long".repeat(52), None);
+    let mut req = request("one", Some("routing"));
+    req.max_items = 1;
+    req.char_budget = Some(210);
+    let brief = deferred(&db, &req);
+    assert_eq!(brief.total_items, 1);
+    assert_eq!(brief.sections[0].items[0].memory_id, id);
+}

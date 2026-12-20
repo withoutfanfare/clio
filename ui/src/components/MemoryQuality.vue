@@ -18,7 +18,13 @@ const error = ref("");
 let request = 0;
 
 const fmt = (n: number) => n.toLocaleString("en-GB");
-const ratings = { useful: "Useful", wrong: "Wrong", stale: "Stale" } as const;
+const supportsUnhelpful = computed(() => !!report.value?.weeks?.length);
+const ratings = computed(() => ([
+  ["useful", "Useful"], ["unhelpful", "Not helpful"], ["wrong", "Wrong"], ["stale", "Stale"],
+] as const).filter(([key]) => key !== "unhelpful" || supportsUnhelpful.value));
+function ratingsFor(item: QualityItem) {
+  return ratings.value.filter(([key]) => key !== "unhelpful" || item.delivery_id);
+}
 const reasons: Record<string, string> = {
   "Relevant knowledge": "Matched the task by wording or meaning",
   "Recent decisions": "A recent decision in this workspace",
@@ -31,8 +37,40 @@ const reasons: Record<string, string> = {
 };
 const ratingCount = computed(() => {
   const data = report.value;
-  return data ? data.useful + data.wrong + data.stale : 0;
+  return data ? data.useful + (data.unhelpful ?? 0) + data.wrong + data.stale : 0;
 });
+const expanded = ref(false);
+const weekStart = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" });
+const weeks = computed(() => {
+  let complete = 0;
+  return (report.value?.weeks ?? []).slice(-9).reverse().map(week => {
+    const rated = week.useful + week.unhelpful + week.stale + week.wrong;
+    if (!week.partial) complete++;
+    return {
+      ...week,
+      date: weekStart.format(new Date(week.start)),
+      label: week.partial ? "In progress" : complete === 1 ? "Last full week" : complete === 2 ? "Week before" : "",
+      usefulRatio: rated ? `${fmt(week.useful)} / ${fmt(rated)}` : "Unknown",
+      coverage: `${fmt(rated)} / ${fmt(week.shown)}`,
+      unhelpfulCount: rated ? fmt(week.unhelpful) : "—",
+      staleCount: rated ? fmt(week.stale) : "—",
+      wrongCount: rated ? fmt(week.wrong) : "—",
+      perSession: week.sessions ? (week.shown / week.sessions).toLocaleString("en-GB", { maximumFractionDigits: 1 }) : "Unknown",
+      tokens: week.measured ? fmt(week.estimated_tokens) : "Unknown",
+    };
+  });
+});
+const visibleWeeks = computed(() => expanded.value ? weeks.value : weeks.value.slice(0, 3));
+const review = ref<HTMLDetailsElement | null>(null);
+const hasUnrated = computed(() => report.value?.recent.some(item => item.shown_at && !item.verdict));
+
+function openReview() {
+  if (!review.value) return;
+  review.value.open = true;
+  const summary = review.value.querySelector("summary");
+  summary?.focus({ preventScroll: true });
+  summary?.scrollIntoView({ block: "start" });
+}
 
 async function refresh() {
   const current = ++request;
@@ -57,17 +95,24 @@ async function refresh() {
   }
 }
 
-function viewMemory(item: QualityItem) {
+async function viewMemory(item: QualityItem) {
   const current = request;
-  return store.openDrawer(item.id, {
+  let unavailable = false;
+  const opened = await store.openDrawer(item.id, {
     eligibleOnly: true,
     namespace: item.namespace,
     isCurrent: () => current === request,
+    onUnavailable: () => { unavailable = true; },
   });
+  if (!opened && unavailable && current === request && !saving.value) {
+    message.value = "Could not open this memory. It may no longer be available here.";
+    await refresh();
+  }
 }
 
 async function respond(item: QualityItem, verdict: Feedback) {
   if (saving.value || loading.value || !report.value?.recent.includes(item)) return;
+  if (verdict === "unhelpful" && (!supportsUnhelpful.value || !item.delivery_id)) return;
   const current = request;
   saving.value = true;
   message.value = "";
@@ -90,7 +135,7 @@ async function respond(item: QualityItem, verdict: Feedback) {
 }
 
 onMounted(refresh);
-watch(workspace, () => { message.value = ""; void refresh(); });
+watch(workspace, () => { message.value = ""; expanded.value = false; void refresh(); });
 onUnmounted(() => { request++; });
 </script>
 
@@ -127,11 +172,69 @@ onUnmounted(() => { request++; });
       <div class="ratings">
         <strong>Explicit ratings</strong>
         <template v-if="ratingCount">
-          <span v-for="(label, key) in ratings" :key="key">{{ label }} <b>{{ fmt(report[key]) }}</b></span>
+          <span v-for="[key, label] in ratings" :key="key">{{ label }} <b>{{ fmt(report[key] ?? 0) }}</b></span>
         </template>
         <span v-else>No ratings yet. Usefulness is unknown.</span>
       </div>
       <p class="note">Ratings count feedback from people and agents, including revised ratings. Repeats count further showings of the same version.</p>
+      <section class="weekly" aria-label="Weekly recall">
+        <header>
+          <h3>Weekly recall</h3>
+          <SButton v-if="hasUnrated" size="sm" variant="secondary" aria-controls="quality-review" @click="openReview">
+            Rate suggestions
+          </SButton>
+          <SButton v-if="weeks.length > 3 && weeks.some(w => w.shown)" size="sm" variant="ghost"
+            :aria-expanded="expanded" aria-controls="quality-weeks" @click="expanded = !expanded">
+            {{ expanded ? "Show latest 3 weeks" : `Show all ${weeks.length} weeks` }}
+          </SButton>
+        </header>
+        <p v-if="!weeks.length" class="note">Weekly history is unavailable on this backend.</p>
+        <p v-else-if="!weeks.some(w => w.shown)" class="note">
+          No suggestions have been acknowledged since {{ weeks[weeks.length - 1].date }}. Usefulness is unknown.
+        </p>
+        <template v-else>
+          <div class="week-table" tabindex="0" role="region" aria-label="Recall by delivery week">
+            <table id="quality-weeks" aria-label="Weekly suggestions and feedback">
+              <thead><tr>
+                <th scope="col">Week of (UTC)</th>
+                <th scope="col">Useful / rated</th>
+                <th scope="col">Rated / shown</th>
+                <th scope="col">Not helpful</th>
+                <th scope="col">Stale</th>
+                <th scope="col">Wrong</th>
+                <th scope="col">Repeats</th>
+                <th scope="col">Shown / session</th>
+                <th scope="col">Est. tokens</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="week in visibleWeeks" :key="week.start">
+                  <th scope="row">
+                    <time :datetime="week.start">{{ week.date }}</time>
+                    <span v-if="week.label">{{ week.label }}</span>
+                  </th>
+                  <td v-if="!week.shown" colspan="8">No suggestions acknowledged</td>
+                  <template v-else>
+                    <td>{{ week.usefulRatio }}</td>
+                    <td>{{ week.coverage }}</td>
+                    <td>{{ week.unhelpfulCount }}</td>
+                    <td>{{ week.staleCount }}</td>
+                    <td>{{ week.wrongCount }}</td>
+                    <td>{{ fmt(week.repeats) }}</td>
+                    <td>{{ week.perSession }}<span>{{ fmt(week.sessions) }} {{ week.sessions === 1 ? "session" : "sessions" }}</span></td>
+                    <td>{{ week.tokens }}<span>{{ fmt(week.measured) }} of {{ fmt(week.shown) }} measured</span></td>
+                  </template>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="note">A dash means no ratings. Usefulness is unknown for unrated suggestions. Ratings tied to a delivery count for up to 30 days. Other matching feedback counts for seven days. Recent weeks can still change.</p>
+          <details class="note">
+            <summary>How weekly figures work</summary>
+            <p>Weeks start on Monday at midnight UTC. Each acknowledged suggestion counts once in the week it was shown. We use the latest qualifying rating from the app or the receiving agent for that version.</p>
+            <p>Repeats count further showings of the same version within a week. Per-session figures include only sessions with suggestions. Token estimates cover measured suggestions only.</p>
+          </details>
+        </template>
+      </section>
       <div class="snapshot">
         <strong>Current checks</strong>
         <span>Overdue follow-ups <b>{{ fmt(report.overdue) }}</b></span>
@@ -141,11 +244,13 @@ onUnmounted(() => { request++; });
       <p class="note">{{ report.working_memory
         ? `Each project keeps up to ${report.cap} ordinary memories in routine recall, plus protected items. Search still reaches long-term storage.`
         : "The project working memory cap is off." }}</p>
-      <details v-if="report.recent.length">
+      <details v-if="report.recent.length" id="quality-review" ref="review">
         <summary>Review recent and muted suggestions ({{ report.recent.length }})</summary>
-        <p class="note">Open a memory to check its source. Ratings apply to this version. Wrong or stale ratings keep it out of automatic task matches. Muting lasts across edits until you undo it. Search and explicit reminders stay available.</p>
+        <p class="note">Open a memory to check its source. Ratings apply to this version.
+          <template v-if="supportsUnhelpful && report.recent.some(item => item.delivery_id)">Choose “Not helpful” for accurate information that didn’t help with this task. It leaves existing warnings in place.</template>
+          Wrong or stale ratings keep it out of automatic task matches. Muting lasts across edits until you undo it. Search and explicit reminders stay available.</p>
         <article v-for="item in report.recent" :key="item.id">
-          <button type="button" class="title" @click="viewMemory(item)">{{ item.title || "Untitled memory" }}</button>
+          <button type="button" class="title" :disabled="loading || saving" @click="viewMemory(item)">{{ item.title || "Untitled memory" }}</button>
           <span v-if="item.muted" class="note"> · Muted</span>
           <p class="note">
             {{ item.namespace }} · {{ item.source || "Unknown source" }} ·
@@ -157,7 +262,7 @@ onUnmounted(() => { request++; });
           </p>
           <p v-if="item.reason">{{ reasons[item.reason] ?? item.reason }}</p>
           <div class="actions" role="group" :aria-label="`Feedback for ${item.title || item.id}`">
-            <button v-for="(label, key) in ratings" :key="key" type="button"
+            <button v-for="[key, label] in ratingsFor(item)" :key="key" type="button"
               :aria-pressed="item.verdict === key" :disabled="loading || saving || item.verdict === key"
               @click="respond(item, key)">{{ label }}</button>
             <SButton variant="secondary" size="sm" :disabled="loading || saving" @click="respond(item, item.muted ? 'unmute' : 'mute')">
@@ -195,6 +300,18 @@ header > :nth-child(2) { max-width: min(100%, 280px); min-width: 0; }
 dd, b { font-variant-numeric: tabular-nums; font-weight: 600; }
 dd { font-size: 22px; }
 .snapshot, details { margin-top: var(--space-4); }
+.weekly { margin-top: var(--space-4); }
+.weekly h3 { font-weight: 600; }
+.weekly details, .weekly details p { margin-top: var(--space-1); }
+.week-table { overflow-x: auto; margin-top: var(--space-2); }
+.week-table:focus-visible { outline: 2px solid var(--color-accent); }
+table { width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: var(--space-2); border-bottom: 1px solid var(--glass-border); }
+th:first-child, td[colspan] { text-align: left; padding-left: 0; }
+th:last-child, td:last-child { padding-right: 0; }
+th { font-weight: 600; overflow-wrap: normal; }
+tbody { white-space: nowrap; }
+tbody span { display: block; color: var(--color-text-secondary); font-weight: 400; }
 summary, button { cursor: pointer; }
 summary, .title { font-weight: 600; }
 article { border-top: 1px solid var(--glass-border); margin-top: var(--space-3); padding-block: var(--space-3); }

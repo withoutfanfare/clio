@@ -15,6 +15,54 @@ fn any(tokens: &HashSet<String>, options: &[&str]) -> bool {
     options.iter().any(|t| tokens.contains(*t))
 }
 
+// Treat alternate wording as supporting evidence only when the action,
+// medium, document and intended disclosure all agree. A photograph alone
+// says nothing about the rule for sharing a list of people.
+const REDACTION: &[&str] = &["blur", "obscure", "mask", "redact", "hide", "pixelate"];
+const IMAGES: &[&str] = &[
+    "photo",
+    "photograph",
+    "image",
+    "picture",
+    "screenshot",
+    "scan",
+];
+const SHARING: &[&str] = &[
+    "send", "share", "sharing", "post", "posting", "publish", "forward", "upload",
+];
+fn register_redaction(tokens: &HashSet<String>) -> bool {
+    any(tokens, REDACTION)
+        && any(tokens, IMAGES)
+        && any(tokens, SHARING)
+        && any(
+            tokens,
+            &["manifest", "register", "roster", "directory", "list"],
+        )
+        && any(
+            tokens,
+            &[
+                "passenger",
+                "passengers",
+                "travellers",
+                "travelers",
+                "attendees",
+                "attendance",
+                "guests",
+                "members",
+                "participants",
+                "names",
+                "surnames",
+                "contacts",
+                "customers",
+                "personal",
+                "staff",
+                "employees",
+                "email",
+                "people",
+            ],
+        )
+}
+
 pub(crate) fn confirmation(text: &str) -> bool {
     let text = text
         .trim_matches(|c: char| !c.is_alphanumeric())
@@ -106,12 +154,14 @@ impl Task {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Intent {
     terms: HashSet<String>,
     task: Task,
     pub(crate) current: bool,
     pub(crate) comparing: bool,
     safety: bool,
+    redaction_retry: bool,
     runtime: bool,
     now: OffsetDateTime,
 }
@@ -163,8 +213,7 @@ impl Intent {
                     "was",
                     "were",
                 ],
-            ) || (dated && any(&tokens, &["back", "did", "between"]))
-                || query.to_lowercase().contains(" before "));
+            ) || (dated && any(&tokens, &["back", "did", "between", "before"])));
         let runtime = !history
             && any(&tokens, RUNTIME)
             && any(
@@ -219,6 +268,7 @@ impl Intent {
             terms,
             comparing,
             safety,
+            redaction_retry: false,
             task,
             current,
             runtime,
@@ -234,6 +284,21 @@ impl Intent {
         }
     }
 
+    /// A narrow keyword retry for a paraphrase below the semantic threshold.
+    /// Do not relax that threshold for the rest of the workspace.
+    pub(crate) fn redaction_query(&self) -> Option<(String, Self)> {
+        if self.runtime || !register_redaction(&self.terms) {
+            return None;
+        }
+        Some((
+            REDACTION.join(" "),
+            Self {
+                redaction_retry: true,
+                ..self.clone()
+            },
+        ))
+    }
+
     pub(crate) fn retired(&self, m: &Memory) -> bool {
         if matches!(self.task, Task::History)
             || !matches!(
@@ -245,7 +310,10 @@ impl Intent {
         }
         // Explicit retirement language can be the only evidence on legacy
         // records. It does not create a link or modify either record.
-        let body = m.content.trim_end_matches(['.', ' ', '\n']).to_lowercase();
+        let body = m
+            .content
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '?'))
+            .to_lowercase();
         let last = body
             .rsplit(['.', '!', '?', '\n'])
             .next()
@@ -276,22 +344,18 @@ impl Intent {
                     && m.knowledge_state.warning().is_none()
                     && (!matches!(m.kind.as_str(), "fact" | "note")
                         || age < time::Duration::days(90))
-                    && !(self.runtime && runtime_claim(m) && age >= time::Duration::hours(72))
+                    && !((m.metadata.get("evidence").and_then(|v| v.as_str()) == Some("runtime")
+                        || (self.runtime && runtime_claim(m)))
+                        && age >= time::Duration::hours(72))
             });
-            // Resolve revisions within a declared fact before comparing topics.
-            found.sort_by_cached_key(|(m, _)| std::cmp::Reverse((authority(m).0, observed_at(m))));
-            let mut seen = HashSet::new();
-            found.retain(|(m, _)| {
-                let Some(key) = m
-                    .metadata
-                    .get("fact_key")
-                    .and_then(|k| k.as_str())
-                    .filter(|k| !k.trim().is_empty())
-                else {
-                    return true;
-                };
-                seen.insert(key.to_owned())
-            });
+        }
+        if self.redaction_retry {
+            found.retain(|(m, _)| register_redaction(&words(&m.content)));
+            // A broad paraphrase cannot distinguish competing policies.
+            if found.len() > 1 {
+                found.clear();
+            }
+            return;
         }
         let subject: HashSet<_> = self
             .terms
@@ -328,6 +392,34 @@ impl Intent {
                 self.terms.intersection(&text).count()
             };
             scores.insert(m.id.clone(), coverage);
+        }
+        if self.current {
+            // A revision can omit the subject named in earlier evidence.
+            // Transfer only the matching score within a declared fact, never
+            // the old content or its authority.
+            found.sort_by_cached_key(|(m, _)| std::cmp::Reverse((authority(m).0, observed_at(m))));
+            let mut winners = std::collections::HashMap::new();
+            found.retain(|(m, _)| {
+                let Some(key) = m
+                    .metadata
+                    .get("fact_key")
+                    .and_then(|k| k.as_str())
+                    .filter(|k| !k.trim().is_empty())
+                else {
+                    return true;
+                };
+                let winner = winners
+                    .entry(key.to_owned())
+                    .or_insert_with(|| m.id.clone());
+                if *winner == m.id {
+                    return true;
+                }
+                if supported.contains(&m.id) {
+                    supported.insert(winner.clone());
+                }
+                scores.insert(winner.clone(), scores[winner].max(scores[&m.id]));
+                false
+            });
         }
         let best = scores.values().copied().max().unwrap_or_default();
         let threshold = self.terms.len().clamp(1, 3);
@@ -370,6 +462,9 @@ impl Intent {
     }
 
     pub(crate) fn explanation(&self, m: &Memory) -> Option<String> {
+        if self.redaction_retry {
+            return Some("matches a rule for sharing an image of a list of people".into());
+        }
         if !self.current {
             if matches!(self.task, Task::History) {
                 return Some("matches a historical question, check the date".into());

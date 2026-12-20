@@ -70,6 +70,7 @@ def aliases(path):
 
 def local(home):
     projects = set()
+    visited = set()
     complete = True
 
     def unreadable(_):
@@ -82,13 +83,36 @@ def local(home):
             if name in ("Development/Code", "Herd"):
                 complete = False
             continue
-        for path, dirs, files in os.walk(root, onerror=unreadable):
+        for path, dirs, files in os.walk(root, onerror=unreadable, followlinks=True):
             path = Path(path)
+            try:
+                info = path.stat()
+                identity = (info.st_dev, info.st_ino)
+            except OSError:
+                complete = False
+                dirs.clear()
+                continue
             markers = set(dirs + files)
-            if ".git" in markers or markers.intersection({".clio-namespace", "Cargo.toml", "package.json"}):
+            checkout = markers.intersection({".git", ".clio-namespace", "Cargo.toml", "package.json"})
+            if checkout:
                 try:
                     projects.update(slug(alias) for alias in aliases(path))
+                    projects.add(slug(path.resolve(strict=True).name))
                 except (OSError, ValueError, subprocess.SubprocessError):
+                    complete = False
+            if identity in visited:
+                dirs.clear()
+                continue
+            # A link to a folder outside the inventory may reach the whole
+            # home directory. Only descend into linked checkouts.
+            if path != root and path.is_symlink() and not checkout:
+                complete = False
+                dirs.clear()
+                continue
+            visited.add(identity)
+            for name in files:
+                candidate = path / name
+                if candidate.is_symlink() and not candidate.exists():
                     complete = False
             # A checkout can contain independent repositories and linked worktrees.
             dirs[:] = [d for d in dirs if d not in SKIP and (d == ".worktrees" or not d.startswith("."))]

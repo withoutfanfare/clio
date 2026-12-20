@@ -103,14 +103,20 @@ case "${1:-}" in
     CLIO_STATE_FILE="$state_dir/${1#--}-state"
     if [[ $# -eq 2 ]]; then
       # A successful older drill must not clear a failed latest-generation drill.
-      if [[ ! "$2" =~ ^clio-v1-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{64}\.db\.age$ ]]; then
+      if [[ ! "$2" =~ ^clio-v1-[0-9]{8}T[0-9]{6}(\.[0-9]{6})?Z-[a-f0-9]{64}\.db\.age$ ]]; then
         echo "invalid recovery generation" >&2
         exit 2
       fi
       CLIO_STATE_FILE="$state_dir/selected-drill-$2-state"
-      subject="selected recovery drill ${2:8:16} (${2:25:8})"
+      generation="${2#clio-v1-}"
+      checksum="${generation#*-}"
+      subject="selected recovery drill ${generation%%-*} (${checksum:0:8})"
     fi
     mkdir -p "$state_dir" || problems+=("cannot create recovery alert directory")
+    # Keep the lock on the shell's open descriptor through sampling,
+    # notification and state publication. macOS has no flock command.
+    exec 9>>"$CLIO_STATE_FILE.lock" || exit 1
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || exit 1
     export CLIO_DB_PATH CLIO_SPOOL
     if [[ "$1" == "--check-spool" ]]; then
       if ! faults="$(python3 "$(dirname "$0")/clio-recovery.py" "$1")"; then

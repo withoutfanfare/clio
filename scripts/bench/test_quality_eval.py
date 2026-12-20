@@ -57,8 +57,17 @@ class QualityTest(unittest.TestCase):
         row = quality.score(case, brief(answer), {}, short)
         self.assertTrue(row["hit"])
         self.assertFalse(row["top_hit"])
-        notes = quality.trial_notes(case, short, [{"id": answer["id"]}])
+        notes = quality.trial_notes(case, short, [{"id": answer["id"]}], {answer["id"]: answer})
         self.assertEqual(notes, [f'(untitled) ({answer["age"]} days ago) — partial'])
+
+    def test_trial_marks_other_workspaces_and_renderer_changes_invalidate_baselines(self):
+        case = self.cases[0]
+        foreign = self.cases[1]["rows"][0]
+        notes = quality.trial_notes(case, brief(foreign), [{"id": foreign["id"]}], {foreign["id"]: foreign})
+        self.assertTrue(notes[0].startswith("[Other workspace]"))
+        fingerprint = quality.fixture_digest([case])
+        with patch.object(quality, "RENDERER", Path(__file__)):
+            self.assertNotEqual(quality.fixture_digest([case]), fingerprint)
 
     def test_acknowledge_startup_before_scoring_the_session(self):
         case = self.cases[0]

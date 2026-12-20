@@ -2,6 +2,7 @@
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 const now = () => new Date().toISOString();
 const qualityFeedback = [];
+const deliveryId = memory => `fixture-receipt-${memory.id}`;
 const muted = new Set();
 const memories = Array.from({ length: 125 }, (_, i) => ({ id: `018f675c-379a-70cd-813d-${String(i + 1).padStart(12, '0')}`, namespace: i < 120 ? 'project:demo' : 'project:other', kind: ['fact', 'task', 'constraint', 'note', 'custom-kind'][i % 5], title: `Synthetic memory ${String(i + 1).padStart(3, '0')}`, summary: 'Disposable browser evidence.', content: `Synthetic evidence ${i + 1}. Safe to edit.`, tags: ['demo'], importance: 3, confidence: null, metadata: {}, source: 'fixture', source_ref: null, valid_from: null, valid_until: null, archived_at: i >= 115 && i < 120 ? now() : null, created_at: '2025-08-12T12:00:00Z', updated_at: '2026-09-01T12:00:00Z', rank: null, linked_from: null }));
 let inbox = [{ id: '018f675c-379a-70cd-813d-000000000900', content: 'Review this synthetic capture.', suggested_namespace: 'project:demo', suggested_kind: 'fact', suggested_title: 'Synthetic capture awaiting approval', suggested_tags: ['demo'], suggested_importance: 3, suggested_confidence: 0.5, suggested_summary: null, source_route: 'fixture', source_ref: null, metadata: {}, status: 'pending', created_at: now(), reviewed_at: null }];
@@ -58,6 +59,7 @@ mockIPC(async (command, a = {}) => {
             if (a.updatedAt !== m.updated_at) throw Error('Changed');
             if (a.verdict === 'mute') muted.add(m.id);
             else if (a.verdict === 'unmute') muted.delete(m.id);
+            else if (a.deliveryId !== deliveryId(m)) throw Error('Unexpected delivery');
             else qualityFeedback.push({ id: m.id, verdict: a.verdict });
             return true;
         }
@@ -67,14 +69,34 @@ mockIPC(async (command, a = {}) => {
                 .map(m => ({
                     id: m.id, title: m.title, namespace: m.namespace, source: m.source,
                     reason: m.kind === 'task' ? 'reminder_due' : 'Relevant knowledge',
-                    updated_at: m.updated_at, shown_at: now(), muted: muted.has(m.id),
+                    updated_at: m.updated_at, shown_at: now(), delivery_id: deliveryId(m), muted: muted.has(m.id),
                     verdict: qualityFeedback.findLast(row => row.id === m.id)?.verdict ?? null,
                 }));
             const count = v => qualityFeedback.filter(row => row.verdict === v && recent.some(m => m.id === row.id)).length;
+            const monday = new Date();
+            monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+            const weeks = Array.from({ length: 9 }, (_, i) => ({
+                start: new Date(monday.getTime() - (8 - i) * 7 * 86400000).toISOString().slice(0, 10),
+                partial: i === 8, sessions: 0, shown: 0, repeats: 0, measured: 0, estimated_tokens: 0,
+                useful: 0, unhelpful: 0, stale: 0, wrong: 0,
+            }));
+            if (!a.namespace || a.namespace === 'project:demo') {
+                Object.assign(weeks[6], { sessions: 4, shown: 10, repeats: 2, useful: 2, wrong: 1 });
+                Object.assign(weeks[7], { sessions: 5, shown: 14, repeats: 1, useful: 3, stale: 1, measured: 10, estimated_tokens: 1260 });
+            }
+            const rated = verdict => recent.filter(item => item.verdict === verdict).length;
+            Object.assign(weeks[8], {
+                sessions: Math.min(2, recent.length), shown: recent.length, measured: recent.length, estimated_tokens: recent.length * 170,
+                useful: rated('useful'), unhelpful: rated('unhelpful'), stale: rated('stale'), wrong: rated('wrong'),
+            });
+            const total = key => weeks.slice(6).reduce((sum, row) => sum + row[key], 0);
             return {
                 namespace: a.namespace, generated_at: now(), days: 30, cap: 50, working_memory: true,
-                sessions: 2, shown: recent.length + 1, repeats: 1, measured: recent.length, estimated_tokens: 934,
-                useful: count('useful'), wrong: count('wrong'), stale: count('stale'),
+                sessions: total('sessions'), shown: total('shown'), repeats: total('repeats'), measured: total('measured'),
+                estimated_tokens: total('estimated_tokens'), weeks,
+                useful: count('useful') + weeks[6].useful + weeks[7].useful,
+                unhelpful: count('unhelpful'),
+                wrong: count('wrong') + weeks[6].wrong, stale: count('stale') + weeks[7].stale,
                 overdue: 1, duplicates: 0, conflicts: 2, recent,
             };
         }
@@ -109,6 +131,8 @@ mockIPC(async (command, a = {}) => {
             const i = inbox.find(i => i.id === a.reviewId);
             if (!i)
                 throw Error('Already reviewed');
+            if ((i.proposal_revision ?? 'initial') !== a.expectedRevision)
+                throw Error('The capture changed. Refresh before approving it.');
             inbox = inbox.filter(i => i.id !== a.reviewId);
             const m = { ...memories[0], id: crypto.randomUUID(), title: i.suggested_title, content: i.content, namespace: i.suggested_namespace };
             memories.push(m);

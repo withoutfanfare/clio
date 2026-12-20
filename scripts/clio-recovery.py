@@ -3,11 +3,13 @@
 import configparser
 import errno
 import fcntl
+from functools import lru_cache
 import hashlib
 import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -16,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -25,7 +27,7 @@ from urllib.parse import urlsplit
 STAMP = "%Y%m%dT%H%M%SZ"
 # Direct backends only. Their actual endpoint is checked separately.
 OFF_HOST = {"s3", "b2", "sftp", "azureblob", "drive", "dropbox", "onedrive", "webdav"}
-SNAPSHOT = re.compile(r"clio-v1-(\d{8}T\d{6}Z)-([a-f0-9]{64})\.db\.age")
+SNAPSHOT = re.compile(r"clio-v1-(\d{8}T\d{6}(?:\.\d{6})?Z)-([a-f0-9]{64})\.db\.age")
 
 
 def require(condition, message):
@@ -33,9 +35,42 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+def created_at(name):
+    stamp = SNAPSHOT.fullmatch(name)[1]
+    fmt = "%Y%m%dT%H%M%S.%fZ" if "." in stamp else STAMP
+    return datetime.strptime(stamp, fmt).replace(tzinfo=timezone.utc)
+
+
+@lru_cache(maxsize=1)
+def initial_destination(folder):
+    # One recovery operation per process. Detect a change between commands too.
+    return destination_id(folder)
+
+
+def destination_id(folder):
+    # A missing mount can expose a writable directory on the parent device.
+    require(folder.is_absolute() and folder.is_dir() and not folder.is_symlink(),
+            "Expected the mounted recovery folder")
+    directory = folder.stat()
+    marker = folder / ".clio-recovery-volume"
+    fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077 and info.st_dev == directory.st_dev
+                and stream.read(32) == b"clio-recovery-v1\n", "Invalid recovery volume marker")
+    return directory.st_dev, directory.st_ino, info.st_ino
+
+
 def run(*command):
     # Neither provider errors nor the configured destination belong in alerts.
+    folder = None
+    if command[0] == "rclone" and os.getenv("CLIO_PULL_ATLAS") == "1":
+        folder = Path(os.environ["CLIO_BACKUP_REMOTE"].split(":", 1)[1])
+        require(initial_destination(folder) == destination_id(folder), "Recovery destination changed")
     result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL, timeout=1800)
+    if folder is not None:
+        require(initial_destination(folder) == destination_id(folder), "Recovery destination changed")
     require(result.returncode == 0, f"{command[0]} {command[1]} failed")
     return result.stdout
 
@@ -85,9 +120,14 @@ def validate_store(db):
         db.execute(query + " LIMIT 1").fetchone()
 
 
+class DamagedCopy(SystemExit):
+    """Readback completed successfully but returned different bytes."""
+
+
 def download(remote, name, target):
     run("rclone", "copyto", "--immutable", remote + name, target)
-    require(digest(target) == SNAPSHOT.fullmatch(name)[2], "Encrypted copy differs from upload")
+    if digest(target) != SNAPSHOT.fullmatch(name)[2]:
+        raise DamagedCopy("Encrypted copy differs from upload")
 
 
 def online_copy(live, destination):
@@ -100,7 +140,7 @@ def online_copy(live, destination):
         source.backup(destination, pages=256, progress=progress)
 
 
-def pull_snapshot(recipient, output):
+def atlas_route():
     """Pin the SSH stream to the database used by this Mac's shared route."""
     local = os.getenv("CLIO_DB_PATH") or Path.home() / "Library/Application Support/clio/memory.db"
     settings = Path(local).with_name("clio-settings.json")
@@ -110,11 +150,16 @@ def pull_snapshot(recipient, output):
     require(os.getenv("CLIO_REMOTE_HOST", "atlas") == "atlas"
             and os.getenv("CLIO_REMOTE_DB_PATH", route["db_path"]) == route["db_path"],
             "Conflicting Atlas overrides")
+    return route["host"], route["db_path"]
+
+
+def pull_snapshot(recipient, output, route=None):
+    host, db_path = route or atlas_route()
     require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
     subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                    "-o", "ConnectTimeout=20", "atlas", "python3",
+                    "-o", "ConnectTimeout=20", host, "python3",
                     ".local/bin/clio-recovery.py", "--stream-configured", recipient],
-                   input=route["db_path"].encode(), stdout=output, stderr=subprocess.DEVNULL,
+                   input=db_path.encode(), stdout=output, stderr=subprocess.DEVNULL,
                    check=True, timeout=1800)
 
 
@@ -151,14 +196,14 @@ def stream_backup(recipient, expected, memory="/dev/shm"):
             snapshot.unlink(missing_ok=True)
 
 
-def prepare_backup(work):
+def prepare_backup(work, atlas):
     recipient = os.environ["CLIO_BACKUP_RECIPIENT"]
     require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
-    stamp = datetime.now(timezone.utc).strftime(STAMP)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     encrypted = work / "encrypted.age"
-    if os.environ.get("CLIO_PULL_ATLAS") == "1":
+    if atlas:
         with encrypted.open("xb") as output:
-            pull_snapshot(recipient, output)
+            pull_snapshot(recipient, output, atlas)
         # Verify the received generation before making it visible for rotation.
         check_copy(encrypted, work / "memory.db")
     else:
@@ -174,11 +219,12 @@ def prepare_backup(work):
 
 def backup(remote, work):
     # Keep only verified ciphertext in private scratch between attempts. A
-    # failed readback must retry the same object, even after a process restart.
+    # transient readback failure retries the same object after a restart.
+    atlas = atlas_route() if os.getenv("CLIO_PULL_ATLAS") == "1" else None
     route = [remote, os.environ["CLIO_BACKUP_RECIPIENT"], os.getenv("CLIO_PULL_ATLAS"),
-             os.getenv("CLIO_REMOTE_DB_PATH"), os.getenv("CLIO_DB_PATH")]
+             atlas or os.getenv("CLIO_REMOTE_DB_PATH"), os.getenv("CLIO_DB_PATH")]
     key = hashlib.sha256(json.dumps(route).encode()).hexdigest()
-    pending = work.parent / (".clio-upload-" + key)
+    pending = Path(os.environ["TMPDIR"]) / (".clio-upload-" + key)
     pending.mkdir(mode=0o700, exist_ok=True)
     require(not pending.is_symlink() and pending.stat().st_uid == os.getuid()
             and not pending.stat().st_mode & 0o077, "Private upload directory required")
@@ -186,25 +232,38 @@ def backup(remote, work):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         copies = list(pending.glob("*.age"))
         require(len(copies) <= 1, "Multiple pending uploads")
-        if copies:
-            encrypted, = copies
-            name = encrypted.name
-            match = SNAPSHOT.fullmatch(name)
-            require(match and not encrypted.is_symlink() and encrypted.is_file()
-                    and digest(encrypted) == match[2], "Invalid pending ciphertext")
-        else:
-            staged, name = prepare_backup(work)
-            encrypted = staged.rename(pending / name)
-        # An immutable upload may have succeeded even if the process timed out.
-        if not copies or name not in remote_names(remote):
-            run("rclone", "copyto", "--immutable", encrypted, remote + name)
-        download(remote, name, work / "readback.age")
-        encrypted.unlink()
-        stamp = SNAPSHOT.fullmatch(name)[1]
-        print(f"Verified encrypted upload from {stamp}")
-        created = datetime.strptime(stamp, STAMP).replace(tzinfo=timezone.utc)
-        require(-300 <= time.time() - created.timestamp() <= 36 * 3600,
-                "Recovered upload outside freshness window. Run a fresh backup.")
+        for attempt in range(2):
+            with tempfile.TemporaryDirectory(dir=work) as directory:
+                stage = Path(directory)
+                if copies:
+                    encrypted, = copies
+                    name = encrypted.name
+                    match = SNAPSHOT.fullmatch(name)
+                    require(match and not encrypted.is_symlink() and encrypted.is_file()
+                            and digest(encrypted) == match[2], "Invalid pending ciphertext")
+                else:
+                    staged, name = prepare_backup(stage, atlas)
+                    encrypted = staged.rename(pending / name)
+                # A timeout can leave a good object. Only a completed readback
+                # can prove a mismatch. Never move or delete remote objects here.
+                if not copies or name not in remote_names(remote):
+                    run("rclone", "copyto", "--immutable", encrypted, remote + name)
+                try:
+                    download(remote, name, stage / "readback.age")
+                except DamagedCopy:
+                    encrypted.rename(encrypted.with_suffix(".quarantined"))
+                    if attempt:
+                        raise
+                    print("Damaged remote generation. Retained local ciphertext for inspection.")
+                else:
+                    encrypted.unlink()
+                    print(f"Verified encrypted upload from {SNAPSHOT.fullmatch(name)[1]}")
+                    age = time.time() - created_at(name).timestamp()
+                    require(age >= -300, "Backup clock incorrect")
+                    if age <= 36 * 3600:
+                        return
+                    require(copies and not attempt, "New backup outside freshness window")
+                copies = []
 
 
 def remote_names(remote):
@@ -215,11 +274,11 @@ def remote_names(remote):
         match = SNAPSHOT.fullmatch(item["Path"])
         if match:
             try:
-                datetime.strptime(match[1], STAMP)
+                created_at(item["Path"])
             except ValueError:
                 continue
             snapshots.append(item["Path"])
-    return sorted(snapshots, reverse=True)
+    return sorted(snapshots, key=created_at, reverse=True)
 
 
 def generations(remote, *, allow_stale=False, selected=None):
@@ -228,7 +287,7 @@ def generations(remote, *, allow_stale=False, selected=None):
         require(selected in snapshots, "Unknown recovery generation")
         snapshots = [selected]
     require(snapshots, "No off-host backup found")
-    created = datetime.strptime(SNAPSHOT.fullmatch(snapshots[0])[1], STAMP).replace(tzinfo=timezone.utc)
+    created = created_at(snapshots[0])
     age = time.time() - created.timestamp()
     require(age >= -300, "Backup clock incorrect")
     if allow_stale:
@@ -363,6 +422,39 @@ def check_endpoint(backend, kind):
                 raise SystemExit("Recovery address belongs to this host")
 
 
+@contextmanager
+def workspace(job):
+    """Reclaim only this job's abandoned private workspaces under its lock."""
+    scratch = Path(os.environ["TMPDIR"])
+    expected = int(os.environ["CLIO_SCRATCH_DEVICE"])
+
+    def check(path):
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_dev != expected):
+            raise ValueError("Private recovery scratch required")
+
+    if not scratch.is_absolute():
+        raise ValueError("Use absolute recovery scratch")
+    check(scratch)
+    root = scratch / (".clio-" + job + "-scratch")
+    root.mkdir(mode=0o700, exist_ok=True)
+    check(root)
+    with os.fdopen(os.open(root / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        prefix = f"clio-{job}-"
+        for previous in root.glob(prefix + "*"):
+            if not re.fullmatch(re.escape(prefix) + r"[a-z0-9_]{8}", previous.name):
+                continue
+            check(previous)
+            shutil.rmtree(previous)
+        with tempfile.TemporaryDirectory(dir=root, prefix=prefix) as directory:
+            work = Path(directory)
+            if work.stat().st_dev != expected:
+                raise ValueError("Recovery volume changed")
+            yield work
+
+
 def main(mode, generation=None):
     os.umask(0o077)
     if mode == "--stream-configured":
@@ -373,6 +465,24 @@ def main(mode, generation=None):
     if mode == "--check-spool":
         check_spool()
         return
+    if mode == "--check-backup":
+        remote = checked_remote()
+        newest = generations(remote)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            download(remote, newest, Path(temp) / "copy.age")
+        return
+    with workspace("recovery") as work:
+        remote = checked_remote()
+        if mode == "--backup":
+            backup(remote, work)
+        elif mode in ("--drill", "--rotate-backups"):
+            names = generations(remote, allow_stale=mode == "--drill", selected=generation)
+            drill(remote, names, work, mode == "--rotate-backups")
+        else:
+            raise SystemExit("Unknown recovery operation")
+
+
+def checked_remote():
     remote = os.environ["CLIO_BACKUP_REMOTE"]
     pull = os.environ.get("CLIO_PULL_ATLAS") == "1"
     path = r"/(?:\.?[\w-][\w. -]*/)*\.?[\w-][\w. -]*" if pull else r"(?:[\w-][\w.-]*/)*[\w-][\w.-]*"
@@ -387,25 +497,7 @@ def main(mode, generation=None):
                 "Atlas pulls require a Mac recovery volume")
     elif not (types[backend] == "local" and os.environ.get("CLIO_RECOVERY_LOCAL_TEST") == "1"):
         check_endpoint(backend, types[backend])
-    remote += "/"
-    if mode == "--check-backup":
-        newest = generations(remote)[0]
-        with tempfile.TemporaryDirectory() as temp:
-            download(remote, newest, Path(temp) / "copy.age")
-        return
-    scratch = Path(os.environ["TMPDIR"])
-    require(scratch.is_absolute() and scratch.is_dir(), "Set an absolute private scratch directory")
-    expected = int(os.environ["CLIO_SCRATCH_DEVICE"])
-    require(scratch.stat().st_dev == expected, "Recovery volume is not mounted")
-    with tempfile.TemporaryDirectory(prefix="clio-recovery-", dir=scratch) as temp:
-        require(Path(temp).stat().st_dev == expected, "Recovery volume changed")
-        if mode == "--backup":
-            backup(remote, Path(temp))
-        elif mode in ("--drill", "--rotate-backups"):
-            names = generations(remote, allow_stale=mode == "--drill", selected=generation)
-            drill(remote, names, Path(temp), mode == "--rotate-backups")
-        else:
-            raise SystemExit("Unknown recovery operation")
+    return remote + "/"
 
 
 def terminate(signum, frame):

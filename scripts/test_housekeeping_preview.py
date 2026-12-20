@@ -34,7 +34,8 @@ class PreviewScheduleTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.latest = self.home / "latest.json"
-        self.report = {"cadence": "quarterly", "generated_at": datetime.now(timezone.utc).isoformat(),
+        self.report = {"cadence_date": datetime.now(timezone.utc).date().isoformat(),
+                       "cadence": "quarterly", "generated_at": datetime.now(timezone.utc).isoformat(),
                        "scanned": 7, "namespaces": 2, "findings": [], "warnings": []}
 
     def run_job(self, *args):
@@ -59,6 +60,41 @@ class PreviewScheduleTest(unittest.TestCase):
         with patch.object(Path, "stat", stat), self.assertRaisesRegex(ValueError, "volume changed"):
             self.run_job()
         self.assertFalse(self.latest.exists())
+
+    def test_abandoned_snapshot_reclaimed_even_when_no_scan_due(self):
+        self.run_job()
+        workspace = self.home / ".clio-health-scratch/clio-health-abcdefgh"
+        workspace.mkdir(mode=0o700)
+        (workspace / "snapshot.db").write_bytes(b"private fixture")
+        snapshot, _ = self.run_job()
+        snapshot.assert_not_called()
+        self.assertFalse(workspace.exists())
+
+    def test_late_completion_cannot_skip_new_quarter(self):
+        self.report["generated_at"] = "2027-01-01T00:01:00Z"
+        self.report["cadence_date"] = "2026-12-31"
+        self.latest.write_text(json.dumps(self.report))
+        self.assertEqual(scheduler.scheduled_cadence(date(2027, 1, 1), self.latest), "quarterly")
+
+    def test_launch_agent_leaves_linked_log_and_directory_untouched(self):
+        plist = Path(__file__).with_name("com.clio.housekeeping.plist")
+        command = plistlib.loads(plist.read_bytes())["ProgramArguments"]
+        folder = self.home / "Library/Application Support/Clio/Housekeeping"
+        folder.mkdir(mode=0o700, parents=True)
+        target = self.home / "original"
+        target.write_text("preserve")
+        log = folder / "last-run.log"
+        log.symlink_to(target)
+        for linked in (log, folder):
+            if linked == folder:
+                log.unlink()
+                log.write_text("preserve")
+                folder.rename(self.home / "elsewhere")
+                folder.symlink_to(self.home / "elsewhere")
+            proc = subprocess.run(command, env={"HOME": str(self.home)}, capture_output=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(log.read_text(), "preserve")
+        self.assertEqual(target.read_text(), "preserve")
 
     def test_invalid_warnings_cannot_be_published_or_block_recovery(self):
         self.report["warnings"] = [None]
@@ -97,7 +133,7 @@ class PreviewScheduleTest(unittest.TestCase):
         plist = Path(__file__).with_name("com.clio.housekeeping.plist")
         command = plistlib.loads(plist.read_bytes())["ProgramArguments"]
         log = self.home / "Library/Application Support/Clio/Housekeeping/last-run.log"
-        log.parent.mkdir(parents=True)
+        log.parent.mkdir(mode=0o700, parents=True)
         log.write_text("success")
         proc = subprocess.run(command, env={"HOME": str(self.home)}, capture_output=True)
         self.assertNotEqual(proc.returncode, 0)
@@ -123,7 +159,7 @@ class PreviewScheduleTest(unittest.TestCase):
                 scheduler.preview("working-set", Path("clio"), review_limit=1)
 
     def test_scheduled_runs_cannot_use_paid_review(self):
-        for flags in (["--review-limit", "1"], ["--terra"], ["--review-limit", "1", "--terra"]):
+        for flags in (["--approve-review", "abc"], ["--review-limit", "1"], ["--terra"], ["--review-limit", "1", "--terra"]):
             with self.subTest(flags=flags), self.assertRaises(SystemExit) as error:
                 self.run_job(*flags)
             self.assertEqual(error.exception.code, 2)
@@ -150,7 +186,7 @@ class PreviewScheduleTest(unittest.TestCase):
         self.assertEqual(json.loads(self.latest.read_bytes()), self.report)
 
     def test_invalid_cli_output_preserves_the_previous_report_and_cleans_scratch(self):
-        prior = json.dumps({**self.report, "generated_at": "2020-01-01T00:00:00Z"})
+        prior = json.dumps({**self.report, "cadence_date": "2020-01-01", "generated_at": "2020-01-01T00:00:00Z"})
         self.latest.write_text(prior)
         for field in ("findings", "warnings", "generated_at"):
             with self.subTest(field=field), patch.dict(self.report):

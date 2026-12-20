@@ -767,14 +767,19 @@ Omitting it includes **all workspaces**. The output is JSON.
 
 - `namespace`, `generated_at`, `days`, `working_memory` and `cap` describe scope and policy.
 - `sessions`, `shown`, `repeats`, `measured` and `estimated_tokens` cover 30 days of acknowledgements. Unmeasured deliveries contribute no size estimate.
-- `useful`, `stale` and `wrong` count submitted verdicts over that period, including corrections.
-- `overdue`, `conflicts` and `duplicates` count current overdue work, linked contradictions and surplus copies with identical content within a workspace.
-- `recent` includes up to 12 recent suggestions plus eligible muted records. Each entry has `id`, `namespace`, `title`, `reason`, `source`, `shown_at`, `updated_at`, `muted` and `verdict`. The source, delivery time and verdict can be null. Private flags, private or sensitive tags and sensitive-looking titles or sources cause the label to be withheld.
+- `useful`, `unhelpful`, `stale` and `wrong` count submitted verdicts over that period, including corrections.
+- `weeks` contains eight full weeks and the current week, oldest first. Each row has `start` (Monday UTC), `partial`, `sessions`, `shown`, `repeats`, `measured`, `estimated_tokens`, `useful`, `unhelpful`, `stale` and `wrong`. Repeats restart each week. The four verdict counts cover only rated deliveries. Zero ratings means unknown usefulness.
+- A validated desktop receipt attributes the rating to that exact delivery for up to 30 days. Without a receipt, Clio matches the nearest preceding acknowledged delivery of the same workspace, memory and revision within seven days. Agents must pass the receiving `session_id` to `memory_feedback`. Desktop ratings can omit the session. Only the last matching verdict counts towards the delivery week.
+- `overdue`, `conflicts` and `duplicates` count current overdue work, linked contradictions and surplus copies with identical content within a workspace. An unfiltered report also counts contradictions between workspaces.
+- `recent` includes up to 12 recent suggestions plus eligible muted records. Each entry has `id`, `namespace`, `title`, `reason`, `source`, `shown_at`, `delivery_id`, `updated_at`, `muted` and `verdict`. The source, delivery time, delivery ID and verdict can be null. Private flags, private or sensitive tags and sensitive-looking titles or sources cause the label to be withheld.
 
 ## `memory_quality_feedback`
 
 Full profile only. Apply a requested change to the revision shown in the
-quality report. Use its full ID and exact `updated_at` value.
+quality report. Use its full ID and exact `updated_at` value. For ratings,
+pass the returned `delivery_id` when available. A supplied receipt must match
+the latest delivery of this version in the last 30 days. The `unhelpful`
+verdict requires a receipt and records irrelevance without affecting ranking.
 
 ```json
 {
@@ -1872,8 +1877,9 @@ with current knowledge.
 
 `action` is required. Every write needs the full `review_id`. For `same` or
 `supersede`, also pass the selected proposal's `revision` from `groups`.
-For `edit`, pass the proposal's own `proposal_revision` as `expected_revision`
-to guard against concurrent edits, even without a comparison target.
+Use `approve_checked` or `edit_checked` with the proposal's own
+`proposal_revision` as `expected_revision`. These actions fail on an older
+server instead of silently losing the revision check.
 For `separate`, pass the comparison's `revision` for an existing match, including a `changed_target`. For `missing_target`, pass `proposal_revision` as `revision`.
 
 ```json
@@ -1911,8 +1917,8 @@ For `separate`, pass the comparison's `revision` for an existing match, includin
 
 ### Defaults
 
-- `action`: required (`list` | `groups` | `same` | `supersede` | `separate` | `approve` | `reject` | `reject_checked` | `edit`)
-- `expected_revision` (edit only) is optional for older clients. Omission skips the proposal revision check.
+- `action`: required (`list` | `groups` | `same` | `supersede` | `separate` | `approve` | `approve_checked` | `reject` | `reject_checked` | `edit` | `edit_checked`)
+- `expected_revision` is required for `approve_checked` and `edit_checked`. Legacy `approve` and `edit` accept it on current servers but can skip the revision check.
 - `limit`: `20` (items for `list`, up to 100 groups for `groups`)
 - `proposal_limit` (groups only): `10` per group, at most `100`
 - `proposal_cursor` (groups only): absent, for the first page of every group
@@ -1942,7 +1948,7 @@ For `separate`, pass the comparison's `revision` for an existing match, includin
 
 - unknown `action`
 - a write without `review_id`
-- `edit` with an outdated `expected_revision`. Retrieve the capture by ID and compare the current suggestions with the draft.
+- Approval or editing with an outdated `expected_revision`. Retrieve the capture by ID and compare the current suggestions with the draft.
 - `separate` without the matching comparison or missing-target revision
 - `same` or `supersede` with a missing or stale revision, or an unavailable target. Refresh `groups` and check the comparison again.
 - review item not found, or already approved/rejected
