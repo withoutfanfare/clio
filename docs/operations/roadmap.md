@@ -22,6 +22,37 @@ as releases, hosts or operational reliance increase.
 
 ## Latest release — 20 December 2026
 
+Runtime `0284d08baba6ac00bb18d027ac5d904a89532524` is installed on Atlas, the
+MacBook Pro and the Mac mini. Atlas retained the verified backup beginning
+`20261220T133140Z-0284d08`. Both signed apps opened with Atlas connections
+and both daemons passed their health checks. The MacBook Pro verified
+encrypted backup readback and the scheduled housekeeping job exited cleanly.
+The Mac mini processed six pending captures with approval. Its queue then
+had no pending, processing or failed jobs.
+
+All three installed builds passed the 250-case benchmark. Atlas passed 34
+adapter checks and the local MiniLM replay retrieved all required evidence
+for 25 of 25 conversational questions, up from 24. All four negative cases
+stayed quiet, with no extra or wrong-workspace results. Local checks passed
+653 Rust tests, 179 UI tests, 61 Python tests, 15 benchmark tests and
+25 health checks. Pushes to `develop` do not run GitHub CI.
+
+In both directions the installed Mac bridges retrieved the redaction rule
+from a disposable Atlas database. Retried acknowledgements counted once,
+a correction replaced the previous rating and a superseded receipt failed.
+The second session counted as a repeat. The test database was removed.
+The MacBook Pro displayed the live nine-week table in Memory health.
+The Mac mini's connection and data were verified without inspecting its
+screen. At 13:32 UTC the live report had 38,168 acknowledged deliveries,
+28,603 within-week repeats and no attributable ratings. Usefulness remains
+unknown until enough real suggestions are rated.
+
+The consolidated review had 46 valid findings. The proposed recall cache
+invalidation was unnecessary because only namespace lists are cached.
+Hosted housekeeping review now requires approval of the exact excerpts.
+
+## Earlier recall release — 20 December 2026
+
 Runtime `10396a21d5b549a66e9c952579c449c0284a0e9c` is on Atlas, the MacBook Pro
 and the Mac mini. All 47 findings in the consolidated review were fixed and
 recorded. Atlas retained its verified `20261220T103645Z-10396a2…` backup.
