@@ -78,6 +78,8 @@ struct Bridge {
 impl Bridge {
     async fn open(config: &RemoteConfig) -> Arc<Self> {
         let mut command = tokio::process::Command::new(&config.command);
+        // The desktop owns reconnects and only retries fresh reads.
+        command.env("CLIO_MCP_RECONNECT", "0");
         command.env_remove("CLIO_MCP_TOOLS").kill_on_drop(true);
         command.args([
             "--db-path",
@@ -382,6 +384,7 @@ fn is_mutating_tool(tool: &str, action: Option<&str>) -> bool {
         "memory_inbox" => !matches!(action, Some("list" | "groups")),
         "memory_stats"
         | "memory_quality"
+        | "memory_continuity"
         | "memory_activity"
         | "memory_namespaces"
         | "memory_namespace_details"

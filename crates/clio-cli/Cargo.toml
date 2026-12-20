@@ -16,6 +16,7 @@ name = "clio"
 path = "src/main.rs"
 
 [dependencies]
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "process", "rt", "time"] }
 clio-core = { workspace = true, default-features = false, features = ["openai-embeddings", "capture"] }
 clap = { version = "4", features = ["derive"] }
 rusqlite = { workspace = true }
