@@ -375,6 +375,63 @@ def run(cli_binary, mcp_binary):
             passed_check("CLI feedback appears in MCP and both resume briefs")
 
         check(mcp.process.poll() is not None, "MCP must stop before temporary data is removed")
+        # Exercise the opt-in policy independently of the user's settings and
+        # the deployed project's memory counts. A host must never see a prompt.
+        project = "project:working-set"
+        with sqlite3.connect(db) as conn:
+            conn.executemany(
+                "INSERT INTO memories(id,namespace,kind,title,content,tags_text,created_at,updated_at) "
+                "VALUES (?,?,'fact',?,?,?,'2025-01-01','2025-01-01')",
+                [(str(uuid.uuid4()), project, f"Example {i}", f"Expected evidence {i}",
+                  "sample-group" if i < 10 else f"team-{i % 2}") for i in range(56)])
+        protected = remember(project, "Important exception", "constraint")
+        check(cli("recall", "--namespace", project)["total"] == 57, "Default is opt-in")
+        plan = cli("housekeeping", "working-set")
+        projection = next(p for p in plan["projects"] if p["namespace"] == project)
+        check((projection["working"], projection["long_term"], projection["protected"]) == (50, 6, 1),
+              "Preview classifies each ordinary record once and keeps constraints")
+        check(cli("recall", "--namespace", project)["total"] == 57, "Preview did not activate the policy")
+        passed_check("private working-set preview, default settings unchanged")
+        settings["scoring"] = {"working_memory": True}
+        (directory / "clio-settings.json").write_text(json.dumps(settings))
+        with Mcp(mcp_binary, directory, env) as mcp:
+            for tier, count in ((None, 51), ("working", 50), ("protected", 1), ("long_term", 6), ("all", 57)):
+                page = cli("recall", "--namespace", project, "--limit", "100",
+                           *(("--tier", tier) if tier else ()))
+                reply = mcp.tool("memory_recall", namespace=project, limit=100, response_format="json",
+                                 **({"tier": tier} if tier else {}))
+                check(page["total"] == count and ids(page) == ids(reply), f"CLI and MCP agree on {tier}")
+                if tier == "protected":
+                    check(ids(page) == [protected], "Constraint stays protected")
+                if tier == "long_term":
+                    check(set(ids(page)) == {x["id"] for x in projection["items"] if x["tier"] == tier},
+                          "Enabled working set matches its preview")
+            passed_check("CLI and MCP agree on all tiers, the 50 cap and protected memories")
+            check(cli("housekeeping", "digest", "--namespace", project, "--if-due") == {"refreshed": 1},
+                  "Generate one local summary")
+            check(cli("housekeeping", "digest", "--namespace", project, "--if-due") == {"refreshed": 0},
+                  "Skip repeated weekly runs")
+            summary = cli("housekeeping", "digest", "--namespace", project, "--show")
+            check(summary == mcp.tool("memory_context", namespace=project, preset="long-term",
+                                      response_format="json"), "Cited local digest is shared")
+            source = summary["document"]["sections"][0]["statements"][0]["cites"][0]
+            cli("archive", source)
+            check(cli("housekeeping", "digest", "--namespace", project, "--show") is None,
+                  "A digest with an archived source is unavailable")
+            passed_check("cited weekly digest, duplicate-run guard and invalidation")
+            # One recent but low-priority fact loses its place to older facts.
+            # The recent resource must filter first and still sort by update date.
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE memories SET importance=5 WHERE namespace=? AND kind='fact'", (project,))
+                conn.execute(
+                    "UPDATE memories SET importance=1, updated_at='2025-01-02', title='Cold example' "
+                    "WHERE id=(SELECT id FROM memories WHERE namespace=? AND kind='fact' "
+                    "AND archived_at IS NULL ORDER BY id LIMIT 1)", (project,))
+            recent = mcp.request("resources/read", {"uri": f"memory://recent/{project}"})["contents"][0]["text"]
+            check("Cold example" not in recent and "Important exception" in recent
+                  and recent.index("Important exception") < recent.index("Example "),
+                  "Recent resource returns protected and working records in date order")
+            passed_check("recent MCP resource respects the cap and date order")
     check(not directory.exists(), "Disposable directory must be removed")
     passed_check("MCP stopped and disposable database/settings removed")
     print(f"{passed} contract checks passed; no live settings, database or providers used.")

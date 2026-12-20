@@ -25,6 +25,8 @@ export const useMemoryStore = defineStore("memories", () => {
   let listRequest = 0;
   let listScope = "";
   let listInFlight = false;
+  // A pin lookup can finish after a list snapshot was taken but before it arrives.
+  const replacedDuringList = new Set<string>();
   const canLoadMore = computed(() => items.value.length < total.value);
   const loading = ref(false);
   const error = ref<string | null>(null);
@@ -224,6 +226,17 @@ export const useMemoryStore = defineStore("memories", () => {
       if (failed) problems.push(`${failed} pinned ${failed === 1 ? "memory could" : "memories could"} not be loaded. Pin preferences are kept.`);
       if (superseded.size) {
         pinnedIds.value = pinnedIds.value.filter(id => !superseded.has(id));
+        searchCache.value.clear();
+        cacheVersion++;
+        if (listInFlight) superseded.forEach(id => replacedDuringList.add(id));
+        if (collection.value === "active") {
+          // The page can predate the more recent pin lookup.
+          const previous = items.value.length;
+          items.value = items.value.filter(item => !superseded.has(item.id));
+          const removed = previous - items.value.length;
+          total.value = Math.max(items.value.length, total.value - removed);
+          pageEnd = Math.max(0, pageEnd - removed);
+        }
         pendingPinWrite = true;
       }
       if (pendingPinWrite) {
@@ -509,10 +522,12 @@ export const useMemoryStore = defineStore("memories", () => {
         total.value = cached.total;
         return;
       }
+      const version = cacheVersion;
       const result = await api.recall({
         query: query || undefined,
         namespace: selectedNamespace.value ?? undefined,
       });
+      if (version !== cacheVersion) return;
       items.value = result.items;
       total.value = result.total;
       setCachedSearch(cacheKey, result);
@@ -562,6 +577,7 @@ export const useMemoryStore = defineStore("memories", () => {
     if (silent && listInFlight) return;
     const request = ++listRequest;
     listInFlight = true;
+    replacedDuringList.clear();
     if (!silent && !items.value.length) loading.value = true;
     const params = {
       namespace: selectedNamespace.value ?? undefined,
@@ -597,6 +613,14 @@ export const useMemoryStore = defineStore("memories", () => {
         offset += result.items.length;
       } while (offset < depth && offset < resultTotal);
       if (!current()) return;
+      if (!params.archived_only) {
+        for (const id of replacedDuringList) {
+          if (loaded.delete(id)) {
+            offset--;
+            resultTotal = Math.max(loaded.size, resultTotal - 1);
+          }
+        }
+      }
       const nextItems = [...loaded.values()];
       if (collection.value === "active") checkForNewMemories(nextItems.slice(0, pageSize));
       // A pin that left the list may have been replaced on another client.

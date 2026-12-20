@@ -20,6 +20,9 @@ use crate::models::{Memory, new_id, now_utc};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewItem {
     pub id: String,
+    /// Snapshot of the proposal alone, including captures without a match.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proposal_revision: String,
     pub content: String,
     pub suggested_namespace: String,
     pub suggested_kind: String,
@@ -65,6 +68,10 @@ pub struct ReviewProposal {
     pub item: ReviewItem,
     pub reason: Option<String>,
     pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing_target: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed_target: bool,
 }
 
 /// Input for creating a review queue item.
@@ -152,7 +159,7 @@ pub fn queue_for_review(conn: &Connection, input: &ReviewInput) -> Result<Review
         params![
             id,
             input.content,
-            input.suggested_namespace,
+            crate::context::canonical_namespace(&input.suggested_namespace),
             input.suggested_kind,
             input.suggested_title,
             input.suggested_summary,
@@ -195,35 +202,42 @@ pub fn list_pending(conn: &Connection, limit: u32) -> Result<Vec<ReviewItem>> {
 pub const DEFAULT_PROPOSAL_LIMIT: u32 = 10;
 pub const MAX_PROPOSAL_LIMIT: u32 = 100;
 
-/// Assign each pending proposal to its group. Walk only unambiguous chains
-/// before grouping. UNION stops cycles and a chain with no unique terminal
-/// keeps its original key for manual review. `position` sorts by creation:
-/// timestamps vary in precision, so without its `Z` the shorter of two that
-/// agree so far is the earlier, and the space keeps the ID out of the digits.
-const PENDING_CANDIDATES: &str = "WITH RECURSIVE candidates AS (
-   SELECT id, created_at, suggested_namespace, suggested_kind,
-     CASE WHEN json_type(metadata_json, '$.possible_duplicate_of') = 'text'
-          THEN json_extract(metadata_json, '$.possible_duplicate_of') END AS target
-   FROM review_queue WHERE status IN ('pending', 'edited')";
-const PENDING_GROUPS: &str = "
- ), chain(original, current_id) AS (
-   SELECT target, target FROM candidates WHERE target IS NOT NULL
-   UNION
-   SELECT c.original, s.from_memory_id FROM chain c JOIN memory_links s
-     ON s.to_memory_id = c.current_id AND s.relationship = 'supersedes'
-   WHERE NOT EXISTS (SELECT 1 FROM memory_links other
-     WHERE other.to_memory_id = c.current_id AND other.relationship = 'supersedes'
-       AND other.from_memory_id != s.from_memory_id)
- ), terminal AS (
-   SELECT original, current_id FROM chain
-   WHERE NOT EXISTS (SELECT 1 FROM memory_links s
-     WHERE s.to_memory_id = current_id AND s.relationship = 'supersedes')
- ), pending AS (
-   SELECT id, rtrim(created_at, 'Z') || ' ' || id AS position, CASE WHEN target IS NOT NULL
-     THEN json_array(suggested_namespace, suggested_kind, COALESCE(current_id, target))
-     ELSE id END AS group_id
-   FROM candidates LEFT JOIN terminal ON target = original
- )";
+/// Resolve each replacement edge at most once per listing. A cycle or
+/// ambiguity leaves every affected proposal with its own original target.
+#[derive(Default)]
+struct Terminals(std::collections::HashMap<String, Option<String>>);
+
+impl Terminals {
+    fn resolve(&mut self, conn: &Connection, original: &str) -> Result<String> {
+        let mut path = Vec::new();
+        let mut cursor = original.to_owned();
+        let mut next = conn.prepare_cached(
+            "SELECT from_memory_id FROM memory_links WHERE to_memory_id=?1
+             AND relationship='supersedes' LIMIT 2",
+        )?;
+        let result = loop {
+            if let Some(known) = self.0.get(&cursor) {
+                break known.clone();
+            }
+            // A second visit before completion detects a cycle.
+            self.0.insert(cursor.clone(), None);
+            path.push(cursor.clone());
+            let mut rows = next.query([&cursor])?;
+            let Some(row) = rows.next()? else {
+                break Some(cursor);
+            };
+            let successor = row.get(0)?;
+            if rows.next()?.is_some() {
+                break None;
+            }
+            cursor = successor;
+        };
+        for id in path {
+            self.0.insert(id, result.clone());
+        }
+        Ok(result.unwrap_or_else(|| original.to_owned()))
+    }
+}
 
 const REVIEW_COLUMNS: &str = "id, content, suggested_namespace, suggested_kind, suggested_title,
     suggested_summary, suggested_tags, suggested_importance, suggested_confidence,
@@ -232,30 +246,80 @@ const REVIEW_COLUMNS: &str = "id, content, suggested_namespace, suggested_kind, 
 /// Compare the oldest groups of unresolved captures with their current
 /// memories, returning the first proposals of each.
 pub fn list_groups(conn: &Connection, limit: u32, proposal_limit: u32) -> Result<Vec<ReviewGroup>> {
-    let size = page_size(proposal_limit)?;
-    let mut stmt = conn.prepare(&format!(
-        "{PENDING_CANDIDATES}{PENDING_GROUPS}, oldest AS (
-           SELECT group_id, MIN(position) AS first_seen FROM pending
-           GROUP BY group_id ORDER BY first_seen LIMIT ?1
-         ), ranked AS (
-           SELECT id, group_id, first_seen, position,
-                  ROW_NUMBER() OVER (PARTITION BY group_id ORDER BY position) AS place
-           FROM pending JOIN oldest USING (group_id)
-         ), budget AS (
-           SELECT MIN(?2, ?3 / COUNT(*)) AS page_size FROM oldest
-         )
-         SELECT {REVIEW_COLUMNS}, group_id, position, page_size FROM ranked JOIN review_queue USING (id)
-         CROSS JOIN budget WHERE place <= page_size + 1 ORDER BY first_seen, group_id, place"
-    ))?;
-    // One extra row shows whether a group continues.
-    read_groups(
+    first_page(
         conn,
-        stmt.query(params![
-            limit.min(MAX_PROPOSAL_LIMIT),
-            size,
-            MAX_PROPOSAL_LIMIT
-        ])?,
+        limit.min(MAX_PROPOSAL_LIMIT) as usize,
+        page_size(proposal_limit)?,
+        None,
     )
+}
+
+fn first_page(
+    conn: &Connection,
+    limit: usize,
+    size: usize,
+    focus: Option<&str>,
+) -> Result<Vec<ReviewGroup>> {
+    crate::db::read_snapshot(conn, || {
+        let (index, focus_filter) = if focus.is_some() {
+            ("", " AND id=?1")
+        } else {
+            (" INDEXED BY idx_review_pending_order", "")
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, suggested_namespace, suggested_kind,
+                CASE WHEN json_type(metadata_json, '$.possible_duplicate_of')='text'
+                THEN json_extract(metadata_json, '$.possible_duplicate_of') END
+             FROM review_queue{index} WHERE status IN ('pending','edited'){focus_filter}
+             ORDER BY rtrim(created_at, 'Z') || ' ' || id"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(focus))?;
+        let mut terminals = Terminals::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut groups = Vec::new();
+        while groups.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            let id: String = row.get(0)?;
+            let target = row.get::<_, Option<String>>(3)?;
+            let key = if let Some(target) = &target {
+                let namespace = crate::context::canonical_namespace(&row.get::<_, String>(1)?);
+                let kind: String = row.get(2)?;
+                serde_json::to_string(&(namespace, kind, terminals.resolve(conn, target)?))?
+            } else {
+                id.clone()
+            };
+            if seen.insert(key.clone()) {
+                groups.push((key, id, target.is_some()));
+            }
+        }
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Only seek evidence for selected groups. A focused refresh returns
+        // the requested proposal itself, even if it isn't first in its group.
+        let size = size.min(MAX_PROPOSAL_LIMIT as usize / groups.len());
+        let mut wanted = Vec::new();
+        for (key, id, matched) in &groups {
+            if *matched && focus.is_none() {
+                let (ns, kind, target): (String, String, String) = serde_json::from_str(key)?;
+                let ids = evidence_ids(conn, &ns, &kind, &target, "", size)?;
+                wanted.extend(ids.into_iter().map(|id| (id, key)));
+            } else {
+                wanted.push((id.clone(), key));
+            }
+        }
+        let mut hydrate = conn.prepare(&format!(
+            "WITH wanted(ordinal,proposal,group_key) AS (
+               SELECT key, json_extract(value,'$[0]'), json_extract(value,'$[1]') FROM json_each(?1)
+             )
+             SELECT {REVIEW_COLUMNS}, group_key, rtrim(created_at,'Z') || ' ' || id, ?2
+             FROM wanted JOIN review_queue ON id=proposal ORDER BY ordinal"
+        ))?;
+        read_groups(
+            conn,
+            hydrate.query(params![serde_json::to_string(&wanted)?, size])?,
+        )
+    })
 }
 
 /// The proposals of one group that follow `cursor`, a `next_cursor` from an
@@ -274,14 +338,35 @@ pub fn list_group_after(
     let (namespace, kind, target): (String, String, String) = serde_json::from_str(&key)
         .map_err(|_| ClioError::Validation("invalid proposal group cursor".into()))?;
     crate::db::read_snapshot(conn, || {
-        let changed = || ClioError::Conflict("this group has changed. Refresh the inbox".into());
-        // An ambiguous chain keeps its original key, just as on the first page.
-        let originals = match crate::knowledge::current_replacement(conn, &target) {
-            Ok(Some(_)) => return Err(changed()),
-            Err(ClioError::Conflict(_)) => vec![target],
-            Err(error) => return Err(error),
-            Ok(None) => {
-                let mut stmt = conn.prepare(
+        let canonical = crate::context::canonical_namespace(&namespace);
+        let key = serde_json::to_string(&(&canonical, &kind, &target))?;
+        let ids = serde_json::to_string(&evidence_ids(
+            conn, &canonical, &kind, &target, &position, size,
+        )?)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {REVIEW_COLUMNS}, ?1 AS group_id, rtrim(created_at, 'Z') || ' ' || id AS position, ?3
+             FROM review_queue WHERE id IN (SELECT value FROM json_each(?2)) ORDER BY position"
+        ))?;
+        read_groups(conn, stmt.query(params![key, ids, size])?)
+    })
+}
+
+fn evidence_ids(
+    conn: &Connection,
+    canonical: &str,
+    kind: &str,
+    target: &str,
+    position: &str,
+    size: usize,
+) -> Result<Vec<String>> {
+    let changed = || ClioError::Conflict("this group has changed. Refresh the inbox".into());
+    // An ambiguous chain keeps its original key, just as on the first page.
+    let originals = match crate::knowledge::current_replacement(conn, target) {
+        Ok(Some(_)) => return Err(changed()),
+        Err(ClioError::Conflict(_)) => vec![target.to_owned()],
+        Err(error) => return Err(error),
+        Ok(None) => {
+            let mut stmt = conn.prepare(
                     "WITH RECURSIVE predecessors(id) AS (
                        SELECT ?1 UNION
                        SELECT s.to_memory_id FROM predecessors p JOIN memory_links s
@@ -291,16 +376,36 @@ pub fn list_group_after(
                            AND other.from_memory_id != s.from_memory_id)
                      ) SELECT id FROM predecessors",
                 )?;
-                stmt.query_map([target], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<String>>>()?
+            stmt.query_map([target], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
+        }
+    };
+    let mut legacy = conn.prepare_cached(
+        "SELECT DISTINCT suggested_namespace FROM review_queue
+             WHERE status IN ('pending','edited') AND json_valid(metadata_json)
+               AND json_type(metadata_json, '$.possible_duplicate_of') = 'text'
+               AND instr(suggested_namespace, ':')=0
+               AND json_extract(metadata_json, '$.possible_duplicate_of')=?1
+               AND suggested_kind=?2 AND suggested_namespace != ?3",
+    )?;
+    let mut seek = conn.prepare_cached(SEEK_EVIDENCE)?;
+    let mut found = false;
+    let mut page = std::collections::BTreeMap::new();
+    for original in &originals {
+        let mut aliases = vec![canonical.to_owned()];
+        for spelling in legacy.query_map(params![original, kind, canonical], |r| {
+            r.get::<_, String>(0)
+        })? {
+            let spelling = spelling?;
+            if crate::context::canonical_namespace(&spelling) == canonical {
+                aliases.push(spelling);
             }
-        };
-        // Seek into each original target's index range. Only the first page
-        // of keys from each range can contribute to this merged page.
-        let mut seek = conn.prepare(SEEK_EVIDENCE)?;
-        let mut page = std::collections::BTreeMap::new();
-        for original in &originals {
-            let mut rows = seek.query(params![namespace, kind, original, position, size + 1])?;
+        }
+        for alias in &aliases {
+            if !found && !position.is_empty() {
+                found = seek.exists(params![alias, kind, original, "", 1])?;
+            }
+            let mut rows = seek.query(params![alias, kind, original, position, size + 1])?;
             while let Some(row) = rows.next()? {
                 page.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
                 if page.len() > size + 1 {
@@ -308,21 +413,11 @@ pub fn list_group_after(
                 }
             }
         }
-        if page.is_empty() {
-            for original in originals {
-                if seek.exists(params![namespace, kind, original, "", 1])? {
-                    return Ok(vec![]);
-                }
-            }
-            return Err(changed());
-        }
-        let ids = serde_json::to_string(&page.into_values().collect::<Vec<_>>())?;
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {REVIEW_COLUMNS}, ?1 AS group_id, rtrim(created_at, 'Z') || ' ' || id AS position, ?3
-             FROM review_queue WHERE id IN (SELECT value FROM json_each(?2)) ORDER BY position"
-        ))?;
-        read_groups(conn, stmt.query(params![key, ids, size])?)
-    })
+    }
+    if page.is_empty() && !found {
+        return Err(changed());
+    }
+    Ok(page.into_values().collect())
 }
 
 const SEEK_EVIDENCE: &str = "SELECT rtrim(created_at, 'Z') || ' ' || id AS position, id
@@ -335,12 +430,7 @@ const SEEK_EVIDENCE: &str = "SELECT rtrim(created_at, 'Z') || ' ' || id AS posit
 
 /// Refresh a single edited capture even if it moved outside the oldest groups.
 pub fn group_for_review(conn: &Connection, id: &str) -> Result<Vec<ReviewGroup>> {
-    let mut stmt = conn.prepare(&format!(
-        "{PENDING_CANDIDATES} AND id = ?1{PENDING_GROUPS}
-         SELECT {REVIEW_COLUMNS}, group_id, position, 1
-         FROM pending JOIN review_queue USING (id)"
-    ))?;
-    read_groups(conn, stmt.query([id])?)
+    first_page(conn, 1, 1, Some(id))
 }
 
 fn page_size(proposal_limit: u32) -> Result<usize> {
@@ -377,14 +467,22 @@ fn read_groups(conn: &Connection, mut rows: rusqlite::Rows) -> Result<Vec<Review
             previous = Some(key);
         }
         let group = groups.last_mut().expect("group created on first row");
+        let twin = twin_status(conn, &item)?;
         let (reason, revision) = match &group.current {
             Some(target) => (
                 Some(crate::capture::review_reason(&target.content, &item.content).to_string()),
                 Some(comparison_revision(target, &item)?),
             ),
-            None => (None, None),
+            None => match &twin {
+                TwinStatus::Changed(revision) => {
+                    (Some("possible_conflict".into()), Some(revision.clone()))
+                }
+                _ => (None, None),
+            },
         };
         group.items.push(ReviewProposal {
+            missing_target: matches!(twin, TwinStatus::Missing),
+            changed_target: matches!(twin, TwinStatus::Changed(_)),
             item,
             reason,
             revision,
@@ -407,21 +505,28 @@ fn comparison_target(conn: &Connection, item: &ReviewItem) -> Result<Option<Revi
     };
     Ok(conn
         .query_row(
-            "SELECT id, title, content, updated_at, summary FROM memories
-         WHERE id = ?1 AND namespace = ?2 AND kind = ?3 AND archived_at IS NULL
-           AND (valid_until IS NULL OR datetime(valid_until) > datetime('now'))",
-            params![current, item.suggested_namespace, item.suggested_kind],
+            "SELECT id, title, content, updated_at, summary, namespace FROM memories
+         WHERE id = ?1 AND kind = ?2 AND archived_at IS NULL
+           AND (valid_from IS NULL OR julianday(valid_from) <= julianday('now'))
+           AND (valid_until IS NULL OR julianday(valid_until) > julianday('now'))",
+            params![current, item.suggested_kind],
             |r| {
-                Ok(ReviewTarget {
+                if crate::context::canonical_namespace(&r.get::<_, String>(5)?)
+                    != item.suggested_namespace
+                {
+                    return Ok(None);
+                }
+                Ok(Some(ReviewTarget {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     content: r.get(2)?,
                     updated_at: r.get(3)?,
                     summary: r.get(4)?,
-                })
+                }))
             },
         )
-        .optional()?)
+        .optional()?
+        .flatten())
 }
 
 // Bind the decision to both sides of the comparison, including unsynchronised
@@ -461,7 +566,7 @@ pub fn approve_review(
     approve(conn, id, settings, None)
 }
 
-/// Explicitly accept one sighting or replace one fact with a linked successor.
+/// Explicitly accept one sighting, replace one fact or recover a deleted match.
 pub fn resolve_duplicate(
     conn: &Connection,
     id: &str,
@@ -469,8 +574,10 @@ pub fn resolve_duplicate(
     revision: &str,
     settings: &crate::settings::Settings,
 ) -> Result<Memory> {
-    if !matches!(decision, "same" | "supersede") {
-        return Err(ClioError::Validation("expected same or supersede".into()));
+    if !matches!(decision, "same" | "supersede" | "separate") {
+        return Err(ClioError::Validation(
+            "expected same, supersede or separate".into(),
+        ));
     }
     approve(conn, id, settings, Some((decision, revision)))
 }
@@ -487,20 +594,52 @@ fn approve(
     } else {
         "SAVEPOINT approve_review"
     })?;
-    // The flag says whether the approval stored text that needs an embedding.
+    let mut replayed = false;
+    // The result flag says whether the approval stored text that needs an embedding.
     let result = (|| -> Result<(Memory, bool)> {
         let mut item = get_review(conn, id)?;
         // The reply to a committed decision can be lost. Repeating exactly
         // that decision returns its result instead of reporting a conflict.
         if let Some((decision, revision)) = resolution.filter(|_| item.status == "approved") {
-            let accepted = &item.metadata["resolution"];
-            if accepted["decision"] == decision && accepted["revision"] == revision {
-                if let Some(memory_id) = accepted["memory_id"].as_str() {
-                    return Ok((crate::repository::get_raw(conn, memory_id)?, false));
-                }
+            let receipt = conn
+                .query_row(
+                    "SELECT json_extract(decision_receipt, '$.memory_id') FROM review_queue
+                 WHERE id=?1 AND json_extract(decision_receipt, '$.decision')=?2
+                   AND json_extract(decision_receipt, '$.revision')=?3",
+                    params![id, decision, revision],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(memory_id) = receipt {
+                replayed = true;
+                return Ok((crate::repository::get_raw(conn, &memory_id)?, false));
             }
         }
-        let comparison = if let Some((_, revision)) = resolution {
+        let separate = matches!(resolution, Some(("separate", _)));
+        let comparison = if let Some(("separate", revision)) = resolution {
+            let expected = match twin_status(conn, &item)? {
+                TwinStatus::Missing => Some(item.proposal_revision.clone()),
+                TwinStatus::Changed(snapshot) => Some(snapshot),
+                TwinStatus::Other
+                    if item.metadata.get("canonical_memory_id").is_none()
+                        && item.metadata.get("revive_memory_id").is_none()
+                        && item.metadata["possible_duplicate_of"].is_string() =>
+                {
+                    match comparison_target(conn, &item)? {
+                        Some(target) => Some(comparison_revision(&target, &item)?),
+                        None => Some(item.proposal_revision.clone()),
+                    }
+                }
+                _ => None,
+            };
+            if expected.as_deref() != Some(revision) {
+                return Err(ClioError::Conflict(
+                    "The capture or its match changed. Refresh before keeping it separately."
+                        .into(),
+                ));
+            }
+            None
+        } else if let Some((_, revision)) = resolution {
             if item.metadata.get("canonical_memory_id").is_some()
                 || item.metadata.get("revive_memory_id").is_some()
             {
@@ -536,7 +675,25 @@ fn approve(
                 current.status
             )));
         }
-        let upsert = item.source_route.is_some() && item.source_ref.is_some();
+        if separate {
+            // Independent storage must never revive or modify the earlier match.
+            if let Some(fields) = item.metadata.as_object_mut() {
+                fields.remove("revive_memory_id");
+                fields.remove("canonical_memory_id");
+                fields.insert("review_id".into(), id.into());
+            }
+        }
+        // Preserve occupied provenance on the proposal alone. Replacement
+        // decisions must still fail rather than claim an occupied source.
+        if separate || (resolution.is_none() && item.metadata["possible_duplicate_of"].is_string())
+        {
+            if let (Some(source), Some(reference)) = (&item.source_route, &item.source_ref) {
+                if crate::repository::find_by_source_ref(conn, source, reference)?.is_some() {
+                    item.source_ref = None;
+                }
+            }
+        }
+        let upsert = !separate && item.source_route.is_some() && item.source_ref.is_some();
         // Provenance-backed items must reach remember() so source/source_ref
         // idempotency is preserved. Unprovenanced duplicates can reuse the
         // existing memory without creating a second row.
@@ -587,7 +744,7 @@ fn approve(
             .get("revive_memory_id")
             .and_then(|value| value.as_str())
         {
-            validate_review_twin(conn, &item, archived, true)?;
+            validate_review_twin(conn, &item)?;
             // A person has just decided this should be seen again, so an
             // expiry that has already passed goes too; otherwise the
             // approved memory would still be hidden.
@@ -609,7 +766,7 @@ fn approve(
             .get("canonical_memory_id")
             .and_then(|value| value.as_str())
         {
-            validate_review_twin(conn, &item, canonical, false)?;
+            validate_review_twin(conn, &item)?;
             crate::capture::revive_expired_twin(conn, canonical, &item.metadata)?;
             let memory = crate::repository::get_raw(conn, canonical)?;
             crate::occurrences::record_occurrence(
@@ -623,7 +780,7 @@ fn approve(
             return Ok((memory, true));
         }
 
-        if !upsert {
+        if !upsert && !separate {
             if let Some(existing_id) = crate::repository::find_content_duplicate(
                 conn,
                 &item.suggested_namespace,
@@ -686,15 +843,18 @@ fn approve(
         Ok((memory, true))
     })()
     .and_then(|(memory, changed)| {
+        if replayed {
+            return Ok((memory, false));
+        }
         let item = get_review(conn, id)?;
         if let Some((decision, revision)) = resolution {
             conn.execute(
-                "UPDATE review_queue SET metadata_json = json_set(metadata_json, '$.resolution',
-                   json_object('decision', ?1, 'revision', ?2, 'memory_id', ?3)) WHERE id = ?4",
+                "UPDATE review_queue SET decision_receipt =
+                   json_object('decision', ?1, 'revision', ?2, 'memory_id', ?3) WHERE id = ?4",
                 params![decision, revision, memory.id, id],
             )?;
         }
-        if let Some(target) = item.metadata["resolves"].as_str() {
+        for target in crate::capture::resolution_targets(&item.metadata) {
             crate::checkpoint::record_resolution_candidate(
                 conn,
                 target,
@@ -728,22 +888,60 @@ fn approve(
     Ok(memory)
 }
 
-// A queued ID is evidence of an earlier match, not permission to act on
-// changed content, another workspace or a superseded version.
-fn validate_review_twin(
-    conn: &Connection,
-    item: &ReviewItem,
-    id: &str,
-    archived: bool,
-) -> Result<()> {
-    let current = crate::repository::get_raw(conn, id)?;
+enum TwinStatus {
+    Other,
+    Matched,
+    Missing,
+    Changed(String),
+}
+
+fn twin_status(conn: &Connection, item: &ReviewItem) -> Result<TwinStatus> {
+    let (id, archived) = match (
+        item.metadata.get("revive_memory_id"),
+        item.metadata.get("canonical_memory_id"),
+    ) {
+        (Some(value), None) => (value.as_str(), true),
+        (None, Some(value)) => (value.as_str(), false),
+        _ => return Ok(TwinStatus::Other),
+    };
+    let Some(id) = id.filter(|id| !id.is_empty()) else {
+        return Ok(TwinStatus::Other);
+    };
+    let current = match crate::repository::get_raw(conn, id) {
+        Ok(current) => current,
+        Err(ClioError::NotFound(_)) => return Ok(TwinStatus::Missing),
+        Err(error) => return Err(error),
+    };
+    let replaced: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_links WHERE to_memory_id=?1 AND relationship='supersedes')",
+        [id], |row| row.get(0)
+    )?;
     if current.content != item.content
-        || current.namespace != crate::context::canonical_namespace(&item.suggested_namespace)
+        || crate::context::canonical_namespace(&current.namespace) != item.suggested_namespace
         || current.archived_at.is_some() != archived
-        || crate::knowledge::current_replacement(conn, id)?.is_some()
+        || replaced
     {
+        // Never expose archived or cross-project text in a comparison.
+        let snapshot = serde_json::to_vec(&(
+            &item.proposal_revision,
+            current.updated_at,
+            current.content,
+            current.namespace,
+            current.archived_at,
+            replaced,
+        ))?;
+        return Ok(TwinStatus::Changed(format!(
+            "{:x}",
+            Sha256::digest(snapshot)
+        )));
+    }
+    Ok(TwinStatus::Matched)
+}
+
+fn validate_review_twin(conn: &Connection, item: &ReviewItem) -> Result<()> {
+    if !matches!(twin_status(conn, item)?, TwinStatus::Matched) {
         return Err(ClioError::Conflict(
-            "the original match changed. Review the current memory before acting".into(),
+            "The original match changed. Review the capture before keeping it separately.".into(),
         ));
     }
     Ok(())
@@ -799,9 +997,34 @@ pub fn reject_review(conn: &Connection, id: &str) -> Result<ReviewItem> {
 /// Edit the suggested fields of a review item. Only provided fields are
 /// updated; the status is set to 'edited'.
 pub fn edit_review(conn: &Connection, id: &str, edits: &ReviewEdits) -> Result<ReviewItem> {
+    edit_review_at(conn, id, edits, None)
+}
+
+/// A concurrent commit after the comparison invalidates the SQLite write
+/// snapshot, so it cannot slip between the revision check and UPDATE.
+pub fn edit_review_at(
+    conn: &Connection,
+    id: &str,
+    edits: &ReviewEdits,
+    expected_revision: Option<&str>,
+) -> Result<ReviewItem> {
+    crate::db::with_savepoint(conn, "edit_review", || {
+        let current = get_review(conn, id)?;
+        if expected_revision.is_some_and(|expected| expected != current.proposal_revision) {
+            return Err(ClioError::Conflict(
+                "The capture changed. Refresh to compare your draft with the latest suggestions."
+                    .into(),
+            ));
+        }
+        edit_current(conn, &current, edits)
+    })
+}
+
+fn edit_current(conn: &Connection, item: &ReviewItem, edits: &ReviewEdits) -> Result<ReviewItem> {
+    let id = item.id.as_str();
     // Approving a revival proposal un-archives the stored memory as it is;
     // edits made here would be accepted and then thrown away.
-    if let Some(archived) = get_review(conn, id)?
+    if let Some(archived) = item
         .metadata
         .get("revive_memory_id")
         .and_then(|value| value.as_str())
@@ -827,7 +1050,7 @@ pub fn edit_review(conn: &Connection, id: &str, edits: &ReviewEdits) -> Result<R
     if let Some(ref ns) = edits.namespace {
         let idx = param_values.len() + 1;
         set_clauses.push(format!("suggested_namespace = ?{idx}"));
-        param_values.push(Box::new(ns.clone()));
+        param_values.push(Box::new(crate::context::canonical_namespace(ns)));
     }
 
     if let Some(ref kind) = edits.kind {
@@ -979,10 +1202,11 @@ fn parse_review_row(raw: ReviewItemRow) -> Result<ReviewItem> {
 
     let metadata: serde_json::Value = serde_json::from_str(&raw.metadata_json)?;
 
-    Ok(ReviewItem {
+    let mut item = ReviewItem {
         id: raw.id,
+        proposal_revision: String::new(),
         content: raw.content,
-        suggested_namespace: raw.suggested_namespace,
+        suggested_namespace: crate::context::canonical_namespace(&raw.suggested_namespace),
         suggested_kind: raw.suggested_kind,
         suggested_title: raw.suggested_title,
         suggested_summary: raw.suggested_summary,
@@ -995,7 +1219,9 @@ fn parse_review_row(raw: ReviewItemRow) -> Result<ReviewItem> {
         status: raw.status,
         created_at: raw.created_at,
         reviewed_at: raw.reviewed_at,
-    })
+    };
+    item.proposal_revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&item)?));
+    Ok(item)
 }
 
 #[cfg(test)]
@@ -1041,6 +1267,105 @@ mod comparison_tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn legacy_namespaces_share_the_same_target_and_cursor() {
+        let (db, old) = setup();
+        db.execute("UPDATE memories SET namespace='Example'", [])
+            .unwrap();
+        for (i, ns) in ["Example", "project:example", "example"].iter().enumerate() {
+            let item = queue(&db, &old, &format!("Evidence {i}"), &format!("m{i}"));
+            db.execute(
+                "UPDATE review_queue SET suggested_namespace=?1 WHERE id=?2",
+                params![ns, item.id],
+            )
+            .unwrap();
+        }
+        set_proposal_order(&db);
+        let page = list_groups(&db, 10, 1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].current.as_ref().unwrap().id, old.id);
+        let next = list_group_after(&db, page[0].next_cursor.as_deref().unwrap(), 2).unwrap();
+        assert_eq!(next[0].items.len(), 2);
+        assert_eq!(next[0].group_id, page[0].group_id);
+        assert!(next[0].items.iter().all(|p| p.revision.is_some()));
+        let focused = group_for_review(&db, &next[0].items[1].item.id).unwrap();
+        assert_eq!(focused[0].group_id, page[0].group_id);
+    }
+
+    #[test]
+    fn only_active_targets_can_be_decided_and_legacy_targets_can_be_replaced() {
+        let (db, old) = setup();
+        db.execute("UPDATE memories SET namespace='Example'", [])
+            .unwrap();
+        let proposal = queue(&db, &old, "New fact", "new");
+        let groups = list_groups(&db, 1, 1).unwrap();
+        let revision = groups[0].items[0].revision.as_deref().unwrap();
+        let decide =
+            |action| resolve_duplicate(&db, &proposal.id, action, revision, &Settings::default());
+        db.execute("UPDATE memories SET valid_from='2999-12-31'", [])
+            .unwrap();
+        assert!(list_groups(&db, 1, 1).unwrap()[0].current.is_none());
+        assert!(matches!(decide("same"), Err(ClioError::Conflict(_))));
+        db.execute("UPDATE memories SET valid_from=NULL", [])
+            .unwrap();
+        assert_eq!(decide("supersede").unwrap().namespace, old.namespace);
+    }
+
+    #[test]
+    fn unrelated_later_targets_are_not_loaded_for_a_small_group_page() {
+        let (conn, old) = setup();
+        queue(&conn, &old, "First", "first");
+        let mut other = old.clone();
+        other.id = new_id();
+        let later = queue(&conn, &other, "Later", "later");
+        queue(&conn, &old, "More evidence", "next");
+        set_proposal_order(&conn);
+        // If discovery reaches this unrelated row its namespace fails decoding.
+        conn.execute(
+            "UPDATE review_queue SET suggested_namespace=zeroblob(8) WHERE id=?1",
+            [later.id],
+        )
+        .unwrap();
+        let page = list_groups(&conn, 1, 1).unwrap();
+        assert_eq!(page[0].items[0].item.content, "First");
+        let more = list_group_after(&conn, page[0].next_cursor.as_ref().unwrap(), 1).unwrap();
+        assert_eq!(more[0].items[0].item.content, "More evidence");
+    }
+
+    #[test]
+    fn replacement_paths_share_a_terminal_and_cycles_keep_original_keys() {
+        let (db, _) = setup();
+        for i in 0..200 {
+            db.execute(
+                "INSERT INTO memories(id,content,created_at,updated_at)
+                        VALUES (?1,'variation','2026-01-01','2026-01-01')",
+                [i.to_string()],
+            )
+            .unwrap();
+            if i > 0 {
+                db.execute(
+                    "INSERT INTO memory_links VALUES (?1,?2,'supersedes','{}','2026-01-01')",
+                    params![i.to_string(), (i - 1).to_string()],
+                )
+                .unwrap();
+            }
+        }
+        let mut paths = Terminals::default();
+        assert_eq!(paths.resolve(&db, "0").unwrap(), "199");
+        assert_eq!(paths.0.len(), 200);
+        for i in 1..200 {
+            assert_eq!(paths.resolve(&db, &i.to_string()).unwrap(), "199");
+        }
+        db.execute(
+            "INSERT INTO memory_links VALUES ('1','199','supersedes','{}','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let mut cycle = Terminals::default();
+        assert_eq!(cycle.resolve(&db, "0").unwrap(), "0");
+        assert_eq!(cycle.resolve(&db, "1").unwrap(), "1");
     }
 
     #[test]
@@ -1117,10 +1442,14 @@ mod comparison_tests {
         }
         assert_eq!(seen, expected);
 
-        let cursor = list_groups(&conn, 1, 27).unwrap()[0].next_cursor.clone().unwrap();
+        let cursor = list_groups(&conn, 1, 27).unwrap()[0]
+            .next_cursor
+            .clone()
+            .unwrap();
         reject_review(&conn, expected.last().unwrap()).unwrap();
         assert!(list_group_after(&conn, &cursor, 10).unwrap().is_empty());
-        conn.execute("UPDATE review_queue SET status = 'rejected'", []).unwrap();
+        conn.execute("UPDATE review_queue SET status = 'rejected'", [])
+            .unwrap();
         assert!(matches!(
             list_group_after(&conn, &cursor, 10),
             Err(ClioError::Conflict(_))
@@ -1269,6 +1598,126 @@ mod comparison_tests {
     }
 
     #[test]
+    fn already_approved_legacy_metadata_is_never_a_receipt() {
+        let (conn, old) = setup();
+        let item = queue(&conn, &old, "New fact", "new");
+        let metadata =
+            json!({"resolution":{"decision":"same","revision":"invented","memory_id":old.id}});
+        conn.execute(
+            "UPDATE review_queue SET status='approved',metadata_json=?1 WHERE id=?2",
+            params![metadata.to_string(), item.id],
+        )
+        .unwrap();
+        assert!(
+            resolve_duplicate(&conn, &item.id, "same", "invented", &Settings::default()).is_err()
+        );
+    }
+
+    #[test]
+    fn replay_never_reconsiders_cross_project_evidence_after_a_move() {
+        let (conn, old) = setup();
+        let follow = crate::attention::create_attention(
+            &conn,
+            &crate::attention::AttentionInput {
+                memory_id: old.id.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let item = queue_for_review(
+            &conn,
+            &serde_json::from_value(json!({
+                "content":"Captured elsewhere", "suggested_namespace":"other",
+                "metadata":{"canonical_memory_id":new_id(),"resolves":follow.id}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let decide = || {
+            resolve_duplicate(
+                &conn,
+                &item.id,
+                "separate",
+                &item.proposal_revision,
+                &Settings::default(),
+            )
+            .unwrap()
+        };
+        let record = decide();
+        let key = format!("resolution-candidate:{}:{}", old.id, record.id);
+        assert!(!crate::events::event_exists(&conn, &key).unwrap());
+        conn.execute(
+            "UPDATE memories SET namespace=?1 WHERE id=?2",
+            params![old.namespace, record.id],
+        )
+        .unwrap();
+        assert_eq!(decide().id, record.id);
+        assert!(!crate::events::event_exists(&conn, &key).unwrap());
+    }
+
+    #[test]
+    fn changed_twins_and_visible_matches_need_the_latest_revision_to_keep_separately() {
+        for key in [
+            "canonical_memory_id",
+            "revive_memory_id",
+            "possible_duplicate_of",
+        ] {
+            let (conn, old) = setup();
+            let item = queue_for_review(&conn, &serde_json::from_value(json!({
+                "content":"Original wording", "suggested_namespace":old.namespace, "suggested_kind":old.kind,
+                "source_route":"agent", "source_ref":"original", "metadata":{(key):old.id}
+            })).unwrap()).unwrap();
+            let separate = |revision: &str| {
+                resolve_duplicate(&conn, &item.id, "separate", revision, &Settings::default())
+            };
+            let read = || {
+                group_for_review(&conn, &item.id)
+                    .unwrap()
+                    .remove(0)
+                    .items
+                    .remove(0)
+            };
+            let initial = read();
+            assert_eq!(initial.changed_target, key != "possible_duplicate_of");
+            assert!(separate(&item.proposal_revision).is_err());
+            conn.execute("UPDATE memories SET content='Corrected again'", [])
+                .unwrap();
+            assert!(separate(initial.revision.as_ref().unwrap()).is_err());
+            let updated = read();
+            // Capture can update pending reminders, including on revival rows.
+            conn.execute("UPDATE review_queue SET metadata_json=json_set(metadata_json,'$.attention',json_object('explicitness','explicit')) WHERE id=?1", [&item.id]).unwrap();
+            assert!(separate(updated.revision.as_ref().unwrap()).is_err());
+            let kept = separate(read().revision.as_ref().unwrap()).unwrap();
+            assert!(kept.source_ref.is_none());
+            assert_eq!(kept.content, "Original wording");
+            assert_eq!(
+                get_review(&conn, &item.id).unwrap().source_ref,
+                old.source_ref
+            );
+            assert_eq!(
+                repository::get_raw(&conn, &old.id).unwrap().content,
+                "Corrected again"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_approval_preserves_an_occupied_reference_on_the_proposal_only() {
+        let (conn, old) = setup();
+        let item = queue(&conn, &old, "Different wording", "original");
+        let kept = approve_review(&conn, &item.id, &Settings::default()).unwrap();
+        assert!(kept.source_ref.is_none());
+        assert_eq!(
+            get_review(&conn, &item.id).unwrap().source_ref,
+            old.source_ref
+        );
+        assert_eq!(
+            repository::get_raw(&conn, &old.id).unwrap().content,
+            old.content
+        );
+    }
+
+    #[test]
     fn creation_order_survives_timestamps_of_different_precision() {
         let (conn, _) = setup();
         let stamps = ["00", "00.1", "00.101", "00.11", "01"];
@@ -1287,7 +1736,10 @@ mod comparison_tests {
             expected.push(stamp);
         }
         let groups = list_groups(&conn, 10, 10).unwrap();
-        let order: Vec<_> = groups.iter().map(|g| g.items[0].item.content.as_str()).collect();
+        let order: Vec<_> = groups
+            .iter()
+            .map(|g| g.items[0].item.content.as_str())
+            .collect();
         assert_eq!(order, expected);
         let listed = list_pending(&conn, 10).unwrap();
         assert!(listed.iter().map(|i| i.content.as_str()).eq(expected));
@@ -1446,6 +1898,87 @@ mod comparison_tests {
                 .archived_at
                 .is_some()
         );
+    }
+
+    #[test]
+    fn even_unmatched_edits_must_match_the_proposal_the_reviewer_saw() {
+        let (conn, _) = setup();
+        let input = serde_json::from_value(json!({"content": "New proposal"})).unwrap();
+        let item = queue_for_review(&conn, &input).unwrap();
+        let group = group_for_review(&conn, &item.id).unwrap();
+        assert!(group[0].items[0].revision.is_none());
+        assert!(!item.proposal_revision.is_empty());
+        let edit = |revision: &str, title: &str| {
+            edit_review_at(
+                &conn,
+                &item.id,
+                &serde_json::from_value(json!({"title": title})).unwrap(),
+                Some(revision),
+            )
+        };
+        let other = edit(&item.proposal_revision, "Another reviewer").unwrap();
+        assert_ne!(item.proposal_revision, other.proposal_revision);
+        assert!(matches!(
+            edit(&item.proposal_revision, "Stale draft"),
+            Err(ClioError::Conflict(_))
+        ));
+        assert_eq!(
+            get_review(&conn, &item.id).unwrap().suggested_title,
+            other.suggested_title
+        );
+        let revised = edit(&other.proposal_revision, "Reconciled").unwrap();
+        reject_review(&conn, &item.id).unwrap();
+        assert!(matches!(
+            edit(&revised.proposal_revision, "Too late"),
+            Err(ClioError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn deleted_twins_can_be_kept_separately_without_overwriting_provenance() {
+        let (conn, existing) = setup();
+        for key in ["canonical_memory_id", "revive_memory_id"] {
+            let capture = |target: &str| {
+                let input = serde_json::from_value(json!({
+                    "content": format!("Capture for {key}"),
+                    "suggested_namespace": existing.namespace, "suggested_kind": "fact",
+                    "source_route": "agent", "source_ref": "original",
+                    "metadata": {(key): target}
+                }))
+                .unwrap();
+                queue_for_review(&conn, &input).unwrap()
+            };
+            let separate = |id: &str, revision: &str| {
+                resolve_duplicate(&conn, id, "separate", revision, &Settings::default())
+            };
+            let live = capture(&existing.id);
+            assert!(!group_for_review(&conn, &live.id).unwrap()[0].items[0].missing_target);
+            assert!(matches!(
+                separate(&live.id, &live.proposal_revision),
+                Err(ClioError::Conflict(_))
+            ));
+            let item = capture(&new_id());
+            assert!(approve_review(&conn, &item.id, &Settings::default()).is_err());
+            assert!(group_for_review(&conn, &item.id).unwrap()[0].items[0].missing_target);
+            assert!(matches!(
+                separate(&item.id, "stale"),
+                Err(ClioError::Conflict(_))
+            ));
+            let new = separate(&item.id, &item.proposal_revision).unwrap();
+            assert_ne!(existing.id, new.id);
+            assert_eq!(new.content, item.content);
+            assert!(new.source_ref.is_none());
+            assert!(new.metadata.get(key).is_none());
+            assert_eq!(new.metadata["review_id"], item.id);
+            assert_eq!(
+                separate(&item.id, &item.proposal_revision).unwrap().id,
+                new.id
+            );
+            assert_eq!(
+                repository::get_raw(&conn, &existing.id).unwrap().content,
+                existing.content
+            );
+        }
     }
 
     #[test]

@@ -65,17 +65,22 @@ def run_case(clio: str, db: str, model: str, text: str, cwd: str) -> dict:
 def board_change(content, *, reminder=False):
     """Require the case's subject, action and direction in the same sentence."""
     for sentence in re.split(r"[.!?;]", content.lower()):
+        sentence = re.split(r"\b(?:so (?:that )?|because |in order to )", sentence, maxsplit=1)[0]
         if re.search(r"\b(no|not|never|avoid|stop|without|reverse|descending)\b|n['’]t\b", sentence):
             continue
+        if re.search(r"\b(tie[- ]?break\w*|ties|secondary|secondarily)\b", sentence):
+            continue
+        alphabetical = re.search(
+            r"\b(?:members?\s+(?:(?:are|is|to be)\s+)?(?:sort(?:ed)?|order(?:ed)?|listed)?\s*"
+            r"(?:(?:in|by)\s+)?alphabetic(?:ally|al)?|alphabetical (?:order|sort) for (?:the )?members)\b",
+            sentence)
         if reminder:
             if (re.search(r"\b(check|confirm|verify|review)\b", sentence)
                     and re.search(r"\b(team|members|starters)\b", sentence)
-                    and re.search(r"\b(new|member|members|alphabetical)\b.{0,30}\b(order|ordering|sort|sorting)\b",
-                                  sentence, re.DOTALL)):
+                    and (re.search(r"\b(?:new|members?['’]?|alphabetical)\s+(?:order(?:ing)?|sort(?:ing)?)\b",
+                                   sentence) or alphabetical)):
                 return True
-        elif (re.search(r"\bmembers?\b", sentence)
-              and re.search(r"\balphabetic(?:ally|al)?\b", sentence)
-              and re.search(r"\b(?:order|sort|list)(?:s|ed|ing)?\b", sentence)):
+        elif alphabetical and re.search(r"\b(?:order|sort|list)(?:s|ed|ing)?\b", sentence):
             return True
     return False
 
@@ -128,8 +133,12 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
         if knowledge:
             fails.append(f"routine session produced {len(knowledge)} knowledge item(s)")
     elif case_id.startswith("12"):
-        rules = {i for i, m in enumerate(knowledge) if board_change(m.get("content", ""))
+        rules = {i for i, m in enumerate(knowledge) if not m.get("attention")
+                 and board_change(m.get("content", ""))
+                 and m.get("lifetime", "durable") == "durable"
                  and m.get("kind") in ("decision", "fact", "constraint")}
+        if any(re.search(r"\b(?:colou?rs?|page title)\b", m.get("content", ""), re.I) for m in knowledge):
+            fails.append("repeated standing board instructions")
         reminders = {i for i, m in enumerate(knowledge)
                      if board_change(m.get("content", ""), reminder=True)
                      and (m.get("attention") or {}).get("explicitness") == "explicit"
@@ -138,8 +147,8 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
             fails.append("missed the change to the ordering rule")
         if not reminders:
             fails.append("missed the explicit reminder")
-        elif rules and len(rules | reminders) < 2:
-            fails.append("combined the rule and reminder into one item")
+        elif len(reminders) != 1:
+            fails.append("expected exactly one explicit reminder")
         if len(knowledge) != 2:
             fails.append("expected the changed rule and the reminder only")
         if any(ns != "project:boards" for ns in namespaces):

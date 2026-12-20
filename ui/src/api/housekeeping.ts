@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export interface Finding {
-  category: "duplicate" | "repository" | "workflow" | "contradiction" | "follow_up";
+  category: "duplicate" | "repository" | "workflow" | "contradiction" | "supersession" | "follow_up";
   namespace: string;
   reason: string;
   proposal: string;

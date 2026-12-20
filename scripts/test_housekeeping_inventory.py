@@ -38,6 +38,18 @@ class InventoryTest(unittest.TestCase):
             "projects": ["custom-project", "one-ticket", "original_name", "renamedrepo"],
         })
 
+    def test_nested_checkout_inside_an_ordinary_repository_directory(self):
+        repo = self.herd / "parent"
+        for folder in (".git", "tools/child/.git", ".worktrees/linked/.git", "vendor/ignored/.git"):
+            (repo / folder).mkdir(parents=True)
+        self.assertEqual(inventory.local(self.home), {
+            "complete": True, "projects": ["child", "linked", "parent"]
+        })
+
+    def test_repository_below_eight_levels_is_included(self):
+        (self.herd / ("nested/" * 8) / "example/.git").mkdir(parents=True)
+        self.assertEqual(inventory.local(self.home), {"complete": True, "projects": ["example"]})
+
     def test_manifest_only_workspace_keeps_nested_repositories(self):
         workspace = self.herd / "team"
         (workspace / "service/.git").mkdir(parents=True)

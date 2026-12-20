@@ -365,3 +365,32 @@ for (const kept of [[], ['kept']]) {
     assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), kept);
   });
 }
+
+test('a newer pin lookup removes a superseded memory from an older active list', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['old']));
+  const store = setup(t, (command, { memoryId }) => {
+    if (command === 'cmd_recent') return page([row('old'), row('current')]);
+    return row(memoryId, { knowledge_state: 'superseded' });
+  });
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.deepEqual(store.items.map(item => item.id), ['current']);
+  assert.equal(store.total, 1);
+  assert.equal(store.navigableItems.some(item => item.id === 'old'), false);
+});
+
+test('a delayed active page cannot restore a pin already confirmed as replaced', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['old']));
+  let finish;
+  const store = setup(t, (command, { memoryId }) => {
+    if (command === 'cmd_recent') return new Promise(resolve => { finish = resolve; });
+    return row(memoryId, { knowledge_state: 'superseded' });
+  });
+  const pending = store.loadRecent();
+  await store.refreshPins();
+  finish(page([row('old'), row('current')]));
+  await pending;
+  assert.deepEqual(store.items.map(item => item.id), ['current']);
+  assert.equal(store.total, 1);
+  assert.equal(store.canLoadMore, false);
+});

@@ -6,7 +6,7 @@ import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 import { mountSetup, memory } from '../../test/setup.mjs';
 const { default: InboxView } = await import('../views/InboxView.vue');
 beforeEach(() => { localStorage.clear(); setActivePinia(createPinia()); });
-function review(overrides = {}) { return { id: 'review-one', content: 'Original captured text', suggested_namespace: 'clio', suggested_kind: 'custom-kind', suggested_title: 'Review this', suggested_summary: null, suggested_tags: ['original'], suggested_importance: 3, suggested_confidence: 0.4, status: 'pending', created_at: '2026-09-04T12:00:00Z', source_route: 'desktop', source_ref: null, metadata: {}, reviewed_at: null, ...overrides }; }
+function review(overrides = {}) { return { id: 'review-one', proposal_revision: 'original', content: 'Original captured text', suggested_namespace: 'clio', suggested_kind: 'custom-kind', suggested_title: 'Review this', suggested_summary: null, suggested_tags: ['original'], suggested_importance: 3, suggested_confidence: 0.4, status: 'pending', created_at: '2026-09-04T12:00:00Z', source_route: 'desktop', source_ref: null, metadata: {}, reviewed_at: null, ...overrides }; }
 async function setup(t, handler, withMount = false) {
   assert.ok(InboxView, 'An actionable review inbox is required');
   mockIPC((command, args) => {
@@ -108,7 +108,7 @@ test('clearing an existing title sends an empty string without clearing unchange
   const view = await setup(t, (command, args) => {
     if (command === 'cmd_inbox_groups') return [review()];
     if (command === 'cmd_inbox_edit') {
-      assert.deepEqual(args, { reviewId: 'review-one', title: '' });
+      assert.deepEqual(args, { reviewId: 'review-one', expectedRevision: 'original', title: '' });
       return review({ suggested_title: '', status: 'edited' });
     }
     throw new Error(command);
@@ -472,4 +472,94 @@ test('saving a new kind keeps the edited item visible even beyond the oldest 100
   assert.equal(view.selectedGroup.value.group_id, 'new');
   assert.equal(view.draft.value.kind, 'decision');
   assert.equal(view.dirty.value, false);
+});
+
+test('a conflict refresh keeps the draft and shows the conflicting server suggestion before retry', async t => {
+  let current = review();
+  let saves = 0;
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_groups') return [current];
+    assert.equal(command, 'cmd_inbox_edit');
+    saves++;
+    if (saves === 1) {
+      assert.equal(args.expectedRevision, 'original');
+      current = review({ suggested_title: 'Their title', suggested_summary: 'Their summary', proposal_revision: 'edited' });
+      throw Error('The capture changed. Refresh to compare.');
+    }
+    assert.deepEqual(args, { reviewId: 'review-one', title: 'My title', expectedRevision: 'edited' });
+    return review({ ...current, suggested_title: args.title, proposal_revision: 'saved' });
+  });
+  view.draft.value.title = 'My title';
+  assert.equal(await view.saveSuggestions(), false);
+  await view.load();
+  assert.equal(view.draft.value.title, 'My title');
+  assert.equal(view.draft.value.summary, 'Their summary');
+  assert.deepEqual(view.serverValues.value, [{ field: 'title', value: 'Their title' }]);
+  assert.equal(await view.saveSuggestions(), true);
+  assert.equal(view.selected.value.proposal_revision, 'saved');
+  assert.equal(localStorage.getItem('clio-inbox-draft'), null);
+});
+
+test('a restart retrieves a draft by ID even when its group is outside the first 100', async t => {
+  localStorage.setItem('clio-inbox-draft', JSON.stringify({
+    version: 1, draft: { reviewId: 'moved', edits: { title: 'Recovered title' } },
+  }));
+  const view = await setup(t, (_, { reviewId }) => reviewId === 'moved'
+    ? [{ group_id: 'new', items: [review({ id: 'moved', suggested_kind: 'decision' })] }]
+    : Array.from({ length: 100 }, (_, i) => review({ id: String(i) })));
+  assert.equal(view.selected.value.id, 'moved');
+  assert.equal(view.draft.value.title, 'Recovered title');
+  assert.equal(view.draft.value.kind, 'decision');
+  assert.equal(view.dirty.value, true);
+});
+
+test('refresh retains suggestions even if another reviewer has resolved the capture', async t => {
+  let resolved = false;
+  const view = await setup(t, () => resolved ? [] : [review()]);
+  view.draft.value.title = 'Retain me';
+  resolved = true;
+  await view.load();
+  assert.equal(view.selected.value, null);
+  assert.equal(view.recovery.value.edits.title, 'Retain me');
+  assert.match(localStorage.getItem('clio-inbox-draft'), /Retain me/);
+});
+
+test('a deleted match can be kept separately using its proposal revision', async t => {
+  let resolved = false;
+  const view = await setup(t, (command, args) => {
+    if (command === 'cmd_inbox_groups') return resolved ? [] : [review({ missing_target: true })];
+    assert.equal(command, 'cmd_inbox_resolve');
+    assert.deepEqual(args, { reviewId: 'review-one', decision: 'separate', revision: 'original' });
+    resolved = true;
+    return memory();
+  });
+  await view.resolveItem('separate');
+  assert.equal(view.items.value.length, 0);
+  assert.ok(resolved);
+});
+
+for (const changed of [false, true]) {
+  test(`keep separately submits the displayed revision for a ${changed ? 'changed twin' : 'live comparison'}`, async t => {
+    let resolved = false;
+    const view = await setup(t, (command, args) => {
+      if (command === 'cmd_inbox_groups') return resolved ? [] : [review({
+        changed_target: changed, revision: 'displayed',
+        metadata: changed ? { canonical_memory_id: 'original' } : { possible_duplicate_of: 'target' },
+      })];
+      assert.equal(command, 'cmd_inbox_resolve');
+      assert.deepEqual(args, { reviewId: 'review-one', decision: 'separate', revision: 'displayed' });
+      resolved = true;
+      return memory();
+    });
+    await view.approve();
+    assert.ok(resolved);
+  });
+}
+
+test('pending revival shows current reminder first and preserves older suggestions', async t => {
+  const view = await setup(t, () => [review({ metadata: {
+    attention: { explicitness: 'explicit', due_at: '2026-07-03' },
+    additional_attention: [{ explicitness: 'suggested', due_at: '2026-07-01' }],
+  } })]);
+  assert.deepEqual(view.reminderDetails.value, ['Requested · Due 2026-07-03', 'Suggested · Due 2026-07-01']);
 });

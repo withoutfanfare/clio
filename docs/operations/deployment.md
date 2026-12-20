@@ -528,6 +528,27 @@ clio-healthcheck --test
 Alerts currently go to a shared alerts channel borrowed from another application.
 CLIO-OPS-006 covers moving Clio onto its own channel.
 
+### Optional weekly project digests
+
+The [working-set preview](../guides/housekeeping.md#preview-the-50-memory-working-set)
+can run against a verified snapshot before migration. It requires the new
+CLI. Keep `scoring.working_memory` disabled until the proposed changes
+have been reviewed. Update the recovery helpers on Atlas and the recovery
+Mac before migrating to schema 020 or 021.
+
+After activation, this optional crontab entry on the database host would
+refresh eligible local digests each Sunday at 05:35 in the host's time zone.
+It is separate from the Mac's read-only housekeeping schedule.
+
+```cron
+35 5 * * 0 "$HOME/.local/bin/clio" --local --db-path "$HOME/.local/share/clio/memory.db" housekeeping digest --all-projects --if-due
+```
+
+The sweep writes only the derived cache and never calls a provider.
+Read a project's current result with
+`clio --local --db-path "$HOME/.local/share/clio/memory.db" housekeeping digest --namespace project:clio --show`.
+An empty or stale selection has no current result.
+
 ## Off-host backups and independent checks
 
 Deployment snapshots stay on Atlas. The following jobs are opt-in. The
@@ -593,8 +614,12 @@ needs free space for one copy of the database. The Mac pins the existing SSH hos
 recipient. Atlas takes a SQLite online copy in RAM, validates it and pipes
 the encrypted bytes to the Mac. The private key stays on the Mac. This mode
 requires a Mac with a named local rclone backend on a separate encrypted
-volume. Set the working directory to a private directory on that volume
-and use a relative destination such as `vault:generations`. Set both the
+volume. Use an absolute destination such as
+`vault:/Users/dannyharding/.local/share/clio-recovery/generations`. Update
+the helpers on both hosts together. The Mac sends its configured database
+path over SSH and Atlas verifies that it matches the active database.
+The next locked stream removes an interrupted copy from its private RAM
+directory before starting. Set both the
 recipient and identity on the Mac. It verifies decryption before publishing
 each generation. Schedule all four jobs there, with no backup cron on Atlas.
 Use a separate offline copy of the identity for disaster recovery.
@@ -603,7 +628,7 @@ Run the jobs manually before scheduling. Source the corresponding environment
 file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
 
 - `--backup` takes a read-only SQLite online backup, checks the independent
-  file for integrity, references, a supported schema (018 or 019),
+  file for integrity, references, a supported schema (018 through 021),
   stored knowledge (archived included) and working inbox, tag, link, attention, checkpoint and search queries, encrypts
   it, uploads just the ciphertext and checks the downloaded bytes against
   the original ciphertext digest. Settings, credentials and hooks stay out
@@ -618,7 +643,9 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   digest, decrypts it in a private temporary directory and repeats the
   standalone SQLite checks. It never opens the live database or writes back.
   The temporary files are removed on exit. A real restore is a separate
-  human operation during a controlled outage.
+  human operation during a controlled outage. To test a previous copy
+  when the newest is damaged, run `python3 "$HOME/bin/clio-recovery.py" --drill "$generation"`
+  with the exact encrypted filename. This does not clear a failed freshness check.
 - `--rotate-backups` requires a fresh newest generation and checks both
   newest generations as in the drill before
   expiring older matching `clio-v1-<UTC>-<digest>.db.age` objects beyond

@@ -484,6 +484,20 @@ value is rejected before the patch is applied.
 
 ## `memory_recall`
 
+The optional `tier` filter accepts `working`, `long_term`, `protected` or
+`all`. The first three select only current project records in that tier.
+`all` removes the tier restriction and keeps other visibility filters.
+With no tier, [working memory](settings.md#project-working-memory) limits
+routine listings to the first 50 ordinary memories per project plus protected
+records when enabled. An explicit text search can find long-term records,
+as can `memory_search`. Listing a tier does not enable the policy.
+Historical recall with `include_expired: true` bypasses the working set
+unless the caller explicitly chooses a tier.
+
+```json
+{ "namespace": "project:ai", "tier": "long_term", "limit": 10, "response_format": "json" }
+```
+
 Ordinary recall, recent lists, semantic search and context briefs exclude expired
 memories (including linked expansion). CLI recall/search/recent accept
 `--include-expired`; MCP equivalents accept `include_expired: true` for history.
@@ -1206,7 +1220,9 @@ Repeat sightings and explicit commitments are exempt from the session budget.
 Clio also exempts the first piece of completion evidence per follow-up in
 the session. The target must be open or snoozed and belong to the same
 workspace or be global. A memory ID and its follow-up ID share this
-exemption.
+exemption. If the first proposal is rejected, the earliest surviving
+evidence takes its place. A shared revival can carry evidence for several
+follow-ups. Approval rechecks each one and records candidates only.
 
 1. Preflight: if a checkpoint for `(source, session_id, cursor)` exists, return its stored result with `replayed: true` — the model is not called
 2. Otherwise distil `text` with the configured capture model outside both the write transaction and the shared SQLite mutex
@@ -1750,6 +1766,7 @@ The `handoff` preset requires `query` (a ticket id or topic) and assembles a pic
 | Preset | Sections |
 |---|---|
 | `project-brief` | Recent Decisions, Active Constraints, Recent Activity |
+| `long-term` | The current cached digest of related long-term records for one project |
 | `person-brief` | Key Facts, Recent Notes |
 | `decision-history` | Decisions (ordered by created_at) |
 | `active-constraints` | Constraints (non-archived) |
@@ -1757,9 +1774,22 @@ The `handoff` preset requires `query` (a ticket id or topic) and assembles a pic
 | `handoff` | Directly Relevant, Active Constraints, Recent Receipts matching the query or ticket tag (requires `query`) |
 | `custom` | Search Results (uses `query` for FTS) |
 
-### Structured response (JSON format)
+The `long-term` preset requires working memory to be enabled. This read
+never generates a digest or sends text to a provider. Markdown shows
+statements with their source IDs. JSON and compact responses return
+`namespace`, `generated_at`, `model` and `document`. Each section in
+`document.sections` has a heading and statements containing `text` and
+`cites`. A missing or stale digest returns `null` in either structured format.
 
 ```json
+{ "namespace": "project:ai", "preset": "long-term", "response_format": "json" }
+```
+
+### Structured response for other presets
+
+The outline below abbreviates the memory records inside `items`.
+
+```text
 {
   "namespace": "project:ai",
   "preset": "project-brief",
@@ -1791,6 +1821,9 @@ with current knowledge.
 
 `action` is required. Every write needs the full `review_id`. For `same` or
 `supersede`, also pass the selected proposal's `revision` from `groups`.
+For `edit`, pass the proposal's own `proposal_revision` as `expected_revision`
+to guard against concurrent edits, even without a comparison target.
+For `separate`, pass the comparison's `revision` for an existing match, including a `changed_target`. For `missing_target`, pass `proposal_revision` as `revision`.
 
 ```json
 { "action": "groups", "limit": 10, "response_format": "json" }
@@ -1816,6 +1849,7 @@ with current knowledge.
 {
   "action": "edit",
   "review_id": "01954d70-cf20-7d42-bb3b-ff2f0f0de123",
+  "expected_revision": "<proposal_revision from groups>",
   "namespace": "project:ai",
   "kind": "decision",
   "title": "Updated title",
@@ -1826,7 +1860,8 @@ with current knowledge.
 
 ### Defaults
 
-- `action`: required (`list` | `groups` | `same` | `supersede` | `approve` | `reject` | `edit`)
+- `action`: required (`list` | `groups` | `same` | `supersede` | `separate` | `approve` | `reject` | `edit`)
+- `expected_revision` (edit only) is optional for older clients. Omission skips the proposal revision check.
 - `limit`: `20` (items for `list`, up to 100 groups for `groups`)
 - `proposal_limit` (groups only): `10` per group, at most `100`
 - `proposal_cursor` (groups only): absent, for the first page of every group
@@ -1839,7 +1874,8 @@ with current knowledge.
 - JSON lists normally return an array. With `include_status_scope: true`, the response is `{ "items": [...], "includes_edited": true }`.
 - `groups` returns proposals oldest first. It divides 100 slots equally among the returned groups, rounding down. The per-group limit is the smaller of that share and `proposal_limit`.
 - With `review_id`, `groups` returns just that pending or edited proposal and its comparison, even outside the first page. JSON returns an empty array if no unresolved proposal matches. Omit `proposal_cursor` when using `review_id`.
-- Each JSON group contains `group_id`, `current` and `items`. Markdown includes the stored and proposed summaries when available. Each item has its review fields plus `reason` (`possible_update` or `possible_conflict`) and `revision`. Without a valid comparison, `current`, `reason` and `revision` are null.
+- Each JSON group contains `group_id`, `current` and `items`. Markdown includes the stored and proposed titles and summaries when available. Each item has its review fields plus `reason` (`possible_update` or `possible_conflict`) and `revision`. Without a valid comparison, `current`, `reason` and `revision` are null.
+- Both `list` and `groups` provide `proposal_revision`. A grouped capture with `missing_target: true` can use `separate` to create an independent memory after a deleted match. The operation never overwrites an existing provenance match.
 - A group with more evidence includes `next_cursor`. Pass that opaque value as `proposal_cursor` to get the proposals that follow in that group alone. Match pages by `group_id`. Decisions on earlier proposals do not move the cursor. An empty array means nothing follows. A conflict means the group has changed, so request `groups` again without a cursor.
 - `same` records a sighting of the current memory. `supersede` stores a replacement linked to the old version. Each approves only the selected proposal and returns the resulting memory as JSON. Repeating a committed decision with the same revision returns the same memory, so a lost reply is safe to retry.
 - `approve`: creates a memory from the suggested fields via
@@ -1854,6 +1890,8 @@ with current knowledge.
 
 - unknown `action`
 - a write without `review_id`
+- `edit` with an outdated `expected_revision`. Retrieve the capture by ID and compare the current suggestions with the draft.
+- `separate` without the matching comparison or missing-target revision
 - `same` or `supersede` with a missing or stale revision, or an unavailable target. Refresh `groups` and check the comparison again.
 - review item not found, or already approved/rejected
 

@@ -1715,6 +1715,7 @@ fn bulk_link_expansion_returns_linked_memories() {
         &conn,
         &RecallQuery {
             query: Some("apples".into()),
+            tier: None,
             namespace: None,
             kind: None,
             tags: vec![],

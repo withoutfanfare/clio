@@ -37,3 +37,4 @@ pub mod title;
 pub mod usage;
 mod validate;
 pub mod work_reports;
+pub mod working_memory;

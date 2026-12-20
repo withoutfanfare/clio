@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -41,9 +42,9 @@ class PreviewScheduleTest(unittest.TestCase):
         with patch.object(scheduler, "REPORTS", self.home), patch.dict(os.environ, env), \
                 patch.object(sys, "argv", ["preview", "--scheduled", *args]), \
                 patch.object(scheduler, "snapshot") as snapshot, \
-                patch.object(subprocess, "run") as run, patch("os.umask"), \
+                patch.object(subprocess, "run"), patch.object(scheduler, "read_report") as run, patch("os.umask"), \
                 patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
-            run.return_value.stdout = json.dumps(self.report).encode()
+            run.return_value = json.dumps(self.report).encode()
             scheduler.main()
             return snapshot, run
 
@@ -58,6 +59,68 @@ class PreviewScheduleTest(unittest.TestCase):
         with patch.object(Path, "stat", stat), self.assertRaisesRegex(ValueError, "volume changed"):
             self.run_job()
         self.assertFalse(self.latest.exists())
+
+    def test_invalid_warnings_cannot_be_published_or_block_recovery(self):
+        self.report["warnings"] = [None]
+        with self.assertRaisesRegex(ValueError, "Invalid report"):
+            self.run_job()
+        self.assertFalse(self.latest.exists())
+        self.latest.write_text(json.dumps(self.report))
+        self.report["warnings"] = []
+        snapshot, _ = self.run_job()
+        snapshot.assert_called_once()
+        self.assertEqual(json.loads(self.latest.read_text()), self.report)
+
+    def test_unusable_previous_report_is_only_replaced_on_success(self):
+        for previous in (b'{"generated_at":"unknown"}', b'{"generated_at":null}', b'[]', b'{'):
+            self.latest.write_bytes(previous)
+            with patch.dict(self.report, scanned=0), self.assertRaises(ValueError):
+                self.run_job()
+            self.assertEqual(previous, self.latest.read_bytes())
+            _, run = self.run_job()
+            self.assertIn("quarterly", run.call_args.args[0])
+            self.assertEqual(json.loads(self.latest.read_bytes()), self.report)
+
+    def test_report_size_and_timeout_stop_running_children(self):
+        def run(code, timeout=5):
+            return scheduler.read_report([sys.executable, "-c", code], timeout)
+        with patch.object(scheduler, "MAX_REPORT", 10):
+            self.assertEqual(run("import sys; sys.stderr.write('x'*100000); print('123456789')"), b'123456789\n')
+            with self.assertRaisesRegex(ValueError, "too large"):
+                run("import time; print('1234567890',flush=True); time.sleep(30)")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run("import time; time.sleep(30)", 0.1)
+            with self.assertRaises(subprocess.CalledProcessError):
+                run("raise SystemExit(1)")
+
+    def test_launch_agent_replaces_previous_success_log_even_without_environment(self):
+        plist = Path(__file__).with_name("com.clio.housekeeping.plist")
+        command = plistlib.loads(plist.read_bytes())["ProgramArguments"]
+        log = self.home / "Library/Application Support/Clio/Housekeeping/last-run.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("success")
+        proc = subprocess.run(command, env={"HOME": str(self.home)}, capture_output=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("recovery.env", log.read_text())
+        self.assertNotIn("success", log.read_text())
+
+    def test_working_set_preview_is_local_and_never_advances_schedule(self):
+        self.latest.write_text("unchanged")
+        env = {"TMPDIR": str(self.home), "CLIO_SCRATCH_DEVICE": str(self.home.stat().st_dev)}
+        with patch.object(scheduler, "REPORTS", self.home), patch.dict(os.environ, env), \
+                patch.object(sys, "argv", ["preview", "--working-set"]), \
+                patch.object(scheduler, "snapshot"), patch("os.umask"), \
+                patch.object(subprocess, "run") as publish, patch.object(scheduler, "read_report") as run, \
+                patch("sys.stdout", io.StringIO()):
+            run.return_value = b'{"preview_only":true,"cap":50,"projects":[]}'
+            scheduler.main()
+            publish.assert_called_once()
+            run.assert_called_once()
+            self.assertEqual(run.call_args_list[0].args[0][-2:], ["housekeeping", "working-set"])
+            self.assertNotIn("--review-limit", run.call_args_list[0].args[0])
+            self.assertEqual(self.latest.read_text(), "unchanged")
+            with self.assertRaises(ValueError):
+                scheduler.preview("working-set", Path("clio"), review_limit=1)
 
     def test_scheduled_runs_cannot_use_paid_review(self):
         for flags in (["--review-limit", "1"], ["--terra"], ["--review-limit", "1", "--terra"]):

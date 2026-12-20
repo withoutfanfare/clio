@@ -845,6 +845,16 @@ fn append_linked_memories(
         return Ok(());
     }
 
+    // Links can cross project boundaries. Check each target in its own pool.
+    if let Some(filter) = crate::working_memory::filter(q, None) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT m.id FROM memories m JOIN json_each(?1) ids ON ids.value=m.id WHERE 1=1 {filter}"
+        ))?;
+        let allowed = stmt.query_map([serde_json::to_string(&order)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+        order.retain(|id| allowed.contains(id));
+    }
+
     // Batch-fetch all linked memories in one query, reapplying the parent
     // query's archive/expiry eligibility.
     let fetched = get_many_eligible(
@@ -1380,6 +1390,10 @@ fn append_filters(
         let idx = params.len() + 1;
         sql.push_str(&format!(" AND m.namespace = ?{idx}"));
         params.push(Box::new(ns.clone()));
+    }
+
+    if let Some(filter) = crate::working_memory::filter(q, q.namespace.as_ref().map(|_| params.len())) {
+        sql.push_str(&filter);
     }
 
     if let Some(ref kind) = q.kind {

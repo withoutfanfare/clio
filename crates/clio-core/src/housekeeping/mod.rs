@@ -9,6 +9,7 @@ use std::path::Path;
 #[cfg(feature = "capture")]
 mod review;
 mod similarity;
+mod supersession;
 #[cfg(feature = "capture")]
 pub use review::advise;
 
@@ -52,10 +53,16 @@ struct Record {
     importance: i32,
     open: bool,
     source: String,
+    skip_supersession: bool,
+    private: bool,
+    questioned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
+    // Old previews did not retain privacy metadata. Keep them local.
+    #[serde(default)]
+    pub provider_eligible: bool,
     pub id: String,
     pub title: String,
     pub excerpt: String,
@@ -87,7 +94,7 @@ pub struct Report {
     pub findings: Vec<Finding>,
 }
 
-fn sensitive(value: &str) -> bool {
+pub(crate) fn sensitive(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     [
         "[withheld]",
@@ -122,8 +129,15 @@ fn sensitive(value: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+        || lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            word == "pin" || word.strip_prefix("pin").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        || lower.match_indices(':').any(|(i,_)| lower[..i].trim_end().ends_with("cookie"))
         // Short command arguments can carry credentials even without a label.
-        || (lower.contains("redis-cli") || lower.contains("valkey-cli")) && lower.contains("-a")
+        || (lower.contains("redis-cli") || lower.contains("valkey-cli"))
+            && (lower.contains("-a") || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "auth"))
+        || (lower.contains("docker") || lower.contains("podman"))
+            && lower.contains("login") && lower.contains("-p")
         || lower.contains("mysql") && lower.contains("-p")
         || lower.contains("curl") && (lower.contains("-u") || lower.contains("--user"))
         // Eight numeric groups, including a recovery key with no label.
@@ -138,7 +152,7 @@ fn sensitive(value: &str) -> bool {
 }
 
 // Omit sensitive-looking material from the evidence, even in the private report.
-fn snippet(value: &str, limit: usize) -> String {
+pub(crate) fn snippet(value: &str, limit: usize) -> String {
     if sensitive(value) {
         return "[withheld]".into();
     }
@@ -155,17 +169,33 @@ impl Finding {
         let records = rows
             .iter()
             .map(|r| Evidence {
+                provider_eligible: !r.private
+                    && !sensitive(&r.title)
+                    && !sensitive(&r.content)
+                    && !sensitive(&r.source),
                 id: r.id.clone(),
-                title: snippet(
-                    if r.title.trim().is_empty() {
-                        &r.content
-                    } else {
-                        &r.title
-                    },
-                    140,
-                ),
-                excerpt: snippet(&r.content, 340),
-                source: snippet(&r.source, 60),
+                title: if r.private {
+                    "[withheld]".into()
+                } else {
+                    snippet(
+                        if r.title.trim().is_empty() {
+                            &r.content
+                        } else {
+                            &r.title
+                        },
+                        140,
+                    )
+                },
+                excerpt: if r.private {
+                    "[withheld]".into()
+                } else {
+                    snippet(&r.content, 340)
+                },
+                source: if r.private {
+                    "[withheld]".into()
+                } else {
+                    snippet(&r.source, 60)
+                },
                 kind: r.kind.clone(),
                 importance: r.importance,
                 updated_at: r.updated_at.clone(),
@@ -196,12 +226,21 @@ pub fn preview(path: &Path, cadence: Cadence, inventory: Option<&Inventory>) -> 
 fn scan(conn: &Connection, cadence: Cadence, inventory: Option<&Inventory>) -> Result<Report> {
     let generated_at = crate::models::now_utc();
     let mut stmt=conn.prepare(&format!("SELECT m.id,m.namespace,m.kind,coalesce(m.title,''),m.content,m.updated_at,
-        m.importance,coalesce(a.status IN ('open','snoozed'),0),coalesce(m.source,'')
+        m.importance,coalesce(a.status IN ('open','snoozed'),0),coalesce(m.source,''),
+        CASE WHEN json_valid(m.metadata_json) THEN
+            json_type(m.metadata_json,'$.private') IS NOT NULL
+            OR json_type(m.metadata_json,'$.sensitive') IS NOT NULL
+        ELSE 1 END,
+        CASE WHEN json_valid(m.metadata_json) THEN coalesce(json_extract(m.metadata_json,'$.pinned')=1,0) ELSE 0 END
+        OR EXISTS (SELECT 1 FROM memory_tags t WHERE t.memory_id=m.id AND t.tag='pinned'),
+        EXISTS (SELECT 1 FROM memory_events e WHERE e.memory_id=m.id
+                   AND e.event_type='feedback' AND e.reason IN ('stale','wrong') AND {})
         FROM memories m LEFT JOIN attention_items a ON a.memory_id=m.id
         WHERE m.archived_at IS NULL AND (m.valid_until IS NULL OR julianday(m.valid_until)>julianday(?1))
         AND (m.valid_from IS NULL OR julianday(m.valid_from)<=julianday(?1))
         AND coalesce(m.source,'') != ?2 {}
-        ORDER BY m.namespace,m.updated_at DESC,m.id",crate::knowledge::CURRENT_SQL))?;
+        ORDER BY m.namespace,m.updated_at DESC,m.id",
+        crate::knowledge::FEEDBACK_FOR_REVISION,crate::knowledge::CURRENT_SQL))?;
     let rows = stmt
         .query_map(
             [
@@ -219,6 +258,11 @@ fn scan(conn: &Connection, cadence: Cadence, inventory: Option<&Inventory>) -> R
                     importance: r.get(6)?,
                     open: r.get(7)?,
                     source: r.get(8)?,
+                    private: r.get(9)?,
+                    questioned: r.get(11)?,
+                    skip_supersession: r.get::<_, bool>(9)?
+                        || r.get::<_, bool>(10)?
+                        || r.get::<_, bool>(11)?,
                 })
             },
         )?
@@ -227,17 +271,19 @@ fn scan(conn: &Connection, cadence: Cadence, inventory: Option<&Inventory>) -> R
     for row in &rows {
         groups.entry(&row.namespace).or_default().push(row);
     }
+    let mut warnings = Vec::new();
     let mut report = Report {
         generated_at,
         cadence,
         scanned: rows.len(),
         namespaces: groups.len(),
-        warnings: vec![],
         findings: similarity::scan(
             conn,
             &rows,
             matches!(cadence, Cadence::Historical | Cadence::Quarterly),
+            &mut warnings,
         )?,
+        warnings,
     };
     let now = time::OffsetDateTime::now_utc();
     let tasks = attention(conn)?;
@@ -248,6 +294,7 @@ fn scan(conn: &Connection, cadence: Cadence, inventory: Option<&Inventory>) -> R
         repositories(&groups, inventory, now, &mut report);
         workflows(conn, &groups, &mut report)?;
     }
+    supersession::scan(conn, &groups, &mut report)?;
     report.findings.sort_by(|a, b| {
         (&a.category, &a.namespace, &a.records[0].id).cmp(&(
             &b.category,
@@ -433,7 +480,7 @@ fn corroboration<'a>(record: &Record, candidates: &Signals<'a>, since: &str) -> 
 fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
     let mut index = Signals::default();
     for &r in group {
-        if r.open || r.kind == "task" {
+        if r.open || r.questioned || r.kind == "task" {
             continue;
         }
         let text = format!("{} {}", r.title, r.content).to_lowercase();
@@ -480,6 +527,17 @@ fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
         }
     }
     index
+}
+
+#[test]
+fn disputed_evidence_cannot_corroborate_completion() {
+    let mut r = Record {
+        content: "Copper invoice reconciliation verified".into(),
+        ..Default::default()
+    };
+    assert_eq!(signals(&[&r], &["verified"]).records.len(), 1);
+    r.questioned = true;
+    assert!(signals(&[&r], &["verified"]).records.is_empty());
 }
 
 fn follow_ups(

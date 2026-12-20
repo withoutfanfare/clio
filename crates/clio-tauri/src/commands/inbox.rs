@@ -89,8 +89,10 @@ pub async fn cmd_inbox_resolve(
     decision: String,
     revision: String,
 ) -> Result<Memory, CommandError> {
-    if !matches!(decision.as_str(), "same" | "supersede") {
-        return Err(CommandError::Core("Choose same or supersede.".into()));
+    if !matches!(decision.as_str(), "same" | "supersede" | "separate") {
+        return Err(CommandError::Core(
+            "Choose same, supersede or separate.".into(),
+        ));
     }
     if let Some(remote) = app.state::<AppState>().remote() {
         return remote.call_json(
@@ -178,6 +180,7 @@ pub async fn cmd_inbox_reject(
 pub async fn cmd_inbox_edit(
     state: State<'_, AppState>,
     review_id: String,
+    expected_revision: String,
     namespace: Option<String>,
     kind: Option<String>,
     title: Option<String>,
@@ -185,6 +188,11 @@ pub async fn cmd_inbox_edit(
     tags: Option<Vec<String>>,
     importance: Option<i32>,
 ) -> Result<ReviewItem, CommandError> {
+    if expected_revision.is_empty() {
+        return Err(CommandError::Core(
+            "Update the backend and refresh the capture before editing it.".into(),
+        ));
+    }
     if importance.is_some_and(|value| !(1..=5).contains(&value)) {
         return Err(CommandError::Core(
             "Importance must be between 1 and 5.".into(),
@@ -192,12 +200,13 @@ pub async fn cmd_inbox_edit(
     }
     if let Some(remote) = state.remote() {
         return remote.call_json("memory_inbox", serde_json::json!({
-            "action": "edit", "review_id": review_id, "namespace": namespace,
+            "action": "edit", "review_id": review_id, "expected_revision": expected_revision,
+            "namespace": namespace,
             "kind": kind, "title": title, "summary": summary, "tags": tags, "importance": importance,
         })).await;
     }
     let app = state.local()?;
-    Ok(clio_core::review::edit_review(
+    Ok(clio_core::review::edit_review_at(
         &app.conn,
         &review_id,
         &ReviewEdits {
@@ -209,5 +218,6 @@ pub async fn cmd_inbox_edit(
             importance,
             confidence: None,
         },
+        Some(&expected_revision),
     )?)
 }

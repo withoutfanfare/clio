@@ -14,6 +14,21 @@ const groups = ref<InboxGroup[]>([]);
 const items = computed(() => groups.value.flatMap(group => group.items));
 const selectedId = ref<string | null>(null);
 const selected = computed(() => items.value.find(item => item.id === selectedId.value) ?? null);
+const reminderDetails = computed(() => {
+  const metadata = selected.value?.metadata;
+  if (!metadata || !Array.isArray(metadata.additional_attention)) return [];
+  const labels = {
+    due_at: "Due", remind_at: "Remind me", owner: "Owner", trigger: "Trigger",
+    waiting_on: "Waiting on", completion_condition: "Complete when",
+  };
+  return [metadata.attention, ...metadata.additional_attention].map(reminder => {
+    if (!reminder || typeof reminder !== "object") return "";
+    const fields = Object.entries(labels)
+      .filter(([key]) => typeof reminder[key] === "string" && reminder[key].trim())
+      .map(([key, label]) => label + " " + reminder[key]);
+    return [reminder.explicitness === "explicit" ? "Requested" : "Suggested", ...fields].join(" · ");
+  }).filter(Boolean);
+});
 const selectedGroup = computed(() => groups.value.find(group => group.items.some(item => item.id === selectedId.value)));
 // The group whose next page "Load more evidence" fetches: the open one first.
 const unfinishedGroup = computed(() => selectedGroup.value?.next_cursor ? selectedGroup.value : groups.value.find(group => group.next_cursor));
@@ -39,7 +54,7 @@ const comparison = computed(() => {
 const loading = ref(false);
 const loadError = ref<string | null>(null);
 const error = ref<string | null>(null);
-type Decision = "approve" | "reject" | "same" | "supersede";
+type Decision = "approve" | "reject" | "same" | "supersede" | "separate";
 const busy = ref<"save" | Decision | null>(null);
 const confirmingReject = ref(false);
 const confirmingReplacement = ref(false);
@@ -71,9 +86,22 @@ const changes = computed<ReviewEditsInput>(() => {
   return edits;
 });
 const dirty = computed(() => Object.keys(changes.value).length > 0);
+// A refresh rebases only the fields edited locally. Show the current values
+// before the reviewer chooses whether to replace them with the retained draft.
+const serverValues = computed(() => {
+  const item = selected.value;
+  if (!item || !recovered.value) return [];
+  const values = {
+    namespace: item.suggested_namespace, kind: item.suggested_kind,
+    title: item.suggested_title, summary: item.suggested_summary,
+    tags: item.suggested_tags.join(", "), importance: item.suggested_importance,
+  };
+  return (Object.keys(changes.value) as (keyof typeof values)[])
+    .map(field => ({ field, value: values[field] || "(empty)" }));
+});
 const recoveryStatus = computed(() => {
   if (!recovery.value) return null;
-  if (selectedId.value !== recovery.value.reviewId) return `An unsaved draft for capture ${recovery.value.reviewId} is not in the loaded queue. Load more evidence or refresh to retry, or explicitly discard it before reviewing another capture.`;
+  if (selectedId.value !== recovery.value.reviewId) return `An unsaved draft for capture ${recovery.value.reviewId} is not in the loaded queue. It may already have been reviewed. Refresh to retry, or discard the draft before reviewing another capture.`;
   if (recoveryError.value) return "Unsaved suggestions remain in this view.";
   return recovered.value ? "Recovered unsaved suggestions. Review them before saving." : "Unsaved suggestions are retained locally until saved or explicitly discarded.";
 });
@@ -177,7 +205,7 @@ function selectItem(item: ReviewItem | undefined) {
 }
 
 function discardRecovery(): boolean {
-  if (busy.value || !clearRecovery()) return false;
+  if (busy.value || loading.value || !clearRecovery()) return false;
   if (selected.value) resetDraft(selected.value);
   error.value = null;
   saved.value = false;
@@ -219,8 +247,24 @@ function appendEvidence([next]: ReviewGroup[], cursor: string) {
   });
 }
 
-async function load(cursor?: string) {
-  if (dirty.value) {
+// A moved or later-page proposal may no longer be among the oldest groups.
+async function includeFocused(page: ReviewGroup[], id: string) {
+  if (page.some(group => group.items.some(item => item.id === id))) return;
+  const [focused] = await api.inboxGroups(undefined, id);
+  if (focused?.items.length !== 1 || focused.items[0].id !== id) return;
+  const group = page.find(group => group.group_id && group.group_id === focused.group_id);
+  if (!group) {
+    page.push(focused);
+    return;
+  }
+  if (group.current?.id !== focused.current?.id || group.current?.updated_at !== focused.current?.updated_at) {
+    throw new Error("The comparison changed while refreshing. Try again.");
+  }
+  group.items.push(focused.items[0]);
+}
+
+async function load(cursor?: string, savedId?: string) {
+  if (dirty.value && cursor) {
     error.value = "Save or discard your suggestion changes before refreshing.";
     return;
   }
@@ -230,6 +274,11 @@ async function load(cursor?: string) {
   try {
     const result = await api.inboxGroups(cursor);
     if (current !== request) return;
+    const focus = recovery.value?.reviewId ?? savedId;
+    if (!cursor && focus) {
+      await includeFocused(result, focus);
+      if (current !== request) return;
+    }
     groups.value = cursor ? appendEvidence(result, cursor) : result;
     error.value = null;
     confirmingReject.value = false;
@@ -239,9 +288,10 @@ async function load(cursor?: string) {
       restoreRecovery(recoveredItem);
       return;
     }
-    const currentItem = items.value.find(item => item.id === selectedId.value);
+    const currentItem = items.value.find(item => item.id === (savedId ?? selectedId.value));
+    selectedId.value = currentItem?.id ?? null;
     if (currentItem) resetDraft(currentItem);
-    else selectedId.value = null;
+    else if (savedId) loadError.value = "Suggestions saved. This capture is no longer in the review queue.";
   } catch (e) {
     if (current === request) {
       const group = cursor && groups.value.find(group => group.next_cursor === cursor);
@@ -251,41 +301,6 @@ async function load(cursor?: string) {
   } finally {
     if (current === request) loading.value = false;
   }
-}
-
-// Refresh without losing the capture under review, which may have come from a
-// later page of its group.
-async function reloadAround(id: string) {
-  const found = () => items.value.find(item => item.id === id);
-  await load();
-  if (!active || loadError.value) return;
-  if (!found()) {
-    // Editing the kind or namespace can put the new group outside this page.
-    try {
-      const [focused] = await api.inboxGroups(undefined, id);
-      if (!active) return;
-      if (focused?.items.length !== 1 || focused.items[0].id !== id) {
-        throw new Error("This capture is no longer in the review queue.");
-      }
-      const group = groups.value.find(group => group.group_id && group.group_id === focused.group_id);
-      if (group) {
-        if (group.current?.id !== focused.current?.id || group.current?.updated_at !== focused.current?.updated_at) {
-          invalidateComparison(group);
-          throw new Error("The comparison changed. Refresh the inbox.");
-        }
-        group.items.push(focused.items[0]);
-      } else {
-        groups.value.push(focused);
-      }
-    } catch (e) {
-      if (active) loadError.value = `Suggestions saved. Could not reload this capture: ${e}`;
-      return;
-    }
-  }
-  const item = found();
-  if (!item) return;
-  selectedId.value = id;
-  resetDraft(item);
 }
 
 async function checkEarlier(group: InboxGroup, item: ReviewGroup["items"][number]) {
@@ -314,10 +329,11 @@ async function saveSuggestions(): Promise<boolean> {
       await checkEarlier(selectedGroup.value, selected.value);
       if (!active) return false;
     }
-    const updated = await api.inboxEdit(id, changes.value);
+    if (!selected.value.proposal_revision) throw new Error("Update the backend before editing captures.");
+    const updated = await api.inboxEdit(id, changes.value, selected.value.proposal_revision);
     if (!active) return true;
     // A saved suggestion invalidates any previous comparison revision.
-    const needsComparison = !!selected.value?.metadata.possible_duplicate_of;
+    const needsComparison = !!selected.value.metadata.possible_duplicate_of || !!selected.value.metadata.canonical_memory_id || selected.value.missing_target || selected.value.changed_target;
     for (const group of groups.value) {
       group.items = group.items.map(item => item.id === id ? updated : item);
     }
@@ -327,7 +343,7 @@ async function saveSuggestions(): Promise<boolean> {
     confirmingReplacement.value = false;
     if (needsComparison) {
       if (selectedGroup.value) invalidateComparison(selectedGroup.value);
-      await reloadAround(id);
+      await load(undefined, id);
     }
     saved.value = true;
     return true;
@@ -358,7 +374,8 @@ async function resolveItem(action: Decision) {
     return;
   }
   const id = selected.value.id;
-  const revision = selected.value.revision;
+  const revision = action === "separate" && !selected.value.revision
+    ? selected.value.proposal_revision : selected.value.revision;
   const group = selectedGroup.value;
   const resolvingRecovery = recovery.value;
   busy.value = action;
@@ -368,11 +385,16 @@ async function resolveItem(action: Decision) {
       await checkEarlier(group, selected.value);
       if (!active) return;
     }
-    if (action === "same" || action === "supersede") {
+    if (action === "same" || action === "supersede" || action === "separate") {
       if (!revision) throw new Error("Refresh the comparison first.");
       await api.inboxResolve(id, action, revision);
       store.invalidateSearchCache();
-      store.pushToast(action === "same" ? "Recorded another sighting" : "Replaced the memory and retained its history", "success");
+      const messages = {
+        same: "Recorded another sighting",
+        supersede: "Replaced the memory and retained its history",
+        separate: "Kept the capture as a new memory",
+      };
+      store.pushToast(messages[action], "success");
     } else if (action === "approve") {
       const memory = await api.inboxApprove(id);
       store.invalidateSearchCache();
@@ -398,14 +420,18 @@ async function resolveItem(action: Decision) {
     saved.value = false;
     await load();
   } catch (e) {
-    if (group && (action === "same" || action === "supersede")) invalidateComparison(group);
+    if (group && (action === "same" || action === "supersede" || action === "separate")) invalidateComparison(group);
     error.value = `Could not ${action} this capture. Refresh to check its status. ${e}`;
   } finally {
     busy.value = null;
   }
 }
 
-async function approve() { await resolveItem("approve"); }
+async function approve() {
+  const item = selected.value;
+  await resolveItem(item?.missing_target || item?.changed_target || item?.metadata.possible_duplicate_of
+    ? "separate" : "approve");
+}
 async function reject() { await resolveItem("reject"); }
 
 onMounted(() => load());
@@ -416,7 +442,7 @@ onUnmounted(() => { active = false; request++; });
   <div class="inbox-view">
     <header class="inbox-header">
       <SHeading :level="1">Review inbox</SHeading>
-      <SButton variant="ghost" size="sm" :disabled="loading || !!busy || dirty" @click="load()">{{ loading ? "Refreshing…" : "Refresh" }}</SButton>
+      <SButton variant="ghost" size="sm" :disabled="loading || !!busy" @click="load()">{{ loading ? "Refreshing…" : dirty ? "Refresh and keep draft" : "Refresh" }}</SButton>
     </header>
     <p class="inbox-scope">All workspaces on {{ store.connectionStatus?.label || "the configured backend" }} · unresolved captures, oldest first</p>
     <p class="inbox-scope">{{ items.length }} captures loaded in {{ groups.length }} groups · oldest groups and any capture just edited. Each decision applies to one capture.</p>
@@ -426,7 +452,14 @@ onUnmounted(() => { active = false; request++; });
     <div v-if="recoveryStatus || recoveryError" class="recovery-notice">
       <p v-if="recoveryStatus" role="status">{{ recoveryStatus }}</p>
       <p v-if="recoveryError" class="inbox-error" role="alert">{{ recoveryError }}</p>
-      <SButton v-if="recoveryBlocked || (recovery && (!selected || !dirty))" variant="ghost" size="sm" :disabled="!!busy" @click="discardRecovery">Discard retained inbox draft</SButton>
+      <template v-if="serverValues.length">
+        <p>Current suggestions that differ from your draft</p>
+        <p v-for="entry in serverValues" :key="entry.field"><strong>{{ entry.field }}</strong> · {{ entry.value }}</p>
+      </template>
+      <template v-if="recovery && !selected">
+        <p v-for="(value, field) in recovery.edits" :key="field"><strong>{{ field }}</strong> · {{ value }}</p>
+      </template>
+      <SButton v-if="recoveryBlocked || (recovery && (!selected || !dirty))" variant="ghost" size="sm" :disabled="!!busy || loading" @click="discardRecovery">Discard retained inbox draft</SButton>
     </div>
     <p v-if="!loading && !loadError && !items.length" class="inbox-empty">No captures await review.</p>
 
@@ -465,10 +498,17 @@ onUnmounted(() => { active = false; request++; });
           <pre class="capture-content">{{ comparison.prefix }}<mark>{{ comparison.previous }}</mark>{{ comparison.suffix }}</pre>
           <strong :class="{ 'inbox-error': selected.reason === 'possible_conflict' }">{{ selected.reason === 'possible_conflict' ? 'Possible conflict' : 'Possible update' }}</strong>
         </template>
+        <p v-else-if="selected.changed_target" class="inbox-scope">The original match changed. You can keep this capture separately without changing the original.</p>
+        <p v-else-if="selected.missing_target" class="inbox-scope">The original was deleted. You can keep this capture as a new memory.</p>
         <p v-else-if="selectedGroup?.needsRefresh || selected.metadata.possible_duplicate_of" class="inbox-error">The current memory is unavailable for comparison. Refresh before deciding.</p>
         <h3 class="field-label">Captured content</h3>
         <pre v-if="comparison" class="capture-content">{{ comparison.prefix }}<mark>{{ comparison.proposed }}</mark>{{ comparison.suffix }}</pre>
         <pre v-else class="capture-content">{{ selected.content }}</pre>
+        <template v-if="reminderDetails.length">
+          <h3 class="field-label">Reminder on approval</h3>
+          <p>{{ reminderDetails[0] }}</p>
+          <p v-for="(detail, index) in reminderDetails.slice(1)" :key="index">Other reminder · {{ detail }}</p>
+        </template>
         <p class="approval-destination">Approval destination: <strong>{{ draft.namespace }}</strong> · <strong>{{ draft.kind }}</strong></p>
 
         <fieldset class="review-fields" :disabled="!!busy || loading">
@@ -498,11 +538,11 @@ onUnmounted(() => { active = false; request++; });
           <SButton :disabled="!!busy || dirty || loading" @click="resolveItem('supersede')">Confirm replacement</SButton>
         </div>
         <div v-else class="review-actions">
-          <template v-if="selected.revision">
+          <template v-if="selected.revision && !selected.changed_target">
             <SButton :disabled="!!busy || dirty || loading" @click="resolveItem('same')">Record as already known</SButton>
             <SButton variant="ghost" :disabled="!!busy || dirty || loading" @click="resolveItem('supersede')">Replace current memory…</SButton>
           </template>
-          <SButton :disabled="!!busy || dirty || loading || selectedGroup?.needsRefresh" @click="approve">{{ busy === 'approve' ? "Approving…" : selected.metadata.possible_duplicate_of ? "Keep separately" : "Approve capture" }}</SButton>
+          <SButton :disabled="!!busy || dirty || loading || selectedGroup?.needsRefresh" @click="approve">{{ busy === 'approve' ? "Approving…" : selected.missing_target || selected.changed_target || selected.metadata.possible_duplicate_of ? "Keep separately" : "Approve capture" }}</SButton>
           <SButton variant="ghost" :disabled="!!busy || dirty || loading || selectedGroup?.needsRefresh" @click="reject">Reject…</SButton>
         </div>
       </SCard>
@@ -516,7 +556,7 @@ onUnmounted(() => { active = false; request++; });
 .inbox-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .inbox-scope, .inbox-empty { color: var(--color-text-secondary); font-size: 13px; }
 .inbox-error { color: var(--color-danger); font-size: 13px; }
-.recovery-notice { padding: var(--space-3); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-sm); font-size: 13px; }
+.recovery-notice { overflow-wrap: anywhere; padding: var(--space-3); border: 1px solid var(--color-border-subtle); border-radius: var(--radius-sm); font-size: 13px; }
 .inbox-layout { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 2fr); gap: var(--space-4); align-items: start; }
 .inbox-list { display: flex; flex-direction: column; gap: var(--space-2); max-height: 75vh; overflow-y: auto; }
 .review-list-item { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-3); text-align: left; border: 1px solid var(--color-border-subtle); border-radius: var(--radius-md); background: var(--colour-surface-panel); color: var(--color-text-primary); cursor: pointer; }

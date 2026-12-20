@@ -611,6 +611,56 @@ const MIGRATIONS: &[Migration] = &[
                 AND json_type(metadata_json, '$.possible_duplicate_of') = 'text';
         "#,
     },
+    Migration {
+        version: "020_working_memory_digests",
+        // Keep derived summaries out of the original records and the search index.
+        sql: r#"
+            CREATE TABLE working_memory_digests (
+                namespace TEXT PRIMARY KEY,
+                generated_at TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                model TEXT NOT NULL,
+                document_json TEXT NOT NULL CHECK (json_valid(document_json))
+            );
+            CREATE TABLE working_memory_digest_runs (
+                namespace TEXT PRIMARY KEY,
+                claimed_at TEXT NOT NULL
+            );
+            CREATE TRIGGER discard_digest_on_delete AFTER DELETE ON memories
+            BEGIN
+                DELETE FROM working_memory_digests WHERE namespace=OLD.namespace
+                    AND EXISTS (SELECT 1 FROM json_tree(document_json) WHERE atom=OLD.id);
+            END;
+            CREATE TRIGGER discard_digest_on_correction
+            AFTER UPDATE OF content, summary, namespace, archived_at, metadata_json ON memories
+            BEGIN
+                DELETE FROM working_memory_digests WHERE namespace=OLD.namespace
+                    AND EXISTS (SELECT 1 FROM json_tree(document_json) WHERE atom=OLD.id);
+            END;
+        "#,
+    },
+    Migration {
+        version: "021_review_decisions",
+        sql: r#"
+            ALTER TABLE review_queue ADD COLUMN decision_receipt TEXT
+                CHECK (decision_receipt IS NULL OR json_valid(decision_receipt));
+            CREATE INDEX idx_review_pending_order ON review_queue (
+                rtrim(created_at, 'Z') || ' ' || id
+            ) WHERE status IN ('pending','edited');
+            CREATE INDEX idx_review_legacy_targets ON review_queue (
+                json_extract(metadata_json, '$.possible_duplicate_of'),
+                suggested_kind, suggested_namespace
+            ) WHERE status IN ('pending','edited') AND json_valid(metadata_json)
+                AND json_type(metadata_json, '$.possible_duplicate_of') = 'text'
+                AND instr(suggested_namespace, ':')=0;
+            CREATE TABLE distillation_receipts (
+                source TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                results_json TEXT NOT NULL,
+                PRIMARY KEY(source,source_ref)
+            );
+        "#,
+    },
 ];
 
 /// Run all pending migrations inside a transaction.

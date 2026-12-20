@@ -11,7 +11,7 @@
 # Usage:
 #   scripts/clio-healthcheck.sh          # check, alert on change
 #   scripts/clio-healthcheck.sh --test   # send a test alert and exit
-#   scripts/clio-healthcheck.sh --backup | --check-backup | --drill | --rotate-backups
+#   scripts/clio-healthcheck.sh --backup | --check-backup | --drill [filename] | --rotate-backups
 #   scripts/clio-healthcheck.sh --check-spool  # Mac client only
 # See docs/operations/deployment.md for recovery configuration and scheduling.
 #
@@ -25,7 +25,11 @@
 set -uo pipefail
 umask 077
 
-CLIO_DB_PATH="${CLIO_DB_PATH:-$HOME/.local/share/clio/memory.db}"
+if [[ "${CLIO_PULL_ATLAS:-}" == 1 && "$OSTYPE" == darwin* ]]; then
+  CLIO_DB_PATH="${CLIO_DB_PATH:-$HOME/Library/Application Support/clio/memory.db}"
+else
+  CLIO_DB_PATH="${CLIO_DB_PATH:-$HOME/.local/share/clio/memory.db}"
+fi
 DB_DIR="$(dirname "$CLIO_DB_PATH")"
 CLIO_AUTOLINK_LOG="${CLIO_AUTOLINK_LOG:-$DB_DIR/auto-link.log}"
 CLIO_AUTOLINK_MAX_AGE="${CLIO_AUTOLINK_MAX_AGE:-7800}"
@@ -87,7 +91,7 @@ if [[ "${1:-}" == "--test" ]]; then
 fi
 
 subject="background work"
-if [[ $# -gt 1 || ( $# -eq 1 && -z "${1:-}" ) ]]; then
+if [[ $# -gt 2 || ( $# -eq 2 && "$1" != "--drill" ) || ( $# -eq 1 && -z "${1:-}" ) ]]; then
   echo "expected a single healthcheck option or no arguments" >&2
   exit 2
 fi
@@ -97,15 +101,20 @@ case "${1:-}" in
     # An unrelated successful check must never clear a failed backup alert.
     state_dir="${CLIO_RECOVERY_STATE_DIR:-$HOME/.local/state/clio}"
     CLIO_STATE_FILE="$state_dir/${1#--}-state"
+    if [[ $# -eq 2 ]]; then
+      # A successful older drill must not clear a failed latest-generation drill.
+      CLIO_STATE_FILE="$state_dir/selected-drill-state"
+      subject="selected recovery drill"
+    fi
     mkdir -p "$state_dir" || problems+=("cannot create recovery alert directory")
     export CLIO_DB_PATH CLIO_SPOOL
-    python3 "$(dirname "$0")/clio-recovery.py" "$1"
-    case $? in
-      0) ;;
-      # Distinct wording, so a stalled job that dies alerts again.
-      3) problems+=("$subject failed. A capture job is dead-lettered and will not be retried. Inspect the local job log.") ;;
-      *) problems+=("$subject failed. Inspect the local job log.") ;;
-    esac
+    if [[ "$1" == "--check-spool" ]]; then
+      if ! faults="$(python3 "$(dirname "$0")/clio-recovery.py" "$1")"; then
+        problems+=("$subject failed. ${faults:-Capture monitor unavailable}. Inspect the local job log.")
+      fi
+    elif ! python3 "$(dirname "$0")/clio-recovery.py" "$@"; then
+      problems+=("$subject failed. Inspect the local job log.")
+    fi
     ;;
   "") ;;
   *) echo "unknown healthcheck option" >&2; exit 2 ;;

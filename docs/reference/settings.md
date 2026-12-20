@@ -158,6 +158,7 @@ unless the app also implements their full validation and recovery workflows.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
+| `working_memory` | bool | `false` | Restrict routine project recall to up to 50 working memories plus protected knowledge. Enables project digests. |
 | `decay_lambda` | float | `0.01` | Exponential decay rate (0.0 = disabled, 0.01 = 75% at 30 days) |
 | `access_boost_weight` | float | `0.1` | Weight for access frequency boost (0.0 = disabled) |
 | `min_similarity` | float | `0.35` | Lowest cosine similarity a semantic search result may have. Weaker matches are dropped, so an unrelated query returns nothing rather than the least-bad guess. `0.0` disables the floor |
@@ -169,6 +170,29 @@ unless the app also implements their full validation and recovery workflows.
 | `quiet_similarity` | float | `0.45` | Fused retrieval returns nothing for a namespace when the most similar memory in it is below this cosine similarity **and** no keyword match either shares three of the query's chosen terms (all of them, when the query has fewer) or contains an identifier the query names. Any-word matching always finds something; with nothing close in meaning and no agreement between the query's words, that something is noise. An exact identifier match is never quietened. One agreeing match opens the gate for every match in that namespace; keeping only the matches that agree on their own account was measured and scored worse. The rule needs the semantic side to have run and compared at least one memory: with `fusion` off, a missing backend, a failed embedding, an overrun budget or a store without embeddings, nothing is quietened. `0.0` switches the rule off |
 | `dedup_similarity` | float | `0.85` | While a resume brief chooses its Relevant knowledge, a candidate is skipped when its stored embedding is at least this similar to an item already chosen, and the next candidate takes the slot. Uses stored vectors only, and compares them only when the same model produced both. Where the two have no vectors to compare (one has none, or it is unreadable, or the models differ), the same title makes a copy; a shared title does not when the vectors disagree, because different facts are often filed under one heading. Applies to the brief's Relevant knowledge, not to `memory_search` or `clio search` results. `0.0` keeps copies |
 | `importance_clamp` | float | `3.0` | Bound on how far importance moves a ranking score. The importance multiplier is `importance / 3` (0.33 for importance 1, 1.67 for importance 5); it is clamped to `1/x ..= x`. `3.0` leaves it whole, `1.25` holds it to 0.8–1.25, `1.0` (or less) ignores importance. Applies wherever the composite score is used: keyword recall, recent listings and semantic results. Has no effect when `decay_lambda` is `0.0`, which disables the whole composite |
+
+### Project working memory
+
+Review the [private preview](../guides/housekeeping.md#preview-the-50-memory-working-set)
+before enabling `scoring.working_memory` on the database host. Turning the
+setting off restores unrestricted routine recall. Neither transition rewrites
+the original memories. The switch alone never schedules work or calls a model.
+
+With the switch on, unqueried recall, background resume sections and project
+briefs use the working set. A text query can still find long-term knowledge.
+The cap applies per `project:` namespace before sorting and pagination.
+Tasks, constraints, preferences, open or snoozed follow-ups and the project
+consolidation stay eligible outside the cap. A shared `pinned` tag or
+`metadata.pinned: true` also protects a record. Desktop-only pins remain
+local to their browser storage.
+
+Clio ranks ordinary records by update time, adjusting by seven days per
+importance point above or below three. A deliberate read in the last 14
+days on this revision substitutes the read time plus 14 days. A useful
+verdict adds 30 days. Records flagged wrong or stale rank behind others.
+Feedback applies only to the reviewed revision. Automatic briefs never
+count as deliberate reads. The normal result ordering still applies
+within the selected tier.
 
 ## daemon
 

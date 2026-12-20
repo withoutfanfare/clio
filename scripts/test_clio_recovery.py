@@ -1,6 +1,7 @@
 """Run with Python, age and rclone. No external hosts, credentials or real databases."""
 
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -38,9 +39,9 @@ class TestRecovery(unittest.TestCase):
             CLIO_BACKUP_KEEP="2", CLIO_BACKUP_IDENTITY=str(self.identity),
         )
 
-    def invoke(self, option, success=True, **overrides):
+    def invoke(self, option, success=True, *args, **overrides):
         result = subprocess.run(
-            ["bash", str(CHECK), option], env={**self.env, **overrides}, cwd=self.root,
+            ["bash", str(CHECK), option, *args], env={**self.env, **overrides}, cwd=self.root,
             text=True, capture_output=True, timeout=30,
         )
         output = result.stdout + result.stderr
@@ -132,14 +133,23 @@ class TestRecovery(unittest.TestCase):
         self.assertTrue(old.exists())
         unrelated = self.remote / "unrelated.db.age"
         unrelated.write_text("keep")
+        malformed = self.remote / ("clio-v1-99991232T120000Z-" + old.name.split("-")[-1])
+        malformed.write_text("keep")
         self.invoke("--backup")
         self.invoke("--backup")
+        self.invoke("--check-backup")
+        self.invoke("--drill")
         self.invoke("--rotate-backups", False, CLIO_BACKUP_KEEP="1")
-        newest = max(self.remote.glob("clio-*.db.age"))
+        newest = max(p for p in self.remote.glob("clio-*.db.age") if p != malformed)
         original = newest.read_bytes()
         newest.write_bytes(b"bad data")
         self.invoke("--check-backup", False)
         self.invoke("--rotate-backups", False)
+        self.invoke("--drill", False)
+        self.assertIn("Drill passed for 20200101", self.invoke("--drill", True, old.name))
+        self.invoke("--drill", False, "../" + old.name)
+        self.invoke("--drill", False, malformed.name)
+        self.invoke("--rotate-backups", False, old.name)
         self.assertTrue(old.exists())
         newest.write_bytes(original)
         wrong_key = self.root / "other-identity"
@@ -148,7 +158,8 @@ class TestRecovery(unittest.TestCase):
         self.assertTrue(old.exists())
         self.invoke("--rotate-backups")
         self.assertFalse(old.exists())
-        self.assertEqual(2, len(list(self.remote.glob("clio-*.db.age"))))
+        self.assertEqual("keep", malformed.read_text())
+        self.assertEqual(3, len(list(self.remote.glob("clio-*.db.age"))))
         self.assertEqual("keep", unrelated.read_text())
         self.assertEqual(("private fixture",), db.execute("SELECT id FROM memories").fetchone())
 
@@ -170,13 +181,35 @@ class TestRecovery(unittest.TestCase):
         self.env.update(CLIO_PULL_ATLAS="1", CLIO_RECOVERY_LOCAL_TEST="0",
                         PATH=str(self.root) + os.pathsep + self.env["PATH"],
                         CLIO_BACKUP_RECIPIENT=recipient)
+        self.env.pop("CLIO_DB_PATH")
+        settings = self.root / "Library/Application Support/clio/clio-settings.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_text(json.dumps({"remote": {"host": "atlas", "db_path": str(live)}}))
+        self.assertIn("dedicated named", self.invoke("--backup", False))
+        self.env.update(CLIO_BACKUP_REMOTE="fixture:" + str(self.remote))
         self.invoke("--backup", False)
         self.assertFalse(self.remote.exists())
         ssh.write_text(f"""#!/bin/sh
-exec "{sys.executable}" -c 'import runpy,sys
-runpy.run_path(sys.argv[1])["stream_backup"](sys.argv[-1], "{self.root}")' "{CHECK.with_name("clio-recovery.py")}" "$@"
+export CLIO_DB_PATH="$FAKE_ATLAS_DB"
+exec "{sys.executable}" -c 'import runpy,sys,pathlib
+assert sys.argv[-2]=="--stream-configured"
+runpy.run_path(sys.argv[1])["stream_backup"](sys.argv[-1], pathlib.Path(sys.stdin.read()), "{self.root}")' "{CHECK.with_name("clio-recovery.py")}" "$@"
 """)
+        self.source.touch()
+        self.invoke("--backup", False, FAKE_ATLAS_DB=str(self.source))  # disagreement
+        self.env["FAKE_ATLAS_DB"] = str(live)
+        self.invoke("--backup", False, CLIO_REMOTE_DB_PATH=str(self.source))
+        self.assertFalse(self.remote.exists())
+        stream = self.root / f"clio-stream-{os.getuid()}"
+        stream.mkdir(mode=0o700)
+        snapshot = stream / "snapshot.db"
+        snapshot.write_bytes(b"abandoned")
+        with (stream / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.invoke("--backup", False)
+            self.assertEqual(snapshot.read_bytes(), b"abandoned")
         self.invoke("--backup")
+        self.assertFalse(snapshot.exists())
         self.invoke("--check-backup")
         self.invoke("--drill")
 
@@ -213,6 +246,12 @@ module['main']('--backup')
         self.assertIn("Expired processing", self.invoke("--check-spool", False))
         claimed.rename(self.spool / "dead" / claimed.name)
         self.assertIn("Dead capture", self.invoke("--check-spool", False))
+        claimed.touch()
+        os.utime(claimed, (time.time() - 2000,) * 2)
+        queued.write_text(json.dumps({"digest": "private fixture", "created_at": "2020-01-01T00:00:00Z"}))
+        damage = self.invoke("--check-spool", False)
+        for label in ("Dead capture", "Expired processing lease", "Stalled capture"):
+            self.assertIn(label, damage)
 
 
 if __name__ == "__main__":

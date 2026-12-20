@@ -15,6 +15,29 @@ fn record(db: &Connection, id: &str, project: &str, content: &str) {
 }
 
 #[test]
+fn explicitly_private_evidence_is_withheld_from_duplicate_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    for id in ["private", "sensitive"] {
+        record(&db, id, "project:test", "Unannounced date");
+        db.execute(
+            "UPDATE memories SET metadata_json=json_object(id,1) WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    }
+    let report = preview(&path, Cadence::Historical, None).unwrap();
+    assert_eq!(report.findings.len(), 1);
+    assert!(
+        report.findings[0]
+            .records
+            .iter()
+            .all(|r| !r.provider_eligible && r.excerpt == "[withheld]")
+    );
+}
+
+#[test]
 fn preview_never_creates_or_migrates_a_store() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("missing.db");

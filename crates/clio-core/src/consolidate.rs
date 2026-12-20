@@ -370,7 +370,7 @@ pub fn consolidate(
 
     // A correction can arrive while the model is working. Check under the
     // same savepoint as publication without holding a lock during the call.
-    store_if_current(conn, namespace, generation, &doc, included_ids.len(), truncated, settings)
+    store_if_current(conn, namespace, generation, &doc, &included_ids, truncated, settings)
 }
 
 #[cfg(any(feature = "capture", test))]
@@ -379,7 +379,7 @@ fn store_if_current(
     namespace: &str,
     generation: i64,
     doc: &ConsolidationDoc,
-    count: usize,
+    included: &[String],
     truncated: bool,
     settings: &Settings,
 ) -> Result<ConsolidationResult> {
@@ -389,7 +389,15 @@ fn store_if_current(
                 "The source memories changed during consolidation. Run it again.".into(),
             ));
         }
-        store_consolidation(conn, namespace, doc, count, truncated, settings)
+        // A future contradiction or expiry can take effect without a write.
+        for page in included.chunks(500) {
+            let current = crate::repository::get_many_eligible(conn, page, false, true)?;
+            if current.len() != page.len() || current.iter().any(|m|
+                m.knowledge_state != crate::knowledge::KnowledgeState::Current) {
+                return Err(ClioError::Conflict("A source became ineligible during consolidation. Run it again.".into()));
+            }
+        }
+        store_consolidation(conn, namespace, doc, included.len(), truncated, settings)
     })
 }
 
@@ -435,6 +443,19 @@ mod tests {
     }
 
     #[test]
+    fn contradiction_can_become_current_without_a_generation_change() {
+        let conn = test_conn();
+        let ns = "project:x";
+        let fact = insert(&conn, ns, "opens at nine", 3);
+        let other = insert(&conn, ns, "opens at eight", 3);
+        conn.execute("INSERT INTO memory_links(from_memory_id,to_memory_id,relationship,created_at) VALUES (?1,?2,'contradicts',datetime('now'))", [&fact.id,&other.id]).unwrap();
+        let generation = crate::occurrences::namespace_generation(&conn, ns).unwrap();
+        let result = store_if_current(&conn, ns, generation, &doc_citing(&fact.id),
+            std::slice::from_ref(&fact.id), false, &Settings::default());
+        assert!(matches!(result,Err(ClioError::Conflict(_))));
+    }
+
+    #[test]
     fn questioned_knowledge_cannot_leak_back_through_the_project_summary() {
         use crate::assembly::{build_context, ContextPreset, ContextRequest};
         let conn = test_conn();
@@ -453,7 +474,7 @@ mod tests {
         let generation = crate::occurrences::namespace_generation(&conn, ns).unwrap();
         crate::events::record_feedback(&conn, &fact.id, "stale", Some("check"), None).unwrap();
         let outdated = store_if_current(
-            &conn, ns, generation, &doc_citing(&fact.id), 1, false, &Settings::default(),
+            &conn, ns, generation, &doc_citing(&fact.id), std::slice::from_ref(&fact.id), false, &Settings::default(),
         );
         assert!(matches!(outdated, Err(ClioError::Conflict(_))));
         assert!(!has_summary());

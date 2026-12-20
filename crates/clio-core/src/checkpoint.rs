@@ -72,6 +72,18 @@ struct ResultEnvelope {
     /// An existing-memory sighting has no source_ref of its own to recount.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     evidence_positions: HashMap<String, usize>,
+    /// Each sighting has its own position, including a proposal originating
+    /// in another session. The older fields above remain for older readers.
+    #[serde(default)]
+    evidence: Vec<EvidencePosition>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EvidencePosition {
+    target: String,
+    position: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposal: Option<String>,
 }
 
 fn validate_request(req: &CheckpointRequest) -> Result<()> {
@@ -134,6 +146,7 @@ pub fn store_checkpoint(
     settings: &crate::settings::Settings,
 ) -> Result<CheckpointResult> {
     validate_request(req)?;
+    crate::capture::check_response_size(memories.len())?;
 
     let owns_transaction = conn.is_autocommit();
     conn.execute_batch(if owns_transaction {
@@ -173,6 +186,7 @@ pub fn store_checkpoint(
         let mut queued_review_ids = Vec::new();
         let mut stored_targets = Vec::new();
         let mut evidence_positions = HashMap::new();
+        let mut evidence = Vec::new();
 
         let namespace_of = |memory: &DistilledMemory| {
             crate::capture::resolve_namespace(
@@ -226,11 +240,16 @@ pub fn store_checkpoint(
             let first_evidence = resolution
                 .as_ref()
                 .is_some_and(|id| !covered_targets.contains(id));
-            let mut cover = |target: Option<String>| {
-                if let Some(id) = target {
+            let mut cover = |proposal: Option<&str>| {
+                if let Some(id) = &resolution {
                     if covered_targets.insert(id.clone()) {
-                        evidence_positions.insert(id, index);
+                        evidence_positions.insert(id.clone(), index);
                     }
+                    evidence.push(EvidencePosition {
+                        target: id.clone(),
+                        position: index,
+                        proposal: proposal.map(str::to_owned),
+                    });
                 }
             };
             let mut counts = memory.kind != "receipt" && !explicit && !first_evidence;
@@ -256,83 +275,17 @@ pub fn store_checkpoint(
             if let Some(branch) = &req.branch {
                 meta.insert("branch".into(), serde_json::json!(branch));
             }
-            if let Some(attention) = &memory.attention {
-                meta.insert("attention".into(), serde_json::to_value(attention)?);
-            }
+            memory.stamp_metadata(&mut meta)?;
             if let Some(target) = resolution.as_deref() {
                 // Review approval can record the candidate if the evidence
                 // itself needs a human decision first.
                 meta.insert("resolves".into(), target.into());
             }
-            memory.stamp_expiry(&mut meta);
-            let mut metadata = serde_json::Value::Object(meta);
+            let metadata = serde_json::Value::Object(meta);
 
             // Unique provenance per atom, sharing the checkpoint key as the
             // prefix so a session's memories stay traceable to their delta.
             let item_ref = format!("{}@{}-{index}", req.session_id, req.cursor);
-
-            // Inferred (non-explicit) open loops never become operational work
-            // automatically: they queue for review, whatever their confidence.
-            // Approval creates the memory and its attention in one transaction.
-            let inferred_loop = memory
-                .attention
-                .as_ref()
-                .is_some_and(|attention| !attention.is_explicit());
-            if inferred_loop {
-                if counts {
-                    knowledge_left -= 1;
-                }
-                // Even when the content matches an existing memory, the
-                // suggested open loop itself still needs review. Stamp the
-                // canonical memory into the metadata so approval attaches
-                // attention to it instead of storing a duplicate row.
-                let live_twin =
-                    crate::repository::find_content_duplicate(conn, &namespace, &memory.content)?;
-                if let Some(existing_id) = &live_twin {
-                    if let Some(object) = metadata.as_object_mut() {
-                        object.insert("canonical_memory_id".into(), serde_json::json!(existing_id));
-                    }
-                }
-                let input = crate::review::ReviewInput {
-                    content: memory.content.clone(),
-                    suggested_namespace: namespace,
-                    suggested_kind: classification.kind,
-                    suggested_title: Some(classification.title),
-                    suggested_summary: if classification.summary.is_empty() {
-                        None
-                    } else {
-                        Some(classification.summary)
-                    },
-                    suggested_tags: classification.tags,
-                    suggested_importance: classification.importance,
-                    suggested_confidence: Some(classification.confidence),
-                    source_route: Some(req.source.clone()),
-                    source_ref: Some(item_ref),
-                    metadata,
-                };
-                // With no live twin, an archived one makes this a revival
-                // proposal like any other capture: one open item per hidden
-                // memory, and none once a person has rejected it.
-                let archived_twin = match live_twin {
-                    Some(_) => None,
-                    None => {
-                        if let Some(proposal) = crate::capture::review_superseded(conn, &input)? {
-                            cover(queued_target(&proposal));
-                            queued_review_ids.push(proposal.id);
-                            continue;
-                        }
-                        crate::capture::propose_revival(conn, &input)?
-                    }
-                };
-                let item = match archived_twin {
-                    Some(crate::capture::ArchivedTwin::Proposed(item)) => item,
-                    Some(crate::capture::ArchivedTwin::Rejected(_)) => continue,
-                    None => crate::review::queue_for_review(conn, &input)?,
-                };
-                cover(queued_target(&item));
-                queued_review_ids.push(item.id);
-                continue;
-            }
 
             let outcome = crate::capture::store_or_queue(
                 conn,
@@ -359,35 +312,26 @@ pub fn store_checkpoint(
                         knowledge_left -= 1;
                     }
                     // Explicit user commitments open attention atomically.
-                    if let Some(attention) = &memory.attention {
-                        crate::attention::create_attention(
-                            conn,
-                            &crate::attention::AttentionInput {
-                                memory_id: m.id.clone(),
-                                owner: attention.owner.clone().or_else(|| Some("user".into())),
-                                due_at: attention.due_at.clone(),
-                                remind_at: attention.remind_at.clone(),
-                                trigger: attention.trigger.clone(),
-                                waiting_on: attention.waiting_on.clone(),
-                                completion_condition: attention.completion_condition.clone(),
-                                actor: Some(format!("agent:{}", req.source)),
-                            },
-                        )?;
-                    }
+                    memory.open_explicit_attention(conn, &m.id, &req.source)?;
                     // A model-asserted resolution is a reviewable candidate,
                     // never an automatic completion (untrusted transcript).
                     if let Some(target) = resolution.as_deref() {
                         record_resolution_candidate(conn, target, &m.id, &req.source, &m.namespace);
-                        cover(Some(target.to_owned()));
+                        cover(None);
                         stored_targets.push(target.to_owned());
                     }
                     stored_memory_ids.push(m.id);
                 }
                 CaptureResult::Queued(item) => {
-                    if counts {
+                    // Joining a proposal keeps its original provenance, so
+                    // only its creator pays, as in prior_session_knowledge.
+                    if counts
+                        && item.source_route.as_ref() == Some(&req.source)
+                        && item.source_ref.as_ref() == Some(&item_ref)
+                    {
                         knowledge_left -= 1;
                     }
-                    cover(queued_target(&item));
+                    cover(Some(&item.id));
                     queued_review_ids.push(item.id);
                 }
             }
@@ -396,10 +340,10 @@ pub fn store_checkpoint(
         let envelope = ResultEnvelope {
             stored_memory_ids: stored_memory_ids.clone(),
             queued_review_ids: queued_review_ids.clone(),
-            // Pending proposals count only while live. Recount them via
-            // queued_review_ids so rejection releases the exemption.
+            // Older clients recount pending proposals via queued_review_ids.
             covered_targets: stored_targets,
             evidence_positions,
+            evidence,
         };
         let id = new_id();
         let now = now_utc();
@@ -441,12 +385,6 @@ pub fn store_checkpoint(
             Err(e)
         }
     }
-}
-
-/// The follow-up a queued item is evidence for. A sighting that joined an
-/// earlier proposal may have left its own target behind.
-fn queued_target(item: &crate::review::ReviewItem) -> Option<String> {
-    item.metadata["resolves"].as_str().map(String::from)
 }
 
 /// Whether a distilled memory claims to complete a real open follow-up.
@@ -588,11 +526,20 @@ fn prior_session_knowledge(
     // a proposal as already known, leaves no row above.
     let mut sightings = conn.prepare_cached(
         "SELECT target, cursor, position FROM (
+           SELECT json_extract(e.value, '$.target') AS target, c.cursor,
+                  json_extract(e.value, '$.position') AS position
+             FROM session_checkpoints c JOIN json_each(c.result_json, '$.evidence') e
+             LEFT JOIN review_queue q ON q.id = json_extract(e.value, '$.proposal')
+             WHERE c.source = ?1 AND c.session_id = ?2 AND c.cursor < ?3
+               AND (json_extract(e.value, '$.proposal') IS NULL
+                    OR q.status IN ('pending', 'edited', 'approved'))
+           UNION ALL
            SELECT t.value AS target, c.cursor,
                   (SELECT p.value FROM json_each(c.result_json, '$.evidence_positions') p
                    WHERE p.key = t.value) AS position
              FROM session_checkpoints c JOIN json_each(c.result_json, '$.covered_targets') t
              WHERE c.source = ?1 AND c.session_id = ?2 AND c.cursor < ?3
+               AND json_type(c.result_json, '$.evidence') IS NULL
            UNION ALL
            SELECT json_extract(q.metadata_json, '$.resolves'), c.cursor,
                   (SELECT p.value FROM json_each(c.result_json, '$.evidence_positions') p
@@ -601,7 +548,8 @@ fn prior_session_knowledge(
              JOIN json_each(c.result_json, '$.queued_review_ids') ids
              JOIN review_queue q ON q.id = ids.value AND q.status IN ('pending', 'edited', 'approved')
              WHERE c.source = ?1 AND c.session_id = ?2 AND c.cursor < ?3
-         ) WHERE target IS NOT NULL ORDER BY cursor, position DESC",
+               AND json_type(c.result_json, '$.evidence') IS NULL
+         ) WHERE target IS NOT NULL ORDER BY cursor, position",
     )?;
     // A linked proposal may belong to another session. Prefer the exact
     // evidence position, falling back to the cursor for older envelopes.
@@ -1071,8 +1019,190 @@ mod tests {
         .unwrap();
         assert_eq!(delta.stored_memory_ids.len(), 2);
         assert_eq!(prior_session_knowledge(&conn, &request(40)).unwrap().0, 5);
+        // The earlier result format recorded just the first position per target.
+        conn.execute(
+            "UPDATE session_checkpoints SET result_json = json_remove(result_json, '$.evidence')
+             WHERE id = ?1",
+            [&delta.checkpoint_id],
+        )
+        .unwrap();
+        assert_eq!(prior_session_knowledge(&conn, &request(40)).unwrap().0, 5);
+        assert!(
+            store_checkpoint(&conn, &request(30), &[], &settings)
+                .unwrap()
+                .replayed
+        );
         let next = store_checkpoint(&conn, &request(40), &[atom("sixth")], &settings).unwrap();
         assert!(next.stored_memory_ids.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_first_proposal_frees_the_earliest_surviving_evidence() {
+        for confidence in [0.1, 1.0] {
+            let conn = test_conn();
+            let mut settings = Settings::default();
+            settings.capture.review_threshold = Some(0.5);
+            let first = store_checkpoint(
+                &conn,
+                &request(10),
+                &[atom("verification"), atom("a"), atom("b")],
+                &settings,
+            )
+            .unwrap();
+            let target = &first.stored_memory_ids[0];
+            open_target(&conn, target);
+            store_checkpoint(&conn, &request(20), &[atom("c")], &settings).unwrap();
+            let evidence = |text, confidence| DistilledMemory {
+                confidence,
+                resolves: Some(target.clone()),
+                ..atom(text)
+            };
+            let delta = store_checkpoint(
+                &conn,
+                &request(30),
+                &[evidence("first", 0.1), evidence("second", confidence)],
+                &settings,
+            )
+            .unwrap();
+            assert_eq!(prior_session_knowledge(&conn, &request(40)).unwrap().0, 5);
+            crate::review::reject_review(&conn, &delta.queued_review_ids[0]).unwrap();
+            assert_eq!(prior_session_knowledge(&conn, &request(40)).unwrap().0, 4);
+            let next = store_checkpoint(
+                &conn,
+                &request(40),
+                &[atom("fifth"), atom("sixth")],
+                &settings,
+            )
+            .unwrap();
+            assert_eq!(next.stored_memory_ids.len(), 1);
+        }
+    }
+
+    #[test]
+    fn joining_another_sessions_revival_preserves_the_final_slot_and_explicit_date() {
+        let conn = test_conn();
+        let settings = Settings {
+            auto_embed: false,
+            ..Default::default()
+        };
+        let mut other = request(1);
+        other.session_id = "origin".into();
+        let saved = store_checkpoint(&conn, &other, &[atom("hidden")], &settings).unwrap();
+        let id = &saved.stored_memory_ids[0];
+        crate::repository::archive(&conn, id).unwrap();
+        other.cursor = 2;
+        let reminder = |label: &str, date: &str| DistilledMemory {
+            attention: Some(crate::capture::DistilledAttention {
+                explicitness: label.into(),
+                due_at: Some(date.into()),
+                ..Default::default()
+            }),
+            ..atom("hidden")
+        };
+        let original = store_checkpoint(
+            &conn,
+            &other,
+            &[reminder("suggested", "2027-01-01T10:00:00Z")],
+            &settings,
+        )
+        .unwrap();
+        store_checkpoint(
+            &conn,
+            &request(1),
+            &[atom("a"), atom("b"), atom("c")],
+            &settings,
+        )
+        .unwrap();
+        store_checkpoint(&conn, &request(2), &[atom("d")], &settings).unwrap();
+        let joined = store_checkpoint(
+            &conn,
+            &request(3),
+            &[atom("hidden"), atom("fifth")],
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(joined.queued_review_ids, original.queued_review_ids);
+        assert_eq!(joined.stored_memory_ids.len(), 1);
+        assert_eq!(prior_session_knowledge(&conn, &request(4)).unwrap().0, 5);
+        let date = "2027-01-02T10:00:00Z";
+        let joined =
+            store_checkpoint(&conn, &request(4), &[reminder("explicit", date)], &settings).unwrap();
+        assert_eq!(joined.queued_review_ids, original.queued_review_ids);
+        let item = crate::review::get_review(&conn, &joined.queued_review_ids[0]).unwrap();
+        assert_eq!(item.metadata["attention"]["explicitness"], "explicit");
+        assert_eq!(item.metadata["attention"]["due_at"], date);
+        assert_eq!(
+            item.metadata["additional_attention"][0]["due_at"],
+            "2027-01-01T10:00:00Z"
+        );
+        assert_eq!(prior_session_knowledge(&conn, &request(5)).unwrap().0, 5);
+        crate::review::approve_review(&conn, &item.id, &settings).unwrap();
+        let event = crate::attention::get_by_memory(&conn, id).unwrap().unwrap();
+        assert_eq!(event.due_at.as_deref(), Some(date));
+    }
+
+    #[test]
+    fn joined_revival_keeps_each_sessions_target_and_records_each_candidate_once() {
+        let conn = test_conn();
+        let settings = Settings {
+            auto_embed: false,
+            ..Default::default()
+        };
+        let mut other = request(1);
+        other.session_id = "origin".into();
+        let origin = store_checkpoint(
+            &conn,
+            &other,
+            &[atom("one"), atom("two"), atom("hidden")],
+            &settings,
+        )
+        .unwrap();
+        let first = &origin.stored_memory_ids[0];
+        let second = &origin.stored_memory_ids[1];
+        let hidden = &origin.stored_memory_ids[2];
+        open_target(&conn, first);
+        open_target(&conn, second);
+        crate::repository::archive(&conn, hidden).unwrap();
+        let evidence = |target: &str| DistilledMemory {
+            resolves: Some(target.into()),
+            ..atom("hidden")
+        };
+        other.cursor = 2;
+        let original = store_checkpoint(&conn, &other, &[evidence(first)], &settings).unwrap();
+        let suggested = DistilledMemory {
+            attention: Some(crate::capture::DistilledAttention {
+                explicitness: "suggested".into(),
+                ..Default::default()
+            }),
+            ..evidence(second)
+        };
+        let joined = store_checkpoint(
+            &conn,
+            &request(10),
+            &[suggested, evidence(second)],
+            &settings,
+        )
+        .unwrap();
+        let proposal = &original.queued_review_ids[0];
+        assert_eq!(
+            joined.queued_review_ids,
+            [proposal.clone(), proposal.clone()]
+        );
+        let item = crate::review::get_review(&conn, proposal).unwrap();
+        assert_eq!(
+            crate::capture::resolution_targets(&item.metadata).collect::<Vec<_>>(),
+            [first, second],
+        );
+        let (_, targets) = prior_session_knowledge(&conn, &request(20)).unwrap();
+        assert_eq!(targets, HashSet::from([second.clone()]));
+        crate::review::approve_review(&conn, proposal, &settings).unwrap();
+        for target in [first, second] {
+            let events = crate::events::list_events(&conn, target, 10).unwrap();
+            let candidates = events
+                .iter()
+                .filter(|event| event.event_type == crate::events::EVENT_RESOLUTION_CANDIDATE);
+            assert_eq!(candidates.count(), 1);
+        }
     }
 
     #[test]

@@ -124,6 +124,7 @@ export interface UpdateInput extends MemoryPatch {
 
 export interface ReviewItem {
   id: string;
+  proposal_revision: string;
   content: string;
   suggested_namespace: string;
   suggested_kind: string;
@@ -145,6 +146,8 @@ export interface ReviewGroup {
   group_id?: string;
   next_cursor?: string;
   items: (ReviewItem & {
+    missing_target?: boolean;
+    changed_target?: boolean;
     revision?: string | null;
     reason?: "possible_update" | "possible_conflict" | null;
   })[];

@@ -5,9 +5,106 @@ Filter by workspace or check, then expand a suggestion to compare the evidence.
 **Refresh preview** rereads the local report. It does not start another scan.
 
 The scanner opens an existing SQLite snapshot read-only. It skips archived,
-expired, future and superseded records and generated consolidation summaries.
+expired, future and superseded records. A generated project summary can be
+identified as a citation to check, but is never used as evidence of a fix.
 It never updates access counts, merges memories, archives projects or closes
 follow-ups. Review the original sources before deciding what to change.
+
+## Preview the 50-memory working set
+
+This separate report shows what each project would keep in routine recall.
+The default [working memory setting](../reference/settings.md#scoring) is
+off. Generating or opening the report leaves it off.
+
+From the checkout on the recovery Mac, use the new CLI and a fresh verified
+Atlas copy. The recovery environment must already be configured.
+
+```bash
+(
+  set -e
+  . "$HOME/.config/clio/recovery.env"
+  python3 -B scripts/housekeeping-preview.py --working-set --binary "$PWD/target/release/clio"
+)
+```
+
+Open the timestamped `working-set-*.html` under
+`~/Library/Application Support/Clio/Housekeeping`. It opens on the proposed
+long-term records. Filter by project and review the rank, reason and full ID.
+The summary filter shows related sources that could contribute to a digest.
+The page works offline and has no apply action. Keep it and the matching
+JSON private. This preview never calls a model, updates `latest.json` or
+advances the regular housekeeping schedule.
+
+For an existing, verified snapshot, set `snapshot` to its absolute path.
+Choose a new destination for each report.
+
+```bash
+umask 077
+work=$(mktemp -d)
+target/release/clio --db-path "$snapshot" --json housekeeping working-set > "$work/plan.json"
+python3 -B scripts/working-memory-report.py "$work/plan.json" "$work/plan.html"
+```
+
+### What would change
+
+- **Working** holds up to 50 ordinary memories per project. Clio ranks them
+  before applying filters or pagination.
+- **Protected** includes tasks, preferences, constraints, open or snoozed
+  follow-ups, existing project consolidations and records marked as pinned
+  in shared storage. These use no working slots.
+- **Long-term** holds the remaining current records. Keyword and semantic
+  search can still find them. A deliberate search hit, useful feedback or
+  an edit can bring an older record back into the working set.
+
+Clio recalculates membership when it reads the project. It keeps the same
+IDs, content, links and tags. It never archives a record to meet the cap.
+Global knowledge stays outside the policy. Briefs keep their own item and
+character limits. Automatic briefs cannot boost their own ranking.
+
+To inspect one project, use `clio recall --namespace project:clio --tier long-term`.
+The other choices are `working`, `protected` and `all`.
+Omitting `--tier` follows the configured policy. `all` retains the usual
+archive and expiry rules. Historical recall with `--include-expired` and
+no explicit tier bypasses the working set.
+
+### Optional long-term digests
+
+After enabling working memory, generate a short, source-cited summary on
+the database host. Set `db` to the existing database's absolute path.
+The first command writes a separate cache. The second only reads it.
+
+```bash
+clio --local --db-path "$db" housekeeping digest --namespace project:clio --if-due
+clio --local --db-path "$db" housekeeping digest --namespace project:clio --show
+```
+
+Clio selects up to five groups of two to five eligible long-term records
+per project. It prefers directly linked records, then specific shared tags.
+Local summaries use shorter existing summaries or source text and combine
+identical statements. Each statement cites its sources. Originals remain
+available under their existing IDs.
+
+Use `--if-due` to skip a cached digest less than seven days old, or one
+whose source selection, revisions and model are unchanged. Clio rechecks
+the sources before publishing. A stale digest is hidden until refreshed.
+If needed, omit `--if-due` for a single project to regenerate immediately.
+MCP clients can read a current digest with the
+[`long-term` context preset](../reference/mcp-contract.md#memory_context).
+
+Only add `--model gpt-4.1-mini` to a single-project generation command when
+the project is approved for hosted processing. This sends selected text
+to the configured HTTPS capture provider in one paid request. It requires
+capture to be enabled with an explicit API key. Review the sources first.
+Filters can miss private details.
+
+With `--if-due`, Clio reserves one hosted attempt per project for seven
+days before contacting the provider. This prevents concurrent paid attempts.
+Clio validates the hosted configuration before claiming the week. The
+reservation survives a failed request or an invalidated digest. Scheduled
+runs recheck whether a digest is due before publishing.
+Omitting `--if-due` allows an immediate retry and may incur another charge.
+The [optional weekly sweep](../operations/deployment.md#optional-weekly-project-digests)
+always runs locally.
 
 ## What the checks mean
 
@@ -17,7 +114,27 @@ follow-ups. Review the original sources before deciding what to change.
 | Repositories | An explicit GitHub archive, or 60 days without a memory update and no match in complete inventories from both Macs and GitHub. Check for renames, transfers and projects without repositories. |
 | Workflows | A procedure marked stale or a later memory describing a related change. Verify the current instructions at their source. |
 | Conflicts | A contradiction link, opposing instructions or different limits. The scan can miss differently worded conflicts. Recency alone cannot settle them. |
+| Newer evidence | A later fix, completion or reversal in the same project may change earlier guidance. Check both records and any cited summary passage. |
 | Follow-ups | Open commitments unchanged for 30 days or with related later activity. The check skips snoozed items and future reminders or due dates. Related activity alone cannot prove completion. |
+
+Every regular preview checks for newer evidence locally. A
+`supersession` finding lists the earlier claim first, then the possible
+resolution. A third entry identifies a project summary that cites the exact
+earlier ID. Its body is withheld. These suggestions never go to a hosted
+reviewer. The working-set preview remains a separate placement report.
+
+The check compares the subject, identifiers, environment and dates. It
+skips protected categories, shared pins, open follow-ups, private records
+and disputed or stale evidence. It can miss paraphrases, mixed outcomes and
+fixes described only in source control. A merged patch alone cannot prove
+deployment. Confirm that the change covers the same case before linking a
+replacement or marking that revision stale. Check the associated summary
+separately. A suggestion never changes the original or grants approval.
+
+Weekly and monthly previews compare up to 128 vector candidates per memory.
+They warn when this limit applies and can miss similar wording.
+Quarterly and historical previews check every eligible vector pair.
+Exact wording and explicit contradiction links remain independent of that limit.
 
 ## Preview an existing snapshot
 
@@ -56,8 +173,11 @@ applies across all selected projects combined.
 Optional `--terra` sends each uncertain pair to Terra for one more opinion.
 The model can only add a label. It cannot change a proposal or act on it.
 Clio checks titles, excerpts and sources before sending a pair to either
-model. It skips pairs containing recognised credentials in command arguments
-or numeric recovery codes. Filtering may miss sensitive content. Review
+model. Checks include Docker login passwords, Redis and Valkey authentication
+arguments, access PINs, cookie headers and numeric recovery codes.
+Marked private or sensitive records are withheld. Both records must explicitly
+allow provider review. Earlier previews without this flag stay local.
+Filtering may miss sensitive content. Review
 the local preview first.
 
 ## Scheduled previews on the MacBook Pro
@@ -76,7 +196,7 @@ cargo build --locked --release -p clio-cli --no-default-features
 reports="$HOME/Library/Application Support/Clio/Housekeeping"
 install -d -m 700 "$reports" "$reports/bin"
 install -m 700 target/release/clio "$reports/bin/clio"
-install -m 600 scripts/{clio-recovery,housekeeping-preview,housekeeping-inventory}.py "$reports/bin/"
+install -m 600 scripts/{clio-recovery,housekeeping-preview,housekeeping-inventory,working-memory-report}.py "$reports/bin/"
 agent="$HOME/Library/LaunchAgents/com.clio.housekeeping.plist"
 install -m 600 scripts/com.clio.housekeeping.plist "$agent"
 launchctl bootstrap "gui/$(id -u)" "$agent"
@@ -87,13 +207,15 @@ The agent checks at login and daily at 06:35 local time. It takes a fresh
 encrypted snapshot from Atlas when a scan is due. It verifies the temporary
 copy on the Mac. Scheduled runs never call a paid model.
 
-- **Weekly** checks duplicates, conflicts and follow-ups.
+- **Weekly** checks duplicates, conflicts, newer evidence and follow-ups.
 - **Monthly** adds repositories and workflows.
-- **Quarterly** runs all five checks with deeper similarity matching.
+- **Quarterly** runs all six checks with deeper similarity matching.
 
 The scheduler uses UTC calendar boundaries, runs the most comprehensive due
 check and defaults to quarterly depth without a previous report.
-To refresh all five checks manually, run the historical preview.
+If an old report has an invalid timestamp or malformed warnings, the scheduler regenerates it at
+quarterly depth. It rejects new reports with malformed warnings before publication.
+To refresh all six checks manually, run the historical preview.
 
 ```bash
 (

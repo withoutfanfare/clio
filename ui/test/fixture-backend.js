@@ -77,7 +77,7 @@ mockIPC(async (command, a = {}) => {
         case 'cmd_inbox_list': return structuredClone(inbox);
         case 'cmd_inbox_groups': return structuredClone(inbox
             .filter(item => !a.reviewId || item.id === a.reviewId)
-            .map(item => ({ current: null, group_id: item.id, items: [item] })));
+            .map(item => ({ current: null, group_id: item.id, items: [{ proposal_revision: 'initial', ...item }] })));
         case 'cmd_inbox_approve': {
             const i = inbox.find(i => i.id === a.reviewId);
             if (!i)
@@ -96,10 +96,13 @@ mockIPC(async (command, a = {}) => {
             const i = inbox.find(i => i.id === a.reviewId);
             if (!i)
                 throw Error('Already reviewed');
+            if ((i.proposal_revision ?? 'initial') !== a.expectedRevision)
+                throw Error('The capture changed. Refresh to compare your draft.');
             for (const k of ['namespace', 'kind', 'title', 'summary', 'tags', 'importance'])
                 if (a[k] !== undefined)
                     i[`suggested_${k}`] = a[k];
             i.status = 'edited';
+            i.proposal_revision = crypto.randomUUID();
             return structuredClone(i);
         }
         case 'cmd_capture': {

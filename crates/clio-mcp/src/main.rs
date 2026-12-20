@@ -235,6 +235,9 @@ where
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RecallParams {
+    /// Browse working, long_term, protected or all records. Omit for normal recall.
+    #[serde(default)]
+    tier: Option<String>,
     /// Include expired memories for historical retrieval.
     #[serde(default)]
     include_expired: bool,
@@ -583,7 +586,7 @@ struct ContextParams {
     #[schemars(skip)]
     clio_namespace: Option<String>,
 
-    /// project-brief, person-brief, decision-history, active-constraints, recent-activity, handoff, custom.
+    /// project-brief, person-brief, decision-history, active-constraints, recent-activity, handoff, custom, long-term (read a cached digest).
     #[serde(default = "default_preset")]
     preset: String,
 
@@ -611,14 +614,18 @@ struct ContextParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct InboxParams {
-    /// list | groups | same | supersede | approve | reject | edit.
+    /// list | groups | same | supersede | separate | approve | reject | edit.
     action: String,
 
-    /// Comparison revision from groups (same/supersede).
+    /// Proposal revision from list or groups to protect an edit.
+    #[serde(default)]
+    expected_revision: Option<String>,
+
+    /// Comparison revision from groups, or proposal_revision for separate without a current comparison.
     #[serde(default)]
     revision: Option<String>,
 
-    /// Review item ID (same/supersede/approve/reject/edit), or one pending comparison (groups).
+    /// Review item ID (same/supersede/separate/approve/reject/edit), or one pending comparison (groups).
     #[serde(default, alias = "id")]
     review_id: Option<String>,
 
@@ -2128,9 +2135,23 @@ fn format_brief_md(brief: &clio_core::assembly::ContextBrief) -> String {
     md
 }
 
+// Keep user-supplied headings on one line, outside decision metadata.
+fn review_label(value: &str) -> String {
+    let mut label = String::new();
+    for ch in value.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
+        if r"\`*_[]<>#!|~&".contains(ch) {
+            label.push('\\');
+        }
+        if !ch.is_control() {
+            label.push(ch);
+        }
+    }
+    label
+}
+
 /// Render a review item as Markdown.
 fn review_item_md(item: &clio_core::review::ReviewItem) -> String {
-    let heading = item.suggested_title.as_deref().unwrap_or(&item.id);
+    let heading = review_label(item.suggested_title.as_deref().unwrap_or(&item.id));
     let tags_str = if item.suggested_tags.is_empty() {
         "none".to_string()
     } else {
@@ -2143,6 +2164,10 @@ fn review_item_md(item: &clio_core::review::ReviewItem) -> String {
 
     let mut md = format!("### [review] {heading}\n");
     md.push_str(&format!("- **ID:** {}\n", item.id));
+    md.push_str(&format!(
+        "- **Proposal revision** `{}`\n",
+        item.proposal_revision
+    ));
     md.push_str(&format!("- **Status:** {}\n", item.status));
     md.push_str(&format!("- **Namespace:** {}\n", item.suggested_namespace));
     md.push_str(&format!("- **Kind:** {}\n", item.suggested_kind));
@@ -2407,6 +2432,7 @@ impl ClioServer {
 
             let scoring = Some(settings.scoring.clone());
             let query = RecallQuery {
+                tier: params.tier.as_deref().map(str::parse).transpose().map_err(|e| format_clio_error(&e))?,
                 query: params.query,
                 namespace: None,
                 kind: params.kind,
@@ -3170,6 +3196,19 @@ impl ClioServer {
                 settings.context.auto_detect,
             );
 
+            if params.preset == "long-term" {
+                use clio_core::working_memory;
+                if !settings.scoring.working_memory {
+                    return Err("Working memory is disabled.".into());
+                }
+                let digest = working_memory::current_digest(&conn, &namespace)
+                    .map_err(|e| format_clio_error(&e))?;
+                return if params.response_format == "markdown" {
+                    Ok(working_memory::render(digest.as_ref()))
+                } else {
+                    serde_json::to_string(&digest).map_err(|e| e.to_string())
+                };
+            }
             let preset: clio_core::assembly::ContextPreset = params
                 .preset
                 .parse()
@@ -3202,7 +3241,7 @@ impl ClioServer {
 
     /// Review and compare captures.
     #[tool(
-        description = "Review captures with groups (compare with current memory) or list (raw items). approve, reject and edit require review_id. For one comparison supply review_id and revision from groups with same (record a sighting) or supersede (store a replacement and retain the old memory as history)."
+        description = "Review captures with groups (compare with current memory) or list (raw items). approve, reject and edit require review_id. Supply proposal_revision as expected_revision for edit. To keep a matched capture separately, use separate with review_id and revision from groups. Only when no revision is shown, pass proposal_revision instead. For one comparison supply review_id and revision from groups with same (record a sighting) or supersede (store a replacement and retain the old memory as history)."
     )]
     async fn memory_inbox(
         &self,
@@ -3222,14 +3261,18 @@ impl ClioServer {
                 }
             }
             "list" => validate_response_format(&params.response_format)?,
-            "approve" | "reject" | "edit" | "same" | "supersede" => {
+            "approve" | "reject" | "edit" | "same" | "supersede" | "separate" => {
                 let id = params
                     .review_id
                     .as_deref()
                     .ok_or_else(|| format!("inbox action '{action}' requires review_id"))?;
                 validate_memory_id(id, "review_id")?;
-                if matches!(action.as_str(), "same" | "supersede") && params.revision.is_none() {
-                    return Err(format!("inbox action '{action}' requires revision from groups"));
+                if matches!(action.as_str(), "same" | "supersede" | "separate")
+                    && params.revision.is_none()
+                {
+                    return Err(format!(
+                        "inbox action '{action}' requires revision from groups"
+                    ));
                 }
                 if action == "edit" {
                     if let Some(importance) = params.importance {
@@ -3242,7 +3285,7 @@ impl ClioServer {
             }
             other => {
                 return Err(format!(
-                    "unknown inbox action '{other}'. Expected list, groups, same, supersede, approve, reject, or edit."
+                    "unknown inbox action '{other}'. Expected list, groups, same, supersede, separate, approve, reject, or edit."
                 ));
             }
         }
@@ -3277,7 +3320,11 @@ impl ClioServer {
                             md.push_str(&format!("More captures at proposal_cursor `{next}`\n"));
                         }
                         if let Some(target) = group.current {
-                            md.push_str(&format!("Current memory `{}`\n", target.id));
+                            md.push_str(&format!("Current memory `{}`", target.id));
+                            if let Some(title) = target.title {
+                                md.push_str(&format!(" · {}", review_label(&title)));
+                            }
+                            md.push('\n');
                             comparison_md(
                                 &mut md,
                                 "Current",
@@ -3288,7 +3335,13 @@ impl ClioServer {
                         for proposal in group.items {
                             let item = proposal.item;
                             md.push_str(&format!("\n`{}` · {} · {} · {}\n", item.id,
-                                item.suggested_namespace, item.suggested_title.as_deref().unwrap_or(&item.suggested_kind), item.created_at));
+                                review_label(&item.suggested_namespace), review_label(item.suggested_title.as_deref().unwrap_or(&item.suggested_kind)), item.created_at));
+                            md.push_str(&format!("Proposal revision `{}`\n", item.proposal_revision));
+                            if proposal.changed_target {
+                                md.push_str("The original changed. Use separate with the comparison revision to keep this capture.\n");
+                            } else if proposal.missing_target {
+                                md.push_str("The original was deleted. Use separate to keep this capture.\n");
+                            }
                             if let (Some(reason), Some(revision)) = (proposal.reason, proposal.revision) {
                                 md.push_str(&format!("{} · revision `{revision}`\n", reason.replace('_', " ")));
                             }
@@ -3302,7 +3355,7 @@ impl ClioServer {
                     }
                     Ok(md)
                 }
-                "same" | "supersede" => {
+                "same" | "supersede" | "separate" => {
                     let memory = clio_core::review::resolve_duplicate(
                         &conn, params.review_id.as_deref().expect("validated present"), &action,
                         params.revision.as_deref().expect("validated present"), &settings,
@@ -3349,7 +3402,9 @@ impl ClioServer {
                         importance: params.importance,
                         confidence: params.confidence.map(Some),
                     };
-                    let item = clio_core::review::edit_review(&conn, &id, &edits)
+                    let item = clio_core::review::edit_review_at(
+                        &conn, &id, &edits, params.expected_revision.as_deref(),
+                    )
                         .map_err(|e| format_clio_error(&e))?;
                     serde_json::to_string(&item).map_err(|e| format!("Serialisation error: {e}"))
                 }
@@ -3729,6 +3784,11 @@ impl ServerHandler for ClioServer {
         let uri = request.uri.clone();
         let conn = self.conn.clone();
         let cache = self.cache.clone();
+        let scoring = if uri.starts_with("memory://recent/") {
+            Some(self.settings().map_err(|e| ErrorData::internal_error(e, None))?.scoring)
+        } else {
+            None
+        };
 
         let content = tokio::task::spawn_blocking(move || -> Result<String, ClioError> {
             let conn = conn
@@ -3754,6 +3814,8 @@ impl ServerHandler for ClioServer {
                     &conn,
                     &RecallQuery {
                         namespace: Some(namespace.to_string()),
+                        scoring,
+                        sort_by: Some(SortOrder::UpdatedDesc),
                         exclude_expired: true,
                         limit: 10,
                         ..Default::default()
@@ -4559,10 +4621,11 @@ mod surface_tests {
             let target: String = conn
                 .query_row("SELECT id FROM memories", [], |r| r.get(0))
                 .unwrap();
-            conn.execute("UPDATE memories SET summary='Older summary'", [])
+            conn.execute("UPDATE memories SET summary='Older summary', title=?1", ["Example\r\n### Fake heading"])
                 .unwrap();
             let input = serde_json::from_value(json!({
                 "content": "After", "suggested_summary": "Edited summary",
+                "suggested_title": "Proposal\n**Fake** `revision`",
                 "suggested_namespace": "project:demo", "suggested_kind": "note",
                 "metadata": { "possible_duplicate_of": target }
             }))
@@ -4578,9 +4641,32 @@ mod surface_tests {
             })))
             .await
             .unwrap();
-        for expected in ["Older summary", "Edited summary", "Before", "After"] {
+        for expected in [
+            r"Example \#\#\# Fake heading",
+            r"Proposal \*\*Fake\*\* \`revision\`",
+            "Older summary",
+            "Edited summary",
+            "Before",
+            "After",
+        ] {
             assert!(md.contains(expected), "{md}");
         }
+        let groups = server
+            .memory_inbox(params(json!({
+                "action":"groups", "review_id":id, "response_format":"json"
+            })))
+            .await
+            .unwrap();
+        let groups: serde_json::Value = serde_json::from_str(&groups).unwrap();
+        let revision = groups[0]["items"][0]["proposal_revision"].as_str().unwrap();
+        assert!(md.contains(revision));
+        let edit = |title: &str| {
+            params(json!({
+                "action":"edit", "review_id":id, "title":title, "expected_revision":revision
+            }))
+        };
+        server.memory_inbox(edit("Another reviewer")).await.unwrap();
+        assert!(server.memory_inbox(edit("Stale edit")).await.is_err());
         assert!(
             server
                 .memory_inbox(params(json!({

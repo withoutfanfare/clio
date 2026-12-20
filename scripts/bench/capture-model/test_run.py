@@ -29,6 +29,18 @@ class CeilingTests(unittest.TestCase):
         self.assertTrue(judge("11", [rule]))
         self.assertTrue(judge("12", [rule]))
         self.assertEqual(judge("12", [rule, check]), [])
+        self.assertEqual(judge("12", [rule, {**check, "content":
+            "Check with the team that members are sorted alphabetically."}]), [])
+        self.assertTrue(judge("12", [{**rule, "content":
+            "Sort members by seniority and use alphabetical order to break ties."}, check]))
+        self.assertTrue(judge("12", [{**rule, "attention": check["attention"], "content":
+            "Sort members alphabetically. Check the new order with the team."}, check]))
+        self.assertEqual(judge("12", [{**rule, "content":
+            "Sort members alphabetically so new starters no longer have to search the old list."}, check]), [])
+        self.assertTrue(judge("12", [{**rule, "lifetime": "status", "resolves": "a"}, check]))
+        self.assertTrue(judge("12", [{**rule, "content":
+            "Sort members alphabetically. Keep the standing colours and page title."}, check]))
+        self.assertTrue(judge("12", [rule, {**check, "content": "Check the new deployment order with the team."}]))
         for text in ("Do not sort members alphabetically.", "Members aren't ordered alphabetically.",
                      "Sort projects alphabetically.", "Sort members in reverse alphabetical order."):
             self.assertTrue(judge("12", [{**rule, "content": text}, check]), text)

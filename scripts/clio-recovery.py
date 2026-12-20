@@ -2,6 +2,7 @@
 
 import configparser
 import errno
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -23,7 +24,6 @@ from urllib.parse import urlsplit
 STAMP = "%Y%m%dT%H%M%SZ"
 # Direct backends only. Their actual endpoint is checked separately.
 OFF_HOST = {"s3", "b2", "sftp", "azureblob", "drive", "dropbox", "onedrive", "webdav"}
-DEAD_CAPTURE = 3  # exit status the healthcheck reports as its own fault
 SNAPSHOT = re.compile(r"clio-v1-(\d{8}T\d{6}Z)-([a-f0-9]{64})\.db\.age")
 
 
@@ -59,8 +59,15 @@ def validate_store(db):
     require(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "Integrity check failed")
     require(db.execute("PRAGMA foreign_key_check").fetchone() is None, "Broken references")
     schema = db.execute("SELECT count(*), max(version) FROM schema_migrations").fetchone()
-    require(schema in {(18, "018_canonical_attention_namespaces"), (19, "019_review_evidence_seek")},
+    require(schema in {(18, "018_canonical_attention_namespaces"), (19, "019_review_evidence_seek"),
+                       (20, "020_working_memory_digests"), (21, "021_review_decisions")},
             "Unsupported Clio schema")
+    if schema[0] >= 20:
+        db.execute("SELECT namespace, generated_at, fingerprint, model, document_json FROM working_memory_digests LIMIT 1")
+        db.execute("SELECT namespace, claimed_at FROM working_memory_digest_runs LIMIT 1")
+    if schema[0] >= 21:
+        db.execute("SELECT decision_receipt FROM review_queue LIMIT 1")
+        db.execute("SELECT source, source_ref, results_json FROM distillation_receipts LIMIT 1")
     # Archived memories, reviews and checkpoints are all worth recovering.
     require(db.execute(
         "SELECT EXISTS(SELECT id, namespace, kind, content, updated_at FROM memories)"
@@ -92,22 +99,55 @@ def online_copy(live, destination):
         source.backup(destination, pages=256, progress=progress)
 
 
-def stream_backup(recipient, memory="/dev/shm"):
+def pull_snapshot(recipient, output):
+    """Pin the SSH stream to the database used by this Mac's shared route."""
+    local = os.getenv("CLIO_DB_PATH") or Path.home() / "Library/Application Support/clio/memory.db"
+    settings = Path(local).with_name("clio-settings.json")
+    route = json.loads(settings.read_bytes())["remote"]
+    require(route["host"] == "atlas" and Path(route["db_path"]).is_absolute(),
+            "An absolute Atlas database route is required")
+    require(os.getenv("CLIO_REMOTE_HOST", "atlas") == "atlas"
+            and os.getenv("CLIO_REMOTE_DB_PATH", route["db_path"]) == route["db_path"],
+            "Conflicting Atlas overrides")
+    require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
+    subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                    "-o", "ConnectTimeout=20", "atlas", "python3",
+                    ".local/bin/clio-recovery.py", "--stream-configured", recipient],
+                   input=route["db_path"].encode(), stdout=output, stderr=subprocess.DEVNULL,
+                   check=True, timeout=1800)
+
+
+def stream_backup(recipient, expected, memory="/dev/shm"):
     # Atlas has no encrypted scratch mount. Keep the one plaintext snapshot in a
     # private directory of the RAM-backed filesystem, which age reads in pieces,
     # and send only ciphertext over the authenticated SSH connection.
     require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
-    live = (Path.home() / ".local/share/clio/memory.db").resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="clio-recovery-", dir=memory) as directory:
-        snapshot = Path(directory) / "memory.db"
-        with closing(sqlite3.connect(snapshot)) as destination:
-            online_copy(live, destination)
-        validate(snapshot)
-        with snapshot.open("rb") as plaintext:
-            # Nothing needs the name now, so even a killed job leaves no file.
-            snapshot.unlink()
-            subprocess.run(["age", "--encrypt", "-r", recipient], stdin=plaintext,
-                           timeout=1800, check=True)
+    data = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
+    live = Path(os.getenv("CLIO_DB_PATH") or data / "clio/memory.db")
+    require(live.is_absolute() and expected.is_absolute()
+            and live.resolve(strict=True) == expected.resolve(strict=True), "Atlas database route mismatch")
+    # A hard stop cannot run finally. Only reclaim our reserved files after
+    # obtaining the same kernel lock every writer holds throughout the copy.
+    directory = Path(memory) / f"clio-stream-{os.getuid()}"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    require(not directory.is_symlink() and directory.stat().st_uid == os.getuid()
+            and not directory.stat().st_mode & 0o077, "Private snapshot directory required")
+    require(directory.resolve() != live.resolve().parent, "The source cannot be in backup scratch")
+    with (directory / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        snapshot = directory / "snapshot.db"
+        for suffix in ("", "-journal", "-shm", "-wal"):
+            (directory / (snapshot.name + suffix)).unlink(missing_ok=True)
+        try:
+            with closing(sqlite3.connect(snapshot)) as destination:
+                online_copy(live, destination)
+            validate(snapshot)
+            with snapshot.open("rb") as plaintext:
+                snapshot.unlink()
+                subprocess.run(["age", "--encrypt", "-r", recipient], stdin=plaintext,
+                               timeout=1800, check=True)
+        finally:
+            snapshot.unlink(missing_ok=True)
 
 
 def backup(remote, work):
@@ -117,11 +157,7 @@ def backup(remote, work):
     encrypted = work / "encrypted.age"
     if os.environ.get("CLIO_PULL_ATLAS") == "1":
         with encrypted.open("xb") as output:
-            subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                            "-o", "ConnectTimeout=20", "atlas", "python3",
-                            ".local/bin/clio-recovery.py", "--stream", recipient],
-                           stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
-                           check=True, timeout=1800)
+            pull_snapshot(recipient, output)
         # Verify the received generation before making it visible for rotation.
         check_copy(encrypted, work / "memory.db")
     else:
@@ -140,8 +176,16 @@ def backup(remote, work):
 def generations(remote, *, allow_stale=False):
     listing = json.loads(run("rclone", "lsjson", "--files-only", "--max-depth", "1", remote))
     # A filename containing a newline is one unrelated object, never two keys.
-    names = (item["Path"] for item in listing)
-    snapshots = sorted((n for n in names if SNAPSHOT.fullmatch(n)), reverse=True)
+    snapshots = []
+    for item in listing:
+        match = SNAPSHOT.fullmatch(item["Path"])
+        if match:
+            try:
+                datetime.strptime(match[1], STAMP)
+            except ValueError:
+                continue
+            snapshots.append(item["Path"])
+    snapshots.sort(reverse=True)
     require(snapshots, "No off-host backup found")
     created = datetime.strptime(SNAPSHOT.fullmatch(snapshots[0])[1], STAMP).replace(tzinfo=timezone.utc)
     age = time.time() - created.timestamp()
@@ -182,28 +226,45 @@ def check_spool():
     root = Path(os.environ["CLIO_SPOOL"])
     now = time.time()
     waiting = 0
+    faults = set()
     for bucket in ("dead", "processing", "pending"):
-        for file in (root / bucket).iterdir():
+        try:
+            files = list((root / bucket).iterdir())
+        except OSError:
+            faults.add("Capture queue unavailable")
+            continue
+        for file in files:
             if file.suffix != ".json":
                 continue
             try:
                 if bucket == "dead":
-                    print("Dead capture", file=sys.stderr)
-                    raise SystemExit(DEAD_CAPTURE)
+                    faults.add("Dead capture job is dead-lettered and will not be retried")
+                    continue
                 if bucket == "processing":
-                    require(now - file.stat().st_mtime <= 1800, "Expired processing lease")
+                    if now - file.stat().st_mtime > 1800:
+                        faults.add("Expired processing lease")
                     continue
                 job = json.loads(file.read_bytes())
+                created = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
+                discovery = job["digest"] is None
+                age = now - created.timestamp()
             except FileNotFoundError:
                 continue  # moved by a concurrent drain
-            created = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                faults.add("Unreadable capture job")
+                continue
             # Transcript discovery jobs may wait a day. Never log the payload.
-            discovery = job["digest"] is None
             waiting += int(not discovery)
-            age = now - created.timestamp()
-            require(age >= -300, "Capture dated in the future")
-            require(age <= (86400 if discovery else 3600), "Stalled capture")
-    require(waiting < 25, "Capture backlog")
+            if age < -300:
+                faults.add("Capture dated in the future")
+            if age > (86400 if discovery else 3600):
+                faults.add("Stalled capture")
+    if waiting >= 25:
+        faults.add("Capture backlog")
+    if faults:
+        # Only fixed labels may enter the healthcheck's alert signature.
+        print(". ".join(sorted(faults)))
+        raise SystemExit(1)
 
 
 def check_endpoint(backend, kind):
@@ -250,23 +311,26 @@ def check_endpoint(backend, kind):
                 raise SystemExit("Recovery address belongs to this host")
 
 
-def main(mode):
+def main(mode, generation=None):
     os.umask(0o077)
-    if mode == "--stream":
+    if mode == "--stream-configured":
         require(sys.platform == "linux" and not sys.stdout.isatty(), "Use an Atlas SSH pipe")
-        stream_backup(sys.argv[2])
+        stream_backup(generation, Path(sys.stdin.buffer.read(4097).decode()))
         return
+    require(generation is None or mode == "--drill", "Only a drill can select a generation")
     if mode == "--check-spool":
         check_spool()
         return
     remote = os.environ["CLIO_BACKUP_REMOTE"]
-    require(re.fullmatch(r"\w[\w.-]*:(?:[\w-][\w.-]*/)*[\w-][\w.-]*", remote),
+    pull = os.environ.get("CLIO_PULL_ATLAS") == "1"
+    path = r"/(?:\.?[\w-][\w. -]*/)*\.?[\w-][\w. -]*" if pull else r"(?:[\w-][\w.-]*/)*[\w-][\w.-]*"
+    require(re.fullmatch(r"\w[\w.-]*:" + path, remote),
             "Use a dedicated named rclone destination")
     backend = remote.split(":", 1)[0] + ":"
     types = {row[0]: row[1] for line in run("rclone", "listremotes", "--long").decode().splitlines()
              if len(row := line.split(maxsplit=2)) >= 2}
     require(backend in types, "Unknown rclone destination")
-    if os.environ.get("CLIO_PULL_ATLAS") == "1":
+    if pull:
         require(sys.platform == "darwin" and types[backend] == "local",
                 "Atlas pulls require a Mac recovery volume")
     elif not (types[backend] == "local" and os.environ.get("CLIO_RECOVERY_LOCAL_TEST") == "1"):
@@ -286,8 +350,11 @@ def main(mode):
         if mode == "--backup":
             backup(remote, Path(temp))
         elif mode in ("--drill", "--rotate-backups"):
-            drill(remote, generations(remote, allow_stale=mode == "--drill"),
-                  Path(temp), mode == "--rotate-backups")
+            names = generations(remote, allow_stale=mode == "--drill")
+            if generation is not None:
+                require(generation in names, "Unknown recovery generation")
+                names = [generation]
+            drill(remote, names, Path(temp), mode == "--rotate-backups")
         else:
             raise SystemExit("Unknown recovery operation")
 
@@ -301,7 +368,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGHUP, terminate)
     try:
-        main(sys.argv[1])
+        main(*sys.argv[1:])
     except Exception as exc:
         # Some exceptions contain arguments, file names or provider responses.
         sys.exit(f"Recovery operation failed ({type(exc).__name__})")

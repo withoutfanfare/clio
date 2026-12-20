@@ -12,6 +12,10 @@ use crate::error::{ClioError, Result};
 /// Configuration for temporal relevance scoring in recall queries.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScoringConfig {
+    /// Limit routine project recall to protected records and 50 working memories.
+    #[serde(default)]
+    pub working_memory: bool,
+
     /// Exponential decay rate. 0.01 = gentle (75% at 30 days). 0.0 = disabled.
     #[serde(default = "default_decay_lambda")]
     pub decay_lambda: f64,
@@ -112,6 +116,7 @@ fn default_importance_clamp() -> f64 {
 impl Default for ScoringConfig {
     fn default() -> Self {
         Self {
+            working_memory: false,
             decay_lambda: default_decay_lambda(),
             access_boost_weight: default_access_boost(),
             min_similarity: default_min_similarity(),

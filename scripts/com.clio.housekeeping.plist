@@ -8,7 +8,7 @@
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>set -e; umask 077; . "$HOME/.config/clio/recovery.env"; export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; cd "$HOME/Library/Application Support/Clio/Housekeeping"; exec python3 -B bin/housekeeping-preview.py --scheduled &gt;last-run.log 2&gt;&amp;1</string>
+    <string>set -e; umask 077; exec &gt;"$HOME/Library/Application Support/Clio/Housekeeping/last-run.log" 2&gt;&amp;1; . "$HOME/.config/clio/recovery.env"; export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; cd "$HOME/Library/Application Support/Clio/Housekeeping"; exec python3 -B bin/housekeeping-preview.py --scheduled</string>
   </array>
   <key>StartCalendarInterval</key>
   <dict>

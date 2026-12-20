@@ -4,14 +4,16 @@ import { SButton, SHeading, SInput, SSelect } from "@stuntrocket/ui";
 import { memoryHealth, type Finding, type HealthReport } from "@/api/housekeeping";
 import { memoryDate, memoryTimestamp } from "@/utils/memoryPresentation";
 
-const labels = {
+type Category = Finding["category"];
+const labels: Record<Category, string> = {
   duplicate: "Duplicates",
   contradiction: "Conflicts",
+  supersession: "Newer evidence",
   follow_up: "Follow-ups",
   repository: "Repositories",
   workflow: "Workflows",
 };
-type Category = Finding["category"];
+const supersessionRoles = ["Earlier memory", "Newer evidence", "Project summary citing the earlier memory"];
 const report = shallowRef<HealthReport | null>(null);
 const loading = ref(false);
 const error = ref("");
@@ -37,7 +39,9 @@ const matching = computed(() => {
   });
 });
 const counts = computed(() => {
-  const totals = { duplicate: 0, contradiction: 0, follow_up: 0, repository: 0, workflow: 0 };
+  const totals: Record<Category, number> = {
+    duplicate: 0, contradiction: 0, supersession: 0, follow_up: 0, repository: 0, workflow: 0,
+  };
   for (const finding of matching.value) totals[finding.category]++;
   return totals;
 });
@@ -122,7 +126,8 @@ onMounted(refresh);
           <div class="evidence">
             <p><b>Suggested action</b> {{ finding.proposal }}</p>
             <p v-if="finding.advice"><b>Model review</b> {{ finding.advice }}</p>
-            <article v-for="record in finding.records" :key="record.id">
+            <article v-for="(record, index) in finding.records" :key="record.id">
+              <p v-if="finding.category === 'supersession'" class="muted">{{ supersessionRoles[index] }}</p>
               <h2>{{ record.title || "Untitled memory" }}</h2>
               <p class="muted">{{ record.kind }} · <template v-if="record.source">{{ record.source }} · </template>Updated
                 <time :datetime="record.updated_at" :title="memoryTimestamp(record.updated_at)">{{ memoryDate(record.updated_at) }}</time>

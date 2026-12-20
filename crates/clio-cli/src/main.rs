@@ -55,6 +55,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum HousekeepingCommand {
+    /// Show the proposed working and long-term records. Strictly read-only.
+    WorkingSet,
+    /// Build or inspect a cited digest of related long-term records.
+    Digest {
+        #[arg(long, required_unless_present = "all_projects", conflicts_with = "all_projects")]
+        namespace: Option<String>,
+        /// Local scheduled sweep. Never sends text to a provider.
+        #[arg(long, requires = "if_due", conflicts_with_all = ["model", "show"])]
+        all_projects: bool,
+        /// Read the current digest without running a model or writing a cache.
+        #[arg(long, conflicts_with_all = ["if_due", "model"])]
+        show: bool,
+        /// Skip unchanged sources and summaries generated in the last week.
+        #[arg(long)]
+        if_due: bool,
+        /// Send this project's selected excerpts to the configured hosted provider.
+        #[arg(long, value_parser = ["gpt-4.1-mini"])]
+        model: Option<String>,
+    },
     /// Propose changes only. No database writes, migrations or access tracking.
     Preview {
         #[arg(long, default_value = "historical", value_parser = ["weekly", "monthly", "quarterly", "historical"])]
@@ -321,6 +340,9 @@ struct RememberArgs {
 
 #[derive(Parser)]
 struct RecallArgs {
+    /// Browse working, long-term, protected or all records (overrides the default).
+    #[arg(long, value_parser = ["working", "long-term", "long_term", "protected", "all"])]
+    tier: Option<String>,
     /// Full-text search query.
     #[arg(long)]
     query: Option<String>,
@@ -1009,12 +1031,12 @@ enum InboxSubcommand {
         proposal_cursor: Option<String>,
     },
 
-    /// Accept one proposal as a sighting or a linked replacement.
+    /// Accept a sighting or replacement, or keep a capture separately.
     Resolve {
         id: String,
-        #[arg(value_parser = ["same", "supersede"])]
+        #[arg(value_parser = ["same", "supersede", "separate"])]
         decision: String,
-        /// Comparison revision from inbox groups.
+        /// Revision from inbox groups. For separate without a comparison, use proposal_revision.
         revision: String,
     },
 
@@ -1041,6 +1063,10 @@ enum InboxSubcommand {
     Edit {
         /// The review item ID.
         id: String,
+
+        /// Proposal revision from list or groups. Fail if it has changed.
+        #[arg(long)]
+        expected_revision: Option<String>,
 
         /// Override suggested title.
         #[arg(long)]
@@ -1642,14 +1668,62 @@ fn cmd_housekeeping(
     command: HousekeepingCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use clio_core::housekeeping::{self, Cadence};
+    if let HousekeepingCommand::Digest { namespace, all_projects, show, if_due, model } = command {
+        use clio_core::working_memory;
+        let path = Path::new(db_path.ok_or("digest requires an explicit --db-path")?);
+        if !path.is_file() {
+            return Err("Choose an existing database".into());
+        }
+        let settings = settings::load(path)?;
+        if !settings.scoring.working_memory {
+            return Err("Working memory is disabled. Use housekeeping working-set to preview.".into());
+        }
+        if show {
+            let conn = db::open_existing_read_only(path)?;
+            let ns = namespace.ok_or("Choose a project")?;
+            let digest = working_memory::current_digest(&conn, &ns)?;
+            if json {
+                println!("{}", serde_json::to_string(&digest)?);
+            } else {
+                println!("{}", working_memory::render(digest.as_ref()));
+            }
+            return Ok(());
+        }
+        let conn = db::open(path)?;
+        let refreshed = if all_projects {
+            working_memory::weekly_local_digests(&conn, &settings)?
+        } else {
+            let ns = namespace.ok_or("Choose a project")?;
+            usize::from(working_memory::refresh_digest(&conn, &ns, &settings, model.is_some(), if_due)?)
+        };
+        if json {
+            println!("{}", serde_json::json!({"refreshed": refreshed}));
+        } else {
+            println!("Refreshed {refreshed} long-term summaries.");
+        }
+        return Ok(());
+    }
+    let path = db_path.ok_or("housekeeping preview requires --db-path to an existing snapshot")?;
+    if matches!(command, HousekeepingCommand::WorkingSet) {
+        let plan = clio_core::working_memory::preview(Path::new(path))?;
+        if json {
+            serde_json::to_writer(io::stdout().lock(), &plan)?;
+        } else {
+            println!("Preview only. Up to {} working memories per project.", plan.cap);
+            for p in plan.projects {
+                println!("{}  {} working, {} long-term, {} protected",
+                         p.namespace, p.working, p.long_term, p.protected);
+            }
+        }
+        return Ok(());
+    }
     let HousekeepingCommand::Preview {
         cadence,
         inventory,
         review_limit,
         review_namespace,
         terra,
-    } = command;
-    let path = db_path.ok_or("housekeeping preview requires --db-path to an existing snapshot")?;
+    } = command else { unreachable!() };
     let inventory = inventory.as_deref().map(read_json_file).transpose()?;
     let cadence: Cadence = serde_json::from_value(cadence.into())?;
     let mut report = housekeeping::preview(Path::new(path), cadence, inventory.as_ref())?;
@@ -2190,8 +2264,10 @@ fn cmd_recall(
     // --namespace: search only that exact namespace.
     // Neither: use scoped-then-global recall (project namespace + global fallback).
     let scoring = Some(s.scoring.clone());
+    let tier = args.tier.as_deref().map(str::parse).transpose()?;
     let (result, widened) = if args.global {
         let query = RecallQuery {
+            tier,
             query: args.query,
             namespace: None,
             kind: args.kind,
@@ -2213,6 +2289,7 @@ fn cmd_recall(
         repository::recall_ordinary(&conn, &query, None)?
     } else if args.namespace.is_some() {
         let query = RecallQuery {
+            tier,
             query: args.query,
             namespace: Some(detected_ns),
             kind: args.kind,
@@ -2234,6 +2311,7 @@ fn cmd_recall(
         repository::recall_ordinary(&conn, &query, None)?
     } else {
         let query = RecallQuery {
+            tier,
             query: args.query,
             namespace: None,
             kind: args.kind,
@@ -3435,12 +3513,19 @@ fn cmd_inbox(
                 for group in groups {
                     println!("\n{} capture(s)", group.items.len());
                     if let Some(target) = group.current {
-                        println!("Current memory {}\n{}", target.id, target.content);
+                        println!("Current memory {} · {}\n{}", target.id,
+                            target.title.as_deref().unwrap_or("Untitled"), target.content);
                     }
                     for proposal in group.items {
                         let item = proposal.item;
                         println!("{} · {} · {} · {}", item.id, item.suggested_namespace,
                             item.suggested_title.as_deref().unwrap_or(&item.suggested_kind), item.created_at);
+                        println!("Proposal revision {}", item.proposal_revision);
+                        if proposal.changed_target {
+                            println!("The original changed. Use separate with the comparison revision to keep this capture.");
+                        } else if proposal.missing_target {
+                            println!("The original was deleted. Use separate to keep this capture.");
+                        }
                         if let (Some(reason), Some(revision)) = (proposal.reason, proposal.revision) {
                             println!("{} · revision {revision}", reason.replace('_', " "));
                         }
@@ -3495,6 +3580,7 @@ fn cmd_inbox(
         }
         InboxSubcommand::Edit {
             id,
+            expected_revision,
             title,
             namespace,
             kind,
@@ -3511,7 +3597,7 @@ fn cmd_inbox(
                 importance,
                 confidence: None,
             };
-            let item = review::edit_review(&conn, &id, &edits)?;
+            let item = review::edit_review_at(&conn, &id, &edits, expected_revision.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&item)?);
             } else {
@@ -4440,6 +4526,7 @@ fn print_review_item(item: &review::ReviewItem) {
     );
 
     print_field("id", &item.id);
+    print_field("proposal revision", &item.proposal_revision);
     print_field("status", &item.status);
     print_field("namespace", &item.suggested_namespace);
     print_field("kind", &item.suggested_kind);

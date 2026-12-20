@@ -424,7 +424,7 @@ export async function inboxGroups(proposalCursor?: string, reviewId?: string): P
   return invoke<ReviewGroup[]>("cmd_inbox_groups", { proposalCursor, reviewId });
 }
 
-export async function inboxResolve(reviewId: string, decision: "same" | "supersede", revision: string): Promise<Memory> {
+export async function inboxResolve(reviewId: string, decision: "same" | "supersede" | "separate", revision: string): Promise<Memory> {
   return invoke<Memory>("cmd_inbox_resolve", { reviewId, decision, revision });
 }
 
@@ -436,6 +436,6 @@ export async function inboxReject(reviewId: string): Promise<ReviewItem> {
   return invoke<ReviewItem>("cmd_inbox_reject", { reviewId });
 }
 
-export async function inboxEdit(reviewId: string, edits: ReviewEditsInput): Promise<ReviewItem> {
-  return invoke<ReviewItem>("cmd_inbox_edit", { reviewId, ...edits });
+export async function inboxEdit(reviewId: string, edits: ReviewEditsInput, expectedRevision: string): Promise<ReviewItem> {
+  return invoke<ReviewItem>("cmd_inbox_edit", { reviewId, ...edits, expectedRevision });
 }

@@ -39,7 +39,8 @@ async function preview(t, load) {
 test('health filters use exact workspaces and match evidence without reading live memories', async t => {
   const view = await preview(t, () => report);
   assert.equal(view.counts.value.duplicate, 2);
-  assert.equal(view.categories.value.length, 5);
+  assert.equal(view.categories.value.length, 6);
+  assert.equal(view.counts.value.supersession, 0);
   view.workspace.value = 'project:test';
   view.search.value = 'REFRESH';
   assert.equal(view.counts.value.duplicate, 1);
@@ -52,6 +53,25 @@ test('health filters use exact workspaces and match evidence without reading liv
   assert.equal(view.filtered.value.length, 3);
 });
 
+test('newer evidence can be reviewed weekly with or without a citing summary', async t => {
+  const make = id => finding('supersession', 'project:test', id);
+  const pair = make('older');
+  pair.records.push({ ...make('newer').records[0], updated_at: '2026-12-19T00:00:00Z' });
+  const summary = { ...make('summary-id').records[0], kind: 'summary', title: 'Project summary', excerpt: '' };
+  const cited = { ...pair, records: [...pair.records, summary] };
+  const view = await preview(t, () => ({
+    ...report, cadence: 'weekly', findings: [...report.findings, pair, cited],
+  }));
+  assert.equal(view.labels.supersession, 'Newer evidence');
+  assert.equal(view.counts.value.supersession, 2);
+  view.category.value = 'supersession';
+  assert.deepEqual(view.filtered.value, [pair, cited]);
+  view.search.value = 'summary-id';
+  assert.equal(view.counts.value.supersession, 1);
+  assert.deepEqual(view.filtered.value[0].records.map(r => r.id), ['older', 'newer', 'summary-id']);
+  assert.deepEqual(view.supersessionRoles, ['Earlier memory', 'Newer evidence', 'Project summary citing the earlier memory']);
+});
+
 test('refresh drops stale results and distinguishes a missing preview from failure', async t => {
   let response = report;
   const view = await preview(t, () => {
@@ -62,7 +82,7 @@ test('refresh drops stale results and distinguishes a missing preview from failu
   response = { ...report, cadence: 'weekly' };
   await view.refresh();
   assert.equal(view.category.value, '');
-  assert.deepEqual(view.categories.value, ['duplicate', 'contradiction', 'follow_up']);
+  assert.deepEqual(view.categories.value, ['duplicate', 'contradiction', 'supersession', 'follow_up']);
   response = Error('Unavailable');
   await view.refresh();
   assert.match(view.error.value, /Unavailable/);

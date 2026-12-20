@@ -4,13 +4,21 @@ use crate::error::Result;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Polarity comparisons require the same subject, including any stated values.
-fn policy(text: &str) -> (String, bool) {
+/// Keep the positions of the negated predicates in the normalised subject.
+/// "Disable A and enable B" differs from "Enable A and disable B".
+fn policy(text: &str) -> (String, Vec<usize>) {
     let text = text.to_lowercase().replace('’', "'");
     let words = text
-        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '-' | '_' | '#'))
-        .filter(|w| !w.is_empty());
-    let mut negative = false;
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '-' | '_' | '#' | '.'))
+        .flat_map(|w| {
+            let w = w.trim_matches('.');
+            if decimal(w) {
+                vec![w]
+            } else {
+                w.split('.').filter(|s| !s.is_empty()).collect()
+            }
+        });
+    let mut negative = Vec::new();
     let mut negate_next = false;
     let mut subject = Vec::new();
     for word in words {
@@ -31,11 +39,21 @@ fn policy(text: &str) -> (String, bool) {
             "optional" => ("required", true),
             _ => (word, false),
         };
-        negative |= negate_next ^ inverse;
+        if negate_next ^ inverse {
+            negative.push(subject.len());
+        }
         negate_next = false;
         subject.push(term);
     }
     (subject.join(" "), negative)
+}
+
+fn decimal(value: &str) -> bool {
+    value.split_once('.').is_some_and(|(a, b)| {
+        [a, b]
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
+    })
 }
 
 /// Abstract a value only when the preceding words identify it as a limit.
@@ -49,7 +67,10 @@ fn limit_template(subject: &str) -> Option<String> {
                 expect_value = true;
             }
             "of" | "is" | "be" | "set" | "to" | "at" | "in" | "after" => {}
-            value if expect_value && value.bytes().all(|c| c.is_ascii_digit()) => {
+            value
+                if expect_value
+                    && (decimal(value) || value.bytes().all(|c| c.is_ascii_digit())) =>
+            {
                 *word = "#";
                 return Some(words.join(" "));
             }
@@ -95,7 +116,7 @@ fn contradictions(
         if subject.split_whitespace().count() < 2 {
             continue;
         }
-        if !negative {
+        if negative.is_empty() {
             if let Some(template) = limit_template(&subject) {
                 let j = *limits.entry((&row.namespace, template)).or_insert(i);
                 if j != i && numbers(&rows[j].content).ne(numbers(&row.content)) {
@@ -105,12 +126,12 @@ fn contradictions(
                 }
             }
         }
-        let (j, previous) = *subjects
+        let (j, previous) = subjects
             .entry((&row.namespace, subject))
-            .or_insert((i, negative));
-        if negative != previous {
+            .or_insert_with(|| (i, negative.clone()));
+        if *previous != negative {
             pairs
-                .entry((j, i))
+                .entry((*j, i))
                 .or_insert("The same statement has opposing instructions or polarity.");
         }
     }
@@ -149,6 +170,12 @@ fn cosine_above(a: &[f32], b: &[f32], threshold: f32) -> Option<f32> {
     Some(1.0 - distance / 2.0)
 }
 
+// In a paraphrase, extra words can shift the position of a predicate.
+// Only compare positions when the normalised words agree exactly.
+fn polarity_differs(left: &(String, Vec<usize>), right: &(String, Vec<usize>)) -> bool {
+    left.1.is_empty() != right.1.is_empty() || (left.0 == right.0 && left.1 != right.1)
+}
+
 fn compatible(a: &Record, b: &Record) -> bool {
     [(&a.content, &b.content), (&a.title, &b.title)]
         .iter()
@@ -157,25 +184,80 @@ fn compatible(a: &Record, b: &Record) -> bool {
                 || (numbers(x).eq(numbers(y))
                     && crate::capture::review_reason(x, y) != "possible_conflict"
                     && crate::capture::review_reason(y, x) != "possible_conflict"
-                    && policy(x).1 == policy(y).1)
+                    && !polarity_differs(&policy(x), &policy(y)))
         })
 }
 
 /// High cosine alone also retrieves accounts of different events. Only
 /// suggest a conflict when the polarity changes on a closely shared topic.
 fn opposite(a: &str, b: &str) -> bool {
-    let (left, negative) = policy(a);
-    let (right, other_negative) = policy(b);
-    if negative == other_negative || numbers(a).ne(numbers(b)) {
+    let left = policy(a);
+    let right = policy(b);
+    if !polarity_differs(&left, &right) || numbers(a).ne(numbers(b)) {
         return false;
     }
-    let x: HashSet<_> = left.split_whitespace().collect();
-    let y: HashSet<_> = right.split_whitespace().collect();
+    let x: HashSet<_> = left.0.split_whitespace().collect();
+    let y: HashSet<_> = right.0.split_whitespace().collect();
     let common = x.intersection(&y).count();
     common >= 4 && 5 * common >= 4 * x.len().max(y.len())
 }
 
-pub(super) fn scan(conn: &Connection, rows: &[Record], deep: bool) -> Result<Vec<Finding>> {
+// Use the signs of eight disjoint sets of ten components to find candidates.
+// Any matching set qualifies. Short vectors reuse components. Cosine distance
+// still decides every proposed match, never the sign pattern alone.
+const BANDS: usize = 8;
+const PER_BAND: usize = 16;
+const CANDIDATE_LIMIT: usize = BANDS * PER_BAND;
+
+fn signatures(v: &[f32]) -> impl Iterator<Item = (usize, u16)> + '_ {
+    (0..BANDS).map(move |band| {
+        let signs = (0..10).fold(0u16, |bits, bit| {
+            (bits << 1) | u16::from(v[(band + bit * BANDS) % v.len()].is_sign_negative())
+        });
+        (band, signs)
+    })
+}
+
+type Candidate<'a> = (usize, &'a [f32], bool);
+
+#[derive(Default)]
+struct Space<'a> {
+    seen: Vec<Candidate<'a>>,
+    buckets: HashMap<(usize, u16), Vec<usize>>,
+}
+
+impl<'a> Space<'a> {
+    fn shortlist(&self, v: &[f32]) -> Vec<Candidate<'a>> {
+        let mut positions = Vec::with_capacity(CANDIDATE_LIMIT);
+        for signature in signatures(v) {
+            if let Some(bucket) = self.buckets.get(&signature) {
+                // Retain both the highest-priority anchors and later records
+                // that may be the only evidence of a contradiction.
+                positions.extend(bucket.iter().take(PER_BAND / 2).copied());
+                positions.extend(bucket.iter().rev().take(PER_BAND / 2).copied());
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        positions.into_iter().map(|p| self.seen[p]).collect()
+    }
+
+    fn add(&mut self, candidate: Candidate<'a>, deep: bool) {
+        if !deep {
+            for key in signatures(candidate.1) {
+                self.buckets.entry(key).or_default().push(self.seen.len());
+            }
+        }
+        self.seen.push(candidate);
+    }
+}
+
+pub(super) fn scan(
+    conn: &Connection,
+    rows: &[Record],
+    deep: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Finding>> {
     let ids: HashMap<_, _> = rows
         .iter()
         .enumerate()
@@ -209,25 +291,50 @@ pub(super) fn scan(conn: &Connection, rows: &[Record], deep: bool) -> Result<Vec
     order.sort_by_key(|&i| {
         std::cmp::Reverse((rows[i].importance, &rows[i].updated_at, &rows[i].id))
     });
+    // Index every distinct wording before semantic matches can eliminate
+    // representatives. An unembedded copy still has its exact counterpart.
     let mut exact: HashMap<_, Vec<usize>> = HashMap::new();
-    let mut spaces: HashMap<_, Vec<(usize, &[f32], bool)>> = HashMap::new();
+    let mut exact_copies = HashSet::new();
+    for &i in &order {
+        let row = &rows[i];
+        let key = (
+            &row.namespace,
+            row.content.trim(),
+            numbers(&row.title).collect::<Vec<_>>(),
+        );
+        let keepers = exact.entry(key).or_default();
+        if let Some(&j) = keepers.iter().find(|&&j| compatible(&rows[j], row)) {
+            duplicates.push((
+                j,
+                i,
+                "Identical wording within the same namespace.".to_string(),
+            ));
+            exact_copies.insert(i);
+        } else {
+            keepers.push(i);
+        }
+    }
+    let mut spaces: HashMap<_, Space<'_>> = HashMap::new();
+    let mut limited = false;
     for i in order {
         let row = &rows[i];
-        let key = (&row.namespace, row.content.trim());
-        let mut matched = exact
-            .get(&key)
-            .and_then(|keepers| keepers.iter().copied().find(|&j| compatible(&rows[j], row)))
-            .map(|j| {
-                (
-                    j,
-                    "Identical wording within the same namespace.".to_string(),
-                )
-            });
-
         if let Some((model, v)) = vectors.get(&i) {
-            let candidates = spaces.entry((&row.namespace, model, v.len())).or_default();
-            let mut best = if matched.is_some() { 1.0 } else { 0.0 };
-            for &(j, other, keeper) in candidates.iter() {
+            let space = spaces.entry((&row.namespace, model, v.len())).or_default();
+            let shortlist;
+            let candidates = if !deep && space.seen.len() > CANDIDATE_LIMIT {
+                limited = true;
+                shortlist = space.shortlist(v);
+                &shortlist
+            } else {
+                &space.seen
+            };
+            let copy = exact_copies.contains(&i);
+            let mut matched = None;
+            let mut best = 0.0;
+            for &(j, other, keeper) in candidates {
+                if rows[j].content == row.content {
+                    continue;
+                }
                 let cross_kind = rows[j].kind != row.kind;
                 let threshold = if !deep || cross_kind { 0.95 } else { 0.91 };
                 let Some(score) = cosine_above(v, other, threshold) else {
@@ -237,7 +344,8 @@ pub(super) fn scan(conn: &Connection, rows: &[Record], deep: bool) -> Result<Vec
                     conflicts.entry((i.min(j), i.max(j))).or_insert(
                         "Closely matching statements differ in their instructions or polarity.",
                     );
-                } else if keeper
+                } else if !copy
+                    && keeper
                     && score > best
                     && (!cross_kind || deep)
                     && compatible(&rows[j], row)
@@ -249,13 +357,16 @@ pub(super) fn scan(conn: &Connection, rows: &[Record], deep: bool) -> Result<Vec
                     matched = Some((j, reason));
                 }
             }
-            candidates.push((i, v, matched.is_none()));
+            space.add((i, v, !copy && matched.is_none()), deep);
+            if let Some((j, reason)) = matched {
+                duplicates.push((j, i, reason));
+            }
         }
-        if let Some((j, reason)) = matched {
-            duplicates.push((j, i, reason));
-        } else {
-            exact.entry(key).or_default().push(i);
-        }
+    }
+    if limited {
+        warnings.push(format!(
+            "Similarity checks compared at most {CANDIDATE_LIMIT} candidates per memory. A quarterly or historical preview checks every eligible vector pair."
+        ));
     }
 
     // A later comparison can uncover a conflict involving an earlier match.
@@ -294,6 +405,34 @@ mod tests {
     use super::*;
     use crate::{db, embeddings::store_embedding};
 
+    #[test]
+    fn decimal_limits_and_numbered_titles_are_distinct() {
+        let (conn, mut rows) = sample(&[
+            "Timeout is 0.5 seconds.",
+            "Timeout is 0.8 seconds.",
+            "same",
+            "same",
+            "same",
+        ]);
+        rows[2].title = "Release 1".into();
+        rows[3].title = "Release 2".into();
+        rows[4].title = "Release 1".into();
+        let results = scan(&conn, &rows, false, &mut vec![]).unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|f| f.category == "contradiction")
+                .count(),
+            1
+        );
+        let dup: Vec<_> = results
+            .iter()
+            .filter(|f| f.category == "duplicate")
+            .collect();
+        assert_eq!(dup.len(), 1);
+        assert!(dup[0].records.iter().all(|r| r.title == "Release 1"));
+    }
+
     fn sample(bodies: &[&str]) -> (Connection, Vec<Record>) {
         let conn = db::open_in_memory().unwrap();
         let rows = bodies
@@ -328,7 +467,7 @@ mod tests {
         rows[3].open = true;
         rows[4].kind = "task".into();
         conn.execute_batch("PRAGMA query_only = ON").unwrap();
-        let found = scan(&conn, &rows, true).unwrap();
+        let found = scan(&conn, &rows, true, &mut vec![]).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].category, "duplicate");
         assert_eq!(found[0].records[0].id, "m1");
@@ -343,11 +482,88 @@ mod tests {
         rows[1].importance = 4;
         rows[1].title = "Release 2".into();
         rows[2].title = "Release 2".into();
-        let found = scan(&conn, &rows, false).unwrap();
+        let found = scan(&conn, &rows, false, &mut vec![]).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].category, "duplicate");
         assert_eq!(found[0].records[0].id, "m1");
         assert_eq!(found[0].records[1].id, "m2");
+    }
+
+    #[test]
+    fn exact_copies_survive_an_earlier_semantic_match_without_inferring_a_chain() {
+        let (conn, mut rows) = sample(&[
+            "Backups must be encrypted.",
+            "Encrypt all backup files.",
+            "Encrypt all backup files.",
+        ]);
+        rows[0].importance = 5;
+        rows[1].importance = 4;
+        for row in &rows[..2] {
+            store_embedding(&conn, &row.id, "same", 2, &[1., 0.]).unwrap();
+        }
+        for deep in [false, true] {
+            let found = scan(&conn, &rows, deep, &mut vec![]).unwrap();
+            assert_eq!(found.len(), 2);
+            assert_eq!(found[0].records[0].id, "m1");
+            assert_eq!(found[0].records[1].id, "m2");
+            assert!(found[0].reason.starts_with("Identical"));
+            assert_eq!(found[1].records[0].id, "m0");
+            assert_eq!(found[1].records[1].id, "m1");
+        }
+    }
+
+    #[test]
+    fn shortlist_is_bounded_even_for_dense_buckets() {
+        let mut space = Space::default();
+        let mut vectors = Vec::new();
+        for band in 0..BANDS {
+            let mut v = [-1.0; 80];
+            for bit in 0..10 {
+                v[band + BANDS * bit] = 1.0;
+            }
+            vectors.push(v);
+        }
+        for i in 0..10_000 {
+            space.add((i, &vectors[i % BANDS], false), false);
+        }
+        let candidates = space.shortlist(&[1.; 80]);
+        assert_eq!(candidates.len(), CANDIDATE_LIMIT);
+        assert_eq!(candidates[0].0, 0);
+        assert_eq!(candidates.last().unwrap().0, 9_999);
+    }
+
+    #[test]
+    fn shallow_scan_warns_at_the_cap_and_keeps_matched_vectors_for_conflicts() {
+        let mut bodies = vec!["An unrelated statement."; CANDIDATE_LIMIT + 3];
+        bodies[0] = "Allow automatic production deployment during business hours.";
+        bodies[1] = bodies[0];
+        *bodies.last_mut().unwrap() =
+            "Never allow automatic production deployment during normal business hours.";
+        let (conn, mut rows) = sample(&bodies);
+        rows[0].importance = 5;
+        rows[1].importance = 4;
+        rows.last_mut().unwrap().importance = 2;
+        for (i, row) in rows.iter().enumerate().skip(1) {
+            let vector = if i == 1 || i == rows.len() - 1 {
+                [1., 0.]
+            } else {
+                [0., 1.]
+            };
+            store_embedding(&conn, &row.id, "same", 2, &vector).unwrap();
+        }
+        for deep in [false, true] {
+            let mut warnings = Vec::new();
+            let found = scan(&conn, &rows, deep, &mut warnings).unwrap();
+            assert_eq!(warnings.len(), usize::from(!deep));
+            assert!(found.iter().any(|f| f.category == "contradiction"
+                && f.records[0].id == "m1"
+                && f.records[1].id == rows.last().unwrap().id));
+            assert!(
+                found
+                    .iter()
+                    .all(|f| f.category != "duplicate" || f.records[1].id != "m1")
+            );
+        }
     }
 
     #[test]
@@ -389,8 +605,8 @@ mod tests {
         .unwrap();
         rows[7].namespace = "project:two".into();
         rows[1].kind = "decision".into();
-        assert!(scan(&conn, &rows, false).unwrap().is_empty());
-        let found = scan(&conn, &rows, true).unwrap();
+        assert!(scan(&conn, &rows, false, &mut vec![]).unwrap().is_empty());
+        let found = scan(&conn, &rows, true, &mut vec![]).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].category, "duplicate");
         assert_eq!(found[0].records[0].id, "m1");
@@ -410,8 +626,8 @@ mod tests {
         for (row, v) in rows.iter().zip([[1., 0.], [0.93, 0.36], [0.74, 0.67]]) {
             store_embedding(&conn, &row.id, "test", 2, &v).unwrap();
         }
-        assert!(scan(&conn, &rows, false).unwrap().is_empty());
-        let found = scan(&conn, &rows, true).unwrap();
+        assert!(scan(&conn, &rows, false, &mut vec![]).unwrap().is_empty());
+        let found = scan(&conn, &rows, true, &mut vec![]).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].records[0].id, "m0");
         assert_eq!(found[0].records[1].id, "m1");
@@ -429,9 +645,26 @@ mod tests {
             "CLIO-42 is closed.",
             "CLIO-43 is closed.",
         ]);
-        let found = scan(&conn, &rows, false).unwrap();
+        let found = scan(&conn, &rows, false, &mut vec![]).unwrap();
         assert_eq!(found.len(), 3);
         assert!(found.iter().all(|item| item.category == "contradiction"));
+    }
+
+    #[test]
+    fn compound_rules_retain_the_polarity_of_each_action() {
+        let (conn, rows) = sample(&[
+            "Enable uploads and disable downloads.",
+            "Disable uploads and enable downloads.",
+        ]);
+        let found = scan(&conn, &rows, false, &mut vec![]).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].category, "contradiction");
+        assert!(!compatible(&rows[0], &rows[1]));
+        let (conn, rows) = sample(&[
+            "Do not disable uploads and do not enable downloads.",
+            "Enable uploads and disable downloads.",
+        ]);
+        assert!(scan(&conn, &rows, false, &mut vec![]).unwrap().is_empty());
     }
 
     #[test]
@@ -444,13 +677,13 @@ mod tests {
             "The receipt is not required.",
             "The receipt is optional.",
         ]);
-        assert!(scan(&conn, &rows, false).unwrap().is_empty());
+        assert!(scan(&conn, &rows, false, &mut vec![]).unwrap().is_empty());
         let (conn, rows) = sample(&[
             "Do not disable automatic exports.",
             "Disable automatic exports.",
         ]);
         assert_eq!(
-            scan(&conn, &rows, false).unwrap()[0].category,
+            scan(&conn, &rows, false, &mut vec![]).unwrap()[0].category,
             "contradiction"
         );
     }
@@ -480,7 +713,7 @@ mod tests {
             ],
         ] {
             let (conn, rows) = sample(&bodies);
-            assert!(scan(&conn, &rows, false).unwrap().is_empty());
+            assert!(scan(&conn, &rows, false, &mut vec![]).unwrap().is_empty());
         }
         let (conn, rows) = sample(&[
             "The timeout is not 30 seconds.",
@@ -489,7 +722,7 @@ mod tests {
             "CLIO-42 has a limit of 15 runs.",
             "CLIO-42 has a limit of 20 runs.",
         ]);
-        let pairs = scan(&conn, &rows, false)
+        let pairs = scan(&conn, &rows, false, &mut vec![])
             .unwrap()
             .into_iter()
             .map(|item| {
@@ -519,7 +752,7 @@ mod tests {
                 store_embedding(&conn, &row.id, "test", 2, &[1., 0.]).unwrap();
             }
             assert!(
-                scan(&conn, &rows, true)
+                scan(&conn, &rows, true, &mut vec![])
                     .unwrap()
                     .iter()
                     .all(|item| item.category != "duplicate")
@@ -538,7 +771,7 @@ mod tests {
         rows[1].importance = 4;
         store_embedding(&conn, "m0", "test", 2, &[1., 0.]).unwrap();
         store_embedding(&conn, "m2", "test", 2, &[0.99, 0.1]).unwrap();
-        let found = scan(&conn, &rows, true).unwrap();
+        let found = scan(&conn, &rows, true, &mut vec![]).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].category, "contradiction");
     }
@@ -554,7 +787,7 @@ mod tests {
         rows[1].importance = 4;
         store_embedding(&conn, "m1", "test", 2, &[1., 0.]).unwrap();
         store_embedding(&conn, "m2", "test", 2, &[0.99, 0.1]).unwrap();
-        let found = scan(&conn, &rows, true).unwrap();
+        let found = scan(&conn, &rows, true, &mut vec![]).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].category, "contradiction");
         assert_eq!(found[0].records[0].id, "m1");
@@ -575,7 +808,7 @@ mod tests {
                     ('m1','m2','auto:relates_to',datetime('now')), ('m1','m3','contradicts',datetime('now'));"
         ).unwrap();
         rows.pop();
-        let found = scan(&conn, &rows, true).unwrap();
+        let found = scan(&conn, &rows, true, &mut vec![]).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].category, "contradiction");
     }

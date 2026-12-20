@@ -1,7 +1,7 @@
 //! Read-time knowledge state. The link and event ledgers remain the evidence.
 use crate::error::{ClioError, Result};
 use crate::models::{LinkInput, Memory};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -69,18 +69,21 @@ pub fn current_replacement(conn: &Connection, id: &str) -> Result<Option<String>
 pub(crate) fn validate_replacement(conn: &Connection, input: &LinkInput) -> Result<()> {
     let new = &input.from_memory_id;
     let old = &input.to_memory_id;
-    let valid: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM memories a JOIN memories b ON a.namespace = b.namespace
-         WHERE a.id = ?1 AND b.id = ?2 AND a.id != b.id
+    let valid = conn.query_row(
+        "SELECT a.namespace, b.namespace FROM memories a JOIN memories b ON b.id = ?2
+         WHERE a.id = ?1 AND a.id != b.id
            AND a.archived_at IS NULL AND b.archived_at IS NULL
            AND (a.valid_until IS NULL OR datetime(a.valid_until) > datetime('now'))
            AND NOT EXISTS (SELECT 1 FROM attention_items WHERE memory_id = b.id
                            AND status IN ('open','snoozed'))
            AND NOT EXISTS (SELECT 1 FROM memory_links WHERE relationship = 'supersedes'
-                           AND to_memory_id = b.id AND from_memory_id != a.id))",
+                           AND to_memory_id = b.id AND from_memory_id != a.id)",
         params![new, old],
-        |row| row.get(0),
-    )?;
+        |row| {
+            Ok(crate::context::canonical_namespace(&row.get::<_, String>(0)?)
+                == crate::context::canonical_namespace(&row.get::<_, String>(1)?))
+        },
+    ).optional()?.unwrap_or(false);
     if !valid || current_replacement(conn, new)?.is_some() {
         return Err(ClioError::Conflict(
             "Choose distinct active memories in the same namespace. Check for an existing replacement or an open follow-up on the older memory.".into(),
@@ -107,6 +110,7 @@ pub(crate) fn annotate<'a>(
              ON other.id = CASE WHEN l.from_memory_id = m.id THEN l.to_memory_id ELSE l.from_memory_id END
              WHERE (l.from_memory_id = m.id OR l.to_memory_id = m.id) AND l.relationship = 'contradicts'
                AND other.id != m.id AND other.archived_at IS NULL
+               AND (other.valid_from IS NULL OR julianday(other.valid_from) <= julianday('now'))
                AND (other.valid_until IS NULL OR datetime(other.valid_until) > datetime('now'))
                AND NOT EXISTS (SELECT 1 FROM memory_links s WHERE s.to_memory_id = other.id
                                AND s.relationship = 'supersedes')),
@@ -170,6 +174,23 @@ pub(crate) fn protect_history(conn: &Connection, ids: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{db, repository, settings::Settings};
+
+    #[test]
+    fn future_contradiction_is_not_yet_a_dispute() {
+        let db = db::open_in_memory().unwrap();
+        let save = |content: &str| {
+            let input = serde_json::from_value(serde_json::json!({"content":content})).unwrap();
+            repository::remember(&db, &input, &Settings::default()).unwrap().id
+        };
+        let current = save("Today");
+        let future = save("Next month");
+        db.execute("UPDATE memories SET valid_from='2999-01-01' WHERE id=?1", [&future]).unwrap();
+        db.execute("INSERT INTO memory_links VALUES (?1,?2,'contradicts','{}',?3)",
+            params![current, future, crate::models::now_utc()]).unwrap();
+        assert_eq!(repository::get_raw(&db, &current).unwrap().knowledge_state, KnowledgeState::Current);
+        db.execute("UPDATE memories SET valid_from='2000-01-01' WHERE id=?1", [&future]).unwrap();
+        assert_eq!(repository::get_raw(&db, &current).unwrap().knowledge_state, KnowledgeState::Disputed);
+    }
 
     #[test]
     fn self_links_and_feedback_respect_the_reviewed_revision() {

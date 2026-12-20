@@ -315,6 +315,44 @@ WHERE e.model = :active_model
 
 All candidate rows are fetched and ranked in Rust. Results are sorted by cosine similarity descending before applying `LIMIT`.
 
+## `working_memory_digests`
+
+Migration `020_working_memory_digests` adds a derived cache with one row
+per project. Working and long-term membership is computed at read time.
+Moving between tiers leaves the original memory, FTS row and links intact.
+Digest text stays outside the search index and uses no working slots.
+
+| Column | Meaning |
+|---|---|
+| `namespace` | Project namespace, primary key |
+| `generated_at` | UTC time of publication |
+| `fingerprint` | SHA-256 of the ordered topics, member IDs and source revision timestamps |
+| `model` | `local` or `gpt-4.1-mini` |
+| `document_json` | Valid JSON containing sections and statements with source citations |
+
+Clio rechecks the selected groups inside the publication transaction.
+Reads verify the fingerprint against the current sources in one snapshot.
+If the selection changed or disappeared, the read returns no digest.
+On a delete or a change to content, summary, namespace, archive status or
+metadata, triggers remove the old project's digest only if it contains
+the affected memory ID.
+
+## `working_memory_digest_runs`
+
+Migration 020 also records the last scheduled hosted attempt per project.
+An atomic insert or update reserves the primary key `namespace` and records
+the UTC time in `claimed_at`. Another hosted `--if-due` run must wait
+seven days even if the provider fails or a trigger removes the digest.
+Manual runs without `--if-due` and local summaries skip this reservation.
+
+## `distillation_receipts`
+
+Migration 021 records direct capture results under the composite primary key
+`(source, source_ref)`. The `results_json` field binds the selected positions
+and stored or queued IDs to the original input. Retrying the same response
+does not select more facts after a follow-up closes. Responses with more
+than 64 raw items are rejected before the write transaction.
+
 ## `review_queue`
 
 Holds captures awaiting human review before becoming durable memories. Added by migration `003_review_queue`; migration `008_review_source_ref` adds provenance-safe approval.
@@ -335,7 +373,8 @@ CREATE TABLE IF NOT EXISTS review_queue (
     metadata_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected', 'edited')),
     created_at TEXT NOT NULL,
-    reviewed_at TEXT
+    reviewed_at TEXT,
+    decision_receipt TEXT CHECK (decision_receipt IS NULL OR json_valid(decision_receipt))
 );
 CREATE INDEX IF NOT EXISTS idx_review_queue_status ON review_queue(status);
 ```
@@ -363,8 +402,10 @@ CREATE INDEX IF NOT EXISTS idx_review_queue_status ON review_queue(status);
 ### Review queue workflow
 
 - Low confidence, inferred follow-ups, proposed revivals and possible changes to known facts can all trigger review.
-- `groups` groups pending and edited rows by namespace, kind and `metadata_json.possible_duplicate_of`. Other proposals stand alone. No evidence rows are merged or removed.
-- Clio reserves `metadata_json.resolution` for completed comparison decisions. It strips caller-supplied values on insertion and ordinary approval.
+- `groups` groups pending and edited rows by canonical namespace, kind and the current target of `metadata_json.possible_duplicate_of`. An ambiguous or circular chain keeps the original target key. Other proposals stand alone. No evidence rows are merged or removed.
+- `proposal_revision` is derived from the proposal on read. An edit can compare it under the write lock even when there is no target memory.
+- When a revival or canonical match has been deleted, `separate` checks the proposal revision and the missing match again. It creates an independent memory without upserting over another source match.
+- Clio records completed comparisons in `decision_receipt` with the decision, revision and memory ID. Only this column permits retries. Older caller metadata cannot authorise a repeat decision.
 - `same` records an occurrence and stores `confirmed_same_as` and `canonical_updated_at` in the approved review metadata. The approved wording applies only to that revision.
 - `supersede` stores a replacement and links it to the older memory in the approval transaction. Both comparison actions recheck the proposal and current target before acting on one item.
 - `approve` atomically converts the item to a memory via `repository::remember()` and sets status to `approved`
@@ -373,6 +414,7 @@ CREATE INDEX IF NOT EXISTS idx_review_queue_status ON review_queue(status);
 - `reject` sets status to `rejected` — the item remains in the table but is not converted
 - `edit` updates suggested fields and sets status to `edited` — still requires approval
 - An item whose `metadata_json` carries `revive_memory_id` is a revival proposal: a capture met content byte-identical to that archived memory. There is at most one open proposal per archived memory, whichever capture path saw it, and a follow-up seen with a later sighting is added to that proposal's metadata. `approve` un-archives the stored memory as it is, and clears its `valid_until` if that has already passed so the approved memory is visible; `edit` is refused with a message to approve and then update the memory. `reject` is final: later sightings are recorded as occurrences and nothing more is proposed for that memory, and no follow-up is opened on it
+- A shared revival retains its original `resolves` target and distinct additional targets in `additional_resolves`. On approval, each eligible follow-up gets a reviewable candidate. None closes automatically.
 - Setting `review_threshold` to `None` disables confidence-based routing only.
 
 ## `session_checkpoints`
@@ -407,7 +449,7 @@ CREATE UNIQUE INDEX idx_session_checkpoints_identity
 | `namespace` | requested namespace context | nullable |
 | `branch` | git branch active during the session | nullable |
 | `ticket` | ticket/issue identifier | nullable |
-| `result_json` | memory IDs, review-item IDs and `covered_targets` for follow-ups with completion evidence. `evidence_positions` maps each covered memory ID to the zero-based item index in its checkpoint source reference | JSON; never transcript text or secrets |
+| `result_json` | Memory IDs, review-item IDs and completion evidence, including the compatibility fields `covered_targets` and `evidence_positions` | JSON without transcript text or secrets |
 | `created_at` | when the checkpoint committed | ISO-8601 UTC |
 | `model` | capture model that distilled this delta | nullable; added by `014_checkpoint_usage` |
 | `input_tokens` | provider-reported prompt tokens | nullable; added by `014_checkpoint_usage` |
@@ -419,6 +461,11 @@ Usage columns are stamped best-effort after the checkpoint commits (fire-and-for
 
 ### Checkpoint rules
 
+- Each entry in `result_json.evidence` carries the follow-up memory ID in
+  `target`, a zero-based item `position` and an optional review ID in
+  `proposal`. A recount ignores rejected proposals before choosing the first
+  surviving evidence for each target. Older envelopes without `evidence`
+  use `covered_targets`, `evidence_positions` and the queued review IDs.
 - The identity is `(source, session_id, cursor)`: a repeated or concurrently delivered key replays the stored `result_json` instead of storing new atoms.
 - Normal capture rejects an unseen cursor older than the session's latest
   checkpoint. The CLI's explicit operator-recovery path may accept a retained
@@ -1025,6 +1072,8 @@ The export format should be easy for:
 | `017_work_guidance` | receipt-scoped human acceptance and separately stored next-task recommendations |
 | `018_canonical_attention_namespaces` | data only: rewrites a bare `attention_items.namespace` (`Scooda`) to `project:<slug>` when memories already exist under that project namespace, without changing `updated_at`; any other bare name is left as it is |
 | `019_review_evidence_seek` | adds only `idx_review_evidence_seek` for paging pending and edited proposals with a text `possible_duplicate_of` by namespace, kind, target and creation order |
+| `020_working_memory_digests` | adds the project digest cache, invalidation triggers and hosted attempt timestamps. No original memories are moved or rewritten. |
+| `021_review_decisions` | adds decision receipts, indexes for pending reviews and legacy targets, and direct capture receipts. |
 
 ### Work guidance (migration 017)
 

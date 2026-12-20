@@ -164,6 +164,13 @@ mv "$WORK/no-spool/pending/job.json" "$WORK/no-spool/dead/job.json"
 run_check --check-spool
 if grep -q "already alerted" <<<"$OUT"; then false; else grep -q "dead-lettered" "$WORK/requests"; fi
 ok "a stalled job that dies alerts again" $?
+printf '{"digest": "private spool detail", "created_at": "2020-01-01T00:00:00Z"}\n' > "$WORK/no-spool/pending/other.json"
+run_check --check-spool
+[[ "$STATUS" -ne 0 && "$OUT" != *"already alerted"* && "$OUT" == *"dead-lettered"* && "$OUT" == *"Stalled capture"* ]]
+ok "a new stall alerts even with a retained dead letter" $?
+run_check --check-spool
+grep -q "already alerted" <<<"$OUT"; ok "the same combination of spool faults is deduplicated" $?
+rm "$WORK/no-spool/pending/other.json"
 if grep -q "private spool detail" "$WORK/requests"; then false; else true; fi
 ok "capture payload is never posted" $?
 rm "$WORK/no-spool/dead/job.json"

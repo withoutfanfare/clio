@@ -197,6 +197,9 @@ impl SortOrder {
 /// Query parameters for recalling memories.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallQuery {
+    /// Optional explicit working-set browser. None follows the configured policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<crate::working_memory::Tier>,
     pub query: Option<String>,
     pub namespace: Option<String>,
     pub kind: Option<String>,
@@ -257,6 +260,7 @@ fn default_limit() -> u32 {
 impl Default for RecallQuery {
     fn default() -> Self {
         Self {
+            tier: None,
             query: None,
             namespace: None,
             kind: None,

@@ -6,15 +6,17 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
+import select
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 HERE = Path(__file__).resolve().parent
 REPORTS = Path.home() / "Library/Application Support/Clio/Housekeeping"
+MAX_REPORT = 16 * 1024 * 1024
 
 
 def due(today, previous):
@@ -51,16 +53,54 @@ def snapshot(work):
     recovery = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(recovery)
     recipient = os.environ["CLIO_BACKUP_RECIPIENT"]
-    recovery.require(re.fullmatch(r"age1[a-z0-9]+", recipient), "Invalid recipient")
     encrypted, database = work / "snapshot.age", work / "snapshot.db"
     with encrypted.open("xb") as destination:
-        subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                        "-o", "ConnectTimeout=20", "atlas", "python3",
-                        ".local/bin/clio-recovery.py", "--stream", recipient],
-                       stdin=subprocess.DEVNULL, stdout=destination, stderr=subprocess.DEVNULL,
-                       check=True, timeout=1800)
+        recovery.pull_snapshot(recipient, destination)
     recovery.check_copy(encrypted, database)
     return database
+
+
+def read_report(command, timeout=1800):
+    """Bound both the time and bytes consumed before loading private JSON."""
+    data = bytearray()
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                chunk = os.read(child.stdout.fileno(), min(65536, MAX_REPORT + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > MAX_REPORT:
+                    raise ValueError("Report too large for desktop")
+            if child.wait(timeout=max(0, deadline - time.monotonic())):
+                raise subprocess.CalledProcessError(child.returncode, command)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    return data
+
+
+def scheduled_cadence(today, latest):
+    try:
+        with latest.open("rb") as source:
+            prior = json.loads(source.read(MAX_REPORT + 1))
+        stamp = datetime.fromisoformat(prior["generated_at"].replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            return "quarterly"
+        cadence = due(today, stamp.astimezone(timezone.utc).date())
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, OverflowError):
+        return "quarterly"
+    warnings = prior.get("warnings")
+    if not isinstance(warnings, list) or not all(isinstance(w, str) for w in warnings):
+        return "quarterly"
+    if any(w.startswith("Inventory incomplete") for w in warnings):
+        return "quarterly" if cadence == "quarterly" else "monthly"
+    return cadence
 
 
 def preview(cadence, binary, review_limit=None, terra=False, scopes=None):
@@ -75,7 +115,12 @@ def preview(cadence, binary, review_limit=None, terra=False, scopes=None):
             raise ValueError("Recovery volume changed")
         command = [binary, "--json", "--db-path", work / "snapshot.db",
                    "housekeeping", "preview", "--cadence", cadence]
-        if cadence != "weekly":
+        if cadence == "working-set":
+            if review_limit or terra or scopes:
+                raise ValueError("Working memory previews are local only")
+            command = [binary, "--local", "--json", "--db-path", work / "snapshot.db",
+                       "housekeeping", "working-set"]
+        elif cadence != "weekly":
             inventory = work / "inventory.json"
             with inventory.open("xb") as output:
                 subprocess.run([sys.executable, "-B", HERE / "housekeeping-inventory.py"],
@@ -90,19 +135,23 @@ def preview(cadence, binary, review_limit=None, terra=False, scopes=None):
         if work.stat().st_dev != expected:
             raise ValueError("Recovery volume changed during inventory")
         snapshot(work)
-        result = subprocess.run(command, capture_output=True, timeout=1800, check=True)
-        if len(result.stdout) > 16 * 1024 * 1024:
-            raise ValueError("Report too large for desktop")
-        report = json.loads(result.stdout)
+        data = read_report(command)
+        report = json.loads(data)
+        if cadence == "working-set":
+            if (not isinstance(report, dict) or report.get("preview_only") is not True
+                    or report.get("cap") != 50 or not isinstance(report.get("projects"), list)):
+                raise ValueError("Invalid working set")
+            return data, report
         if (not isinstance(report, dict) or type(report.get("scanned")) is not int
                 or report["scanned"] < 1 or report.get("cadence") != cadence
                 or type(report.get("namespaces")) is not int
                 or not isinstance(report.get("findings"), list)
                 or not isinstance(report.get("warnings"), list)
+                or not all(isinstance(w, str) for w in report["warnings"])
                 or not isinstance(report.get("generated_at"), str)
                 or datetime.fromisoformat(report["generated_at"].replace("Z", "+00:00")).tzinfo is None):
             raise ValueError("Invalid report")
-    return result.stdout, report
+    return data, report
 
 
 def main():
@@ -110,12 +159,14 @@ def main():
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--scheduled", action="store_true")
     action.add_argument("--historical", action="store_true")
+    action.add_argument("--working-set", action="store_true",
+                        help="Preview the 50-memory limit separately from scheduled reports")
     parser.add_argument("--binary", type=Path, default=HERE / "clio")
     parser.add_argument("--review-limit", type=int)
     parser.add_argument("--review-namespace", action="append")
     parser.add_argument("--terra", action="store_true")
     args = parser.parse_args()
-    if args.review_limit is not None and (args.scheduled or not 1 <= args.review_limit <= 100):
+    if args.review_limit is not None and (not args.historical or not 1 <= args.review_limit <= 100):
         parser.error("Use --review-limit 1–100 for a manual historical preview only")
     if bool(args.review_namespace) != bool(args.review_limit):
         parser.error("Use --review-namespace with --review-limit")
@@ -128,17 +179,18 @@ def main():
     with (REPORTS / "preview.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         now = datetime.now(timezone.utc)
+        if args.working_set:
+            data, report = preview("working-set", args.binary)
+            name = now.strftime("working-set-%Y%m%dT%H%M%SZ")
+            publish(name + ".json", data)
+            subprocess.run([sys.executable, "-B", HERE / "working-memory-report.py",
+                            REPORTS / (name + ".json"), REPORTS / (name + ".html")], check=True)
+            print(f"{name} preview only. {len(report['projects'])} projects. No changes applied.")
+            return
         cadence = "historical"
         latest = REPORTS / "latest.json"
         if args.scheduled:
-            last = None
-            if latest.is_file():
-                prior = json.loads(latest.read_bytes())
-                timestamp = prior["generated_at"]
-                last = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).date()
-            cadence = due(now.date(), last)
-            if latest.is_file() and any(w.startswith("Inventory incomplete") for w in prior["warnings"]):
-                cadence = cadence if cadence == "quarterly" else "monthly"
+            cadence = scheduled_cadence(now.date(), latest)
             if not cadence:
                 print("No housekeeping due")
                 return
