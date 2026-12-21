@@ -127,7 +127,7 @@ mockIPC(async (command, a = {}) => {
                 source: { title: m.title, memory_id: m.id, updated_at: m.updated_at } };
         }
         case 'cmd_report_gap':
-            gaps.set(a.gap.check_id, a.gap);
+            gaps.set(JSON.stringify(a.gap), a.gap);
             return true;
         case 'cmd_quality_feedback': {
             const m = find(a.memoryId);

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
 use tauri::Manager;
@@ -11,7 +11,7 @@ mod remote;
 /// State of the embedding backend, which loads asynchronously on startup.
 pub enum BackendState {
     /// Backend loaded and ready.
-    Ready(Box<dyn clio_core::embeddings::EmbeddingBackend>),
+    Ready(Arc<dyn clio_core::embeddings::EmbeddingBackend>),
     /// Backend is loading on a background thread.
     Loading,
     /// Backend failed to load or embeddings are disabled.
@@ -211,7 +211,7 @@ pub fn run() {
                     app_state.backend = match result {
                         Ok(b) => {
                             tracing::info!("Embedding backend loaded successfully");
-                            BackendState::Ready(b)
+                            BackendState::Ready(b.into())
                         }
                         Err(e) => {
                             tracing::error!("Embedding backend unavailable: {e}");

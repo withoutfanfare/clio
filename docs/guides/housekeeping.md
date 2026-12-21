@@ -97,9 +97,14 @@ word boundaries. A phrase match alone cannot judge the answer’s accuracy.
 | No eligible source matched | Check other wordings. Confirm **Never captured** only if the information really was missing. |
 
 Running checks leaves access counts, ratings and delivery figures unchanged.
-Each example can contribute one confirmed gap. Clio stores the check ID,
-workspace and type of gap, plus the source ID and revision for a missed
-record. The event contains neither the question nor the expected phrase.
+Confirming the same result again counts only once. If the outcome changes
+or a different source or revision matches, review it before confirming
+another gap. Clio records the check ID, workspace and type of gap, plus
+the source ID and revision for a missed record. The event contains
+neither the question nor the expected phrase.
+
+Clio skips damaged examples without changing their files. A folder with
+unsafe permissions or a check that is a symbolic link still stops loading.
 
 ### Weekly recall
 

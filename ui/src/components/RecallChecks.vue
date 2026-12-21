@@ -12,7 +12,7 @@ const emit = defineEmits<{ reported: [] }>();
 const store = useMemoryStore();
 const rows = shallowRef<SavedCheck[]>([]);
 const results = ref<Record<string, CheckResult>>({});
-const reported = ref(new Set<string>());
+const reported = ref(new Map<string, Set<string>>());
 const question = ref("");
 const expected = ref("");
 const busy = ref("");
@@ -87,14 +87,26 @@ function remove(row: SavedCheck) {
   }, "Could not remove the check from this Mac.");
 }
 
+function gapKey(result?: CheckResult) {
+  if (result?.outcome === "not_found") return "uncaptured";
+  if (result?.outcome !== "missed") return null;
+  return JSON.stringify([result.outcome, result.source.memory_id, result.source.updated_at]);
+}
+
+function wasReported(row: SavedCheck) {
+  const key = gapKey(results.value[row.id]);
+  return key !== null && !!reported.value.get(row.id)?.has(key);
+}
+
 function confirmGap(row: SavedCheck) {
   const result = results.value[row.id];
-  if (!current(row) || !result || reported.value.has(row.id)
-    || !["missed", "not_found"].includes(result.outcome)) return;
+  const key = gapKey(result);
+  if (!current(row) || !result || !key || reported.value.get(row.id)?.has(key)) return;
   return perform("reporting", async () => {
     if (!await reportGap(row, result)) throw new Error();
     if (current(row)) {
-      reported.value.add(row.id);
+      const keys = reported.value.get(row.id) ?? new Set<string>();
+      reported.value.set(row.id, keys.add(key));
       emit("reported");
     }
   }, "Could not confirm this gap. It may have been reported already or the source may have changed. Run the check again.");
@@ -144,7 +156,7 @@ onUnmounted(() => { active = false; });
           <button v-if="results[row.id].source" class="source" type="button" :disabled="!!busy" @click="openSource(row)">
             {{ results[row.id].source?.title }}
           </button>
-          <p v-if="reported.has(row.id)">Gap reported.</p>
+          <p v-if="wasReported(row)">Gap reported.</p>
           <template v-else-if="['missed', 'not_found'].includes(results[row.id].outcome)">
             <p>Check the source or search for other wording first. Report a gap only if you’re sure.</p>
             <SButton size="sm" variant="secondary" :disabled="!!busy" @click="confirmGap(row)">

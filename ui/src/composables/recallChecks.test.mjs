@@ -89,3 +89,38 @@ test('leaving the workspace cancels the remaining checks and ignores late answer
   assert.equal(calls, 1);
   assert.deepEqual(state.results.value, {});
 });
+
+test('a confirmation follows its result and source revision across repeat runs', async t => {
+  let result = { outcome: 'not_found', source: null, position: null };
+  const writes = [];
+  const { state } = await mount(t, (cmd, args) => {
+    if (cmd === 'cmd_recall_checks') return [row];
+    if (cmd === 'cmd_run_recall_check') return result;
+    writes.push(args.gap);
+    return true;
+  });
+  const saved = state.rows.value[0];
+  await state.run([saved]);
+  await state.confirmGap(saved);
+  result = { outcome: 'missed', position: null, source };
+  await state.run([saved]);
+  await state.confirmGap(saved);
+  assert.deepEqual(writes.map(g => g.kind), ['uncaptured', 'missed']);
+  for (const outcome of ['present', 'incomplete']) {
+    result = { outcome, position: 1, source };
+    await state.run([saved]);
+    assert.equal(state.wasReported(saved), false);
+    await state.confirmGap(saved);
+  }
+  result = { outcome: 'missed', position: null, source: { ...source, updated_at: 'later' } };
+  await state.run([saved]);
+  assert.equal(state.wasReported(saved), false);
+  await state.confirmGap(saved);
+  assert.equal(state.wasReported(saved), true);
+  result = { outcome: 'missed', position: null, source };
+  await state.run([saved]);
+  assert.equal(state.wasReported(saved), true);
+  await state.confirmGap(saved);
+  assert.equal(writes.length, 3);
+  assert.equal(writes[2].updated_at, 'later');
+});

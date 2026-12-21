@@ -409,3 +409,27 @@ test('learnt items refresh after a drawer edit and reject foreign captures', asy
   await state.refresh();
   assert.equal(state.report.value, null);
 });
+
+for (const saved of [true, false]) {
+  test(`gap confirmation waits for a pending rating and keeps its ${saved ? 'success' : 'warning'} visible`, async t => {
+    let resolve;
+    let reads = 0;
+    const { state } = await mount(t, (cmd, args) => {
+      if (cmd === 'cmd_memory_quality') {
+        reads++;
+        return { ...report(args.namespace), missed: reads - 1 };
+      }
+      return new Promise(done => { resolve = done; });
+    }, item.namespace);
+    const response = state.respond(state.report.value.recent[0], 'useful');
+    await flush();
+    await state.gapReported();
+    assert.equal(reads, 1);
+    resolve(saved);
+    await response;
+    assert.equal(reads, 2);
+    assert.equal(state.report.value.missed, 1);
+    if (saved) assert.equal(state.message.value, 'Rating saved.');
+    else assert.match(state.error.value, /Could not confirm/);
+  });
+}

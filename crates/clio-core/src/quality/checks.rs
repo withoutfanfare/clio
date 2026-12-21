@@ -9,6 +9,7 @@ use crate::{
     settings::Settings,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 pub mod files;
@@ -209,7 +210,6 @@ pub fn report_gap(conn: &Connection, gap: &Gap) -> Result<bool> {
         return Err(invalid());
     }
     db::with_savepoint(conn, "confirm_gap", || {
-        let key = format!("recall-check:{}", gap.check_id);
         let (event_type, metadata) = match (gap.kind.as_str(), &gap.memory_id, &gap.updated_at) {
             ("missed", Some(id), Some(revision)) => {
                 let m = repository::get_raw(conn, id)?;
@@ -226,6 +226,28 @@ pub fn report_gap(conn: &Connection, gap: &Gap) -> Result<bool> {
             ("uncaptured", None, None) => (events::EVENT_UNCAPTURED, serde_json::json!({})),
             _ => return Err(invalid()),
         };
+        // Older installations keyed the first report by check ID alone.
+        // An exact retry of that report must still count only once.
+        let legacy = format!("recall-check:{}", gap.check_id);
+        let matches = |key: &str| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_events WHERE idempotency_key=?1
+             AND namespace=?2 AND event_type=?3 AND memory_id IS ?4
+             AND json_extract(metadata_json,'$.memory_updated_at') IS ?5)",
+                params![
+                    key,
+                    gap.namespace,
+                    event_type,
+                    gap.memory_id,
+                    gap.updated_at
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+        };
+        if matches(&legacy)? {
+            return Ok(true);
+        }
+        let key = format!("{legacy}:{:x}", Sha256::digest(serde_json::to_vec(gap)?));
         let saved = events::record_event(
             conn,
             &events::EventInput {
@@ -238,21 +260,7 @@ pub fn report_gap(conn: &Connection, gap: &Gap) -> Result<bool> {
                 ..Default::default()
             },
         )?;
-        if saved.is_none()
-            && !conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM memory_events WHERE idempotency_key=?1
-             AND namespace=?2 AND event_type=?3 AND memory_id IS ?4
-             AND json_extract(metadata_json,'$.memory_updated_at') IS ?5)",
-                params![
-                    key,
-                    gap.namespace,
-                    event_type,
-                    gap.memory_id,
-                    gap.updated_at
-                ],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
+        if saved.is_none() && !matches(&key)? {
             return Err(ClioError::Conflict(
                 "This check has already been reported.".into(),
             ));

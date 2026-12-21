@@ -17,6 +17,7 @@ const saving = ref(false);
 const message = ref("");
 const error = ref("");
 let request = 0;
+let pendingGap = false;
 
 const fmt = (n: number) => n.toLocaleString("en-GB");
 const supportsUnhelpful = computed(() => !!report.value?.weeks?.length);
@@ -121,12 +122,20 @@ function openReview() {
   summary?.scrollIntoView({ block: "start" });
 }
 
-async function refresh() {
+function gapReported() {
+  if (saving.value) {
+    pendingGap = true;
+    return;
+  }
+  return refresh();
+}
+
+async function refresh(warning = "") {
   const current = ++request;
   const scope = workspace.value || null;
   loading.value = true;
   if (report.value?.namespace !== scope) report.value = null;
-  error.value = "";
+  error.value = warning;
   try {
     const data = await memoryQuality(scope);
     if (current !== request) return;
@@ -137,7 +146,7 @@ async function refresh() {
   } catch {
     if (current === request) {
       report.value = null;
-      error.value = "Could not load memory quality. Check the connection and try again.";
+      error.value = [warning, "Could not load memory quality. Check the connection and try again."].filter(Boolean).join(" ");
     }
   } finally {
     if (current === request) loading.value = false;
@@ -172,23 +181,31 @@ async function respond(item: QualityItem, verdict: Feedback) {
     if (!saved) throw new Error("Feedback unconfirmed");
     message.value = verdict === "mute" ? "Automatic suggestions muted."
       : verdict === "unmute" ? "Automatic suggestions allowed." : "Rating saved.";
+    // This read includes any gaps confirmed while saving the rating.
+    pendingGap = false;
     await refresh();
   } catch {
     if (current === request) {
-      report.value = null;
-      error.value = "Could not confirm this change. Refresh to check the latest version before trying again.";
+      if (!pendingGap) report.value = null;
+      error.value = pendingGap
+        ? "Could not confirm this change. Check the latest rating before trying again."
+        : "Could not confirm this change. Refresh to check the latest version before trying again.";
     }
   } finally {
     saving.value = false;
+    if (pendingGap) {
+      pendingGap = false;
+      await refresh(error.value);
+    }
   }
 }
 
 onMounted(refresh);
-watch(workspace, () => { message.value = ""; expanded.value = false; void refresh(); });
+watch(workspace, () => { pendingGap = false; message.value = ""; expanded.value = false; void refresh(); });
 watch(() => store.drawerOpen, (open, wasOpen) => {
   if (wasOpen && !open && !saving.value) void refresh();
 });
-onUnmounted(() => { request++; });
+onUnmounted(() => { pendingGap = false; request++; });
 </script>
 
 <template>
@@ -242,7 +259,7 @@ onUnmounted(() => { request++; });
           <span>Missed in recall <b>{{ fmt(report.missed ?? 0) }}</b></span>
           <span>Never captured <b>{{ fmt(report.uncaptured) }}</b></span>
         </div>
-        <RecallChecks v-if="workspace" :key="workspace" :namespace="workspace" @reported="refresh" />
+        <RecallChecks v-if="workspace" :key="workspace" :namespace="workspace" @reported="gapReported" />
         <p v-else class="note">Choose a workspace above to save and run private recall checks.</p>
       </template>
       <section class="weekly" aria-label="Weekly recall">

@@ -3282,7 +3282,7 @@ impl ClioServer {
     }
 
     #[tool(
-        description = "Record an explicitly confirmed missed or uncaptured example once per private check ID. A miss needs its source memory ID and revision. Never infer a gap from silence or a failed search."
+        description = "Record a confirmed gap once per private check, outcome and source revision. A miss needs its source memory ID and revision. Never infer a gap from silence or a failed search."
     )]
     async fn memory_report_gap(
         &self,
@@ -4475,6 +4475,58 @@ mod concurrency_tests {
         fn embed_batch(&self, texts: &[String]) -> clio_core::error::Result<Vec<Vec<f32>>> {
             Ok(vec![vec![1.0]; texts.len()])
         }
+    }
+
+    #[tokio::test]
+    async fn reloading_local_settings_never_sends_a_private_check_to_a_hosted_backend() {
+        use clio_core::{
+            embeddings::EmbeddingConfig,
+            settings::{self, Settings},
+        };
+        let dir = std::env::temp_dir().join(format!("clio-check-{}", clio_core::models::new_id()));
+        let path = dir.join("local.db");
+        let mut next = Settings::default();
+        next.scoring.fusion = true;
+        next.scoring.fusion_budget_ms = 0;
+        settings::save(&path, &next).unwrap();
+
+        let mut startup = next.clone();
+        startup.scoring.fusion = false;
+        startup.embeddings = EmbeddingConfig::OpenAi {
+            model: "fixture".into(),
+            api_key: None,
+            base_url: None,
+        };
+        let (started, calls) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        release.send(()).unwrap();
+        let server = ClioServer::new(
+            path.clone(),
+            clio_core::db::open_in_memory().unwrap(),
+            startup,
+            Some(Box::new(SignallingBackend {
+                started,
+                release: Mutex::new(gate),
+            })),
+        );
+        server.settings_cache.lock().unwrap().loaded_at -= Duration::from_secs(31);
+        server
+            .memory_recall_check(Parameters(RecallCheckParams {
+                namespace: "project:orchard".into(),
+                question: "When are pears ripe?".into(),
+                expected: "August".into(),
+            }))
+            .await
+            .unwrap();
+        let refreshed = server.settings().unwrap();
+        std::fs::remove_file(settings::settings_path(&path)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(refreshed.scoring.fusion, "settings must have reloaded");
+        assert!(matches!(
+            refreshed.embeddings,
+            EmbeddingConfig::OpenAi { .. }
+        ));
+        assert!(calls.try_recv().is_err());
     }
 
     fn capture_endpoint(

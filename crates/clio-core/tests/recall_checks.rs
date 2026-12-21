@@ -126,7 +126,7 @@ fn excluded_knowledge_cannot_be_found_or_confirmed_via_a_check() {
 }
 
 #[test]
-fn one_explicit_report_per_check_with_no_question_or_phrase_in_events() {
+fn one_explicit_report_per_result_with_no_question_or_phrase_in_events() {
     let db = db::open_in_memory().unwrap();
     let m = store(&db, A, "Frostproof cartons", false);
     let mut gap = Gap {
@@ -143,19 +143,26 @@ fn one_explicit_report_per_check_with_no_question_or_phrase_in_events() {
     assert!(checks::report_gap(&db, &gap).is_err());
     gap.memory_id = Some(m.id);
     gap.updated_at = Some(m.updated_at);
-    assert!(checks::report_gap(&db, &gap).is_err());
-    gap.check_id = new_id();
     for _ in 0..2 {
         assert!(checks::report_gap(&db, &gap).unwrap());
     }
-    gap.check_id = new_id();
     db.execute("UPDATE memories SET updated_at='2020-01-01T00:00:00Z'", [])
         .unwrap();
     assert!(checks::report_gap(&db, &gap).is_err());
+    gap.updated_at = Some("2020-01-01T00:00:00Z".into());
+    for _ in 0..2 {
+        assert!(checks::report_gap(&db, &gap).unwrap());
+    }
+    let other = store(&db, A, "Another frostproof box", false);
+    gap.memory_id = Some(other.id);
+    gap.updated_at = Some(other.updated_at);
+    for _ in 0..2 {
+        assert!(checks::report_gap(&db, &gap).unwrap());
+    }
     let r = quality::report(&db, Some(A), true).unwrap();
-    assert_eq!((r.missed, r.uncaptured, r.shown), (1, 1, 0));
+    assert_eq!((r.missed, r.uncaptured, r.shown), (3, 1, 0));
     let week = r.weeks.last().unwrap();
-    assert_eq!((week.missed, week.uncaptured), (Some(1), Some(1)));
+    assert_eq!((week.missed, week.uncaptured), (Some(3), Some(1)));
     let b = quality::report(&db, Some(B), true).unwrap();
     assert_eq!((b.missed, b.uncaptured), (0, 0));
     let logged:String=db.query_row("SELECT group_concat(metadata_json) FROM memory_events WHERE event_type IN ('recall_missed','capture_missed')",[],|r|r.get(0)).unwrap();
@@ -195,4 +202,79 @@ fn examples_are_opt_in_scoped_and_never_use_a_question_as_a_path() {
     }
     files::remove(&root, A, &a.id).unwrap();
     assert!(files::list(&root, A).unwrap().is_empty());
+}
+
+#[test]
+fn a_pre_upgrade_confirmation_is_not_counted_twice() {
+    let db = db::open_in_memory().unwrap();
+    let mut gap = Gap {
+        namespace: A.into(),
+        check_id: new_id(),
+        kind: "uncaptured".into(),
+        memory_id: None,
+        updated_at: None,
+    };
+    assert!(checks::report_gap(&db, &gap).unwrap());
+    db.execute(
+        "UPDATE memory_events SET idempotency_key=?1 WHERE actor='recall-check'",
+        [format!("recall-check:{}", gap.check_id)],
+    )
+    .unwrap();
+    assert!(checks::report_gap(&db, &gap).unwrap());
+    let m = store(&db, A, "Frostproof cartons", false);
+    gap.kind = "missed".into();
+    gap.memory_id = Some(m.id);
+    gap.updated_at = Some(m.updated_at);
+    assert!(checks::report_gap(&db, &gap).unwrap());
+    let r = quality::report(&db, Some(A), true).unwrap();
+    assert_eq!((r.missed, r.uncaptured), (1, 1));
+}
+
+#[test]
+fn damaged_examples_cannot_block_valid_private_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("checks");
+    let first = files::save(&root, check("Winter pears", "Comice")).unwrap();
+    for data in [
+        b"{".to_vec(),
+        serde_json::to_vec(&check("", "invalid")).unwrap(),
+        vec![b' '; 8193],
+    ] {
+        let id = new_id();
+        let path = root.join(format!("{id}.json"));
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(files::list(&root, A).unwrap()[0].id, first.id);
+        assert!(files::remove(&root, A, &id).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), data);
+    }
+    let mut other = check("Summer pears", "Williams");
+    other.namespace = B.into();
+    let second = files::save(&root, other).unwrap();
+    assert_eq!(files::list(&root, B).unwrap()[0].id, second.id);
+    assert_eq!(files::list(&root, A).unwrap().len(), 1);
+}
+
+#[test]
+fn concurrent_saves_publish_only_one_example() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("checks");
+    let start = std::sync::Barrier::new(12);
+    let results = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..12)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    files::save(&root, check(" Comice pears? ", "Friday"))
+                        .unwrap()
+                        .id
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+    });
+    assert_eq!(results.len(), 1);
+    assert_eq!(files::list(&root, A).unwrap().len(), 1);
 }
