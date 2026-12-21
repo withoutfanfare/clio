@@ -40,7 +40,7 @@ const PURPOSES: &[&str] = &[
 // qualifier can be harmless, but an explicit disagreement is not.
 #[derive(Clone)]
 struct Disclosure {
-    group: Option<usize>,
+    group: Option<String>,
     fields: HashSet<usize>,
     open_fields: bool,
     // (qualifier, noun): "external auditors" and "external volunteers" differ.
@@ -115,21 +115,45 @@ impl Disclosure {
             });
         // Ignore only the recipient phrase. A staff manifest can also
         // be shared with staff.
-        let group = [
+        let groups = [
             &["passenger", "passengers", "travellers", "travelers"][..],
             &["employees", "staff", "employee"],
             &["attendees", "attendance", "guests", "participants"],
             &["customers", "clients"],
             &["members"],
-        ]
-        .iter()
-        .position(|group| {
-            parts
-                .iter()
-                .enumerate()
-                .any(|(i, word)| !recipient_words.contains(&i) && group.contains(word))
-        })
-        .or_else(|| tokens.contains("manifest").then_some(0));
+        ];
+        let group = groups
+            .iter()
+            .find(|group| {
+                parts
+                    .iter()
+                    .enumerate()
+                    .any(|(i, word)| !recipient_words.contains(&i) && group.contains(word))
+            })
+            .map(|group| group[0]);
+        // Keep an unfamiliar qualifier on both sides of the comparison.
+        // Only a bare manifest implies passengers.
+        let group = group
+            .or_else(|| {
+                let i = parts.iter().position(|&word| word == "manifest")?;
+                match &parts[i + 1..] {
+                    ["of", "the" | "our" | "a" | "an", subject, ..] | ["of", subject, ..] => {
+                        return Some(*subject);
+                    }
+                    _ => {}
+                }
+                match &parts[..i] {
+                    [.., owner, "s"] => Some(*owner),
+                    []
+                    | [
+                        ..,
+                        "|" | "a" | "the" | "our" | "my" | "your" | "this" | "that" | "any"
+                        | "each" | "every" | "on" | "in" | "of" | "from",
+                    ] => Some("passenger"),
+                    [.., qualifier] => Some(*qualifier),
+                }
+            })
+            .map(str::to_owned);
         // An empty set of recognised fields is not a wildcard. Only a
         // question asking what to hide can use a field-specific rule.
         let open_fields = parts.iter().enumerate().any(|(i, word)| {
@@ -164,7 +188,7 @@ impl Disclosure {
     }
 
     fn compatible(&self, rule: &Self) -> bool {
-        rule.group.is_none_or(|group| self.group == Some(group))
+        (rule.group.is_none() || rule.group == self.group)
             && (self.open_fields || !self.fields.is_empty())
             && self.fields.is_subset(&rule.fields)
             && self
@@ -217,7 +241,24 @@ const PLATFORMS: &[&str] = &["ios", "android", "windows", "macos", "linux", "ipa
 
 // A year can be part of a build number or the name of the feature it ships.
 // Only a date phrase such as "in 2025" or "during March 2025" dates the event.
-fn dated_in_past(parts: &[&str], current_year: i32) -> bool {
+fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
+    // Preserve the separators to validate a calendar date before treating
+    // "deployed on 2025-11-15" as history, including earlier this year.
+    if query.contains('-') {
+        let dated: Vec<_> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '-')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let format = time::macros::format_description!("[year]-[month]-[day]");
+        if dated.windows(2).enumerate().any(|(i, pair)| {
+            pair[0] == "on"
+                && (i == 0 || matches!(dated[i - 1], "ran" | "deployed" | "installed" | "shipped"))
+                && time::Date::parse(pair[1], format).is_ok_and(|day| day < today)
+        }) {
+            return true;
+        }
+    }
+    let current_year = today.year();
     let present = parts
         .iter()
         .any(|w| matches!(*w, "is" | "are" | "has" | "have"));
@@ -401,7 +442,7 @@ impl Intent {
                         &tokens,
                         &["ran", "deployed", "installed", "shipped", "before"],
                     )
-                    && dated_in_past(&parts, now.year())));
+                    && dated_in_past(&lower, &parts, now.date())));
         // A fix can qualify the build being requested. A question about
         // the cause of a build error still needs debugging evidence.
         let asking_deployment = (deployment.is_some()
@@ -626,7 +667,7 @@ impl Intent {
             && any(text, RUNTIME)
             && text.iter().all(|word| {
                 self.app_targets.contains(word)
-                    || self.platforms.contains(word)
+                    || PLATFORMS.contains(&word.as_str())
                     || RUNTIME.contains(&word.as_str())
                     || crate::repository::FTS_STOPWORDS.contains(&word.as_str())
                     || matches!(word.as_str(), "app" | "application" | "currently")
@@ -700,6 +741,7 @@ impl Intent {
         // Re-rank the whole candidate window before budgeting. An old direct
         // match must be able to beat recent partial matches on a history query.
         let mut first_match = HashMap::new();
+        let mut first_platform = HashMap::new();
         let mut ambiguous = HashSet::new();
         let mut targets = HashMap::new();
         let mut scores = HashMap::new();
@@ -737,9 +779,16 @@ impl Intent {
                         || !self.app_targets.is_disjoint(&text))
                         && (self.platforms.is_empty() || !self.platforms.is_disjoint(&text));
                     if let Some(key) = fact_key(m) {
-                        let other_platform = PLATFORMS
-                            .iter()
-                            .any(|&p| text.contains(p) && !self.platforms.contains(p));
+                        // Without a platform in the question, a single observed
+                        // platform is consistent. A second one makes the key unsafe.
+                        let other_platform =
+                            PLATFORMS.iter().filter(|&&p| text.contains(p)).any(|&p| {
+                                if self.platforms.is_empty() {
+                                    *first_platform.entry(key).or_insert(p) != p
+                                } else {
+                                    !self.platforms.contains(p)
+                                }
+                            });
                         if other_platform || (!direct && !self.abbreviated_build(&text)) {
                             ambiguous.insert(key.to_owned());
                         } else if current && direct {

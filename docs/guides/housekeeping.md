@@ -227,9 +227,9 @@ Repeated reminders and facts due for verification stay local.
 
 Follow-up and workflow checks can use a completed action followed by a
 time clause, such as “Reconciliation was verified when finance closed
-the ledger”. Instructions such as “When reconciliation is verified,
-notify finance” do not establish completion. The preview leaves the
-decision with the reviewer.
+the ledger”. Neither “When reconciliation is verified, notify finance”
+nor “Check whether reconciliation was verified” establishes completion.
+The preview leaves the decision with the reviewer.
 
 Every regular preview checks for newer evidence locally. A
 `supersession` finding lists the earlier claim first, then the possible

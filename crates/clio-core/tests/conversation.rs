@@ -230,6 +230,30 @@ fn personal_information_rules_must_match_the_group_field_and_recipient() {
             "What should I redact on the staff manifest screenshot before sharing it with staff?",
         ),
         (
+            "Redact passenger names on a manifest screenshot before sharing it with staff.",
+            "What should I redact on a contractor manifest screenshot before sharing it with staff?",
+        ),
+        (
+            "Mask passenger names on the manifest photo before sharing it with staff.",
+            "Should I mask names on the supplier manifest photo before sharing it with staff?",
+        ),
+        (
+            "Mask names on a contractor manifest photo before sharing it with staff.",
+            "Should I mask names on a passenger manifest photo before sharing it with staff?",
+        ),
+        (
+            "Mask names on a contractor manifest photo before sharing it with staff.",
+            "Should I mask names on a supplier manifest photo before sharing it with staff?",
+        ),
+        (
+            "Mask names on a photo of the manifest of the contractors before sharing it with staff.",
+            "Should I mask names on a photo of the manifest of the suppliers before sharing it with staff?",
+        ),
+        (
+            "Mask names on a contractor's manifest photo before sharing it with staff.",
+            "Should I mask names on a supplier's manifest photo before sharing it with staff?",
+        ),
+        (
             staff,
             "Should I redact passport numbers in a staff directory screenshot before sharing it with payroll?",
         ),
@@ -344,6 +368,10 @@ fn a_note_mentioning_the_register_does_not_block_the_rule_retry() {
 #[test]
 fn disclosure_checks_all_fields_and_skips_prepositions_inside_purpose_clauses() {
     for (rule, question) in [
+        (
+            "Mask names on a contractor manifest photo before sharing it with staff.",
+            "What should I redact on the contractor manifest screenshot before sharing it with staff?",
+        ),
         (
             "Mask passenger names on the manifest photo before sharing it with staff.",
             "What should I redact on the manifest screenshot before sharing it with staff members?",

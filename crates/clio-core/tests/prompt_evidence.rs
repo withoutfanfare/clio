@@ -482,6 +482,52 @@ fn a_shorter_deployment_revision_can_omit_an_unambiguous_app_or_platform() {
 }
 
 #[test]
+fn app_only_questions_accept_short_revisions_for_just_one_platform_per_key() {
+    for (earlier, update, unambiguous) in [
+        ("iOS app version 3", "Build 5 deployed", true),
+        ("iOS app version 3", "iOS build 5 deployed", true),
+        ("iOS app version 3", "Android build 5 deployed", false),
+        ("iOS app version 3", "Courier build 5 deployed", false),
+        ("Android app version 3", "Build 5 deployed", false),
+        ("Android and iOS app version 3", "Build 5 deployed", false),
+    ] {
+        let db = db::open_in_memory().unwrap();
+        put(
+            &db,
+            "fact",
+            earlier,
+            "runtime",
+            "2026-12-10T12:00:00Z",
+            "mobile",
+        );
+        let old = put(
+            &db,
+            "fact",
+            "iOS app version 4",
+            "runtime",
+            "2026-12-14T12:00:00Z",
+            "mobile",
+        );
+        let input = serde_json::from_value(json!({
+            "namespace": NS, "kind": "fact", "content": update,
+            "source": "monitor", "source_ref": "build-5",
+            "metadata": {"evidence": "runtime", "observed_at": NOW, "fact_key": "mobile"}
+        }))
+        .unwrap();
+        let new = repository::remember(&db, &input, &Default::default())
+            .unwrap()
+            .id;
+        let items = automatic(&db, "Which Parcel app version is deployed?");
+        assert_eq!(items.len(), 1, "{earlier}, {update}");
+        assert_eq!(
+            items[0].memory_id,
+            if unambiguous { new } else { old },
+            "{earlier}, {update}"
+        );
+    }
+}
+
+#[test]
 fn old_platforms_can_prevent_inheritance_but_cannot_answer_a_current_question() {
     let db = db::open_in_memory().unwrap();
     put(
@@ -565,6 +611,11 @@ fn a_subject_year_does_not_turn_a_current_deployment_into_history() {
         "Which Parcel build for tax rules introduced in 2025 is deployed?",
         "Which Parcel 2025 edition is installed?",
         "Is Parcel build 2025 deployed?",
+        "Which Parcel build is deployed for rules introduced on 2025-11-15?",
+        "Which Parcel build deployed on 2025-02-29?",
+        "Which Parcel build deployed on 2025-13-01?",
+        "Which Parcel build deployed on 2025-11?",
+        "Which Parcel build deployed on 2026-12-16?",
     ] {
         assert!(automatic(&db, query).is_empty(), "{query}");
     }
@@ -575,11 +626,25 @@ fn a_subject_year_does_not_turn_a_current_deployment_into_history() {
         "In 2025, which Parcel build shipped?",
         "Which Parcel build deployed in November 2025?",
         "Which Parcel build deployed on 15 November 2025?",
+        "Which Parcel build deployed on 2025-11-15?",
+        "On 2025-11-15, which Parcel build shipped?",
     ] {
         let items = automatic(&db, query);
         assert!(items.iter().any(|m| m.memory_id == old), "{query}");
         assert!(items[0].reason.contains("historical"), "{query}");
     }
+
+    let db = db::open_in_memory().unwrap();
+    let january = put(
+        &db,
+        "fact",
+        "build 5",
+        "runtime",
+        "2026-01-15T12:00:00Z",
+        "tax",
+    );
+    let items = automatic(&db, "Which Parcel build deployed on 2026-01-15?");
+    assert!(items.iter().any(|m| m.memory_id == january));
 }
 
 #[test]

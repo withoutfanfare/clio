@@ -622,16 +622,18 @@ fn claim_terms(text: &str, words: &str, markers: &[String]) -> HashSet<String> {
     if !matches(words) {
         return HashSet::new();
     }
-    if ![" if ", " unless ", " when ", " once "]
-        .iter()
-        .any(|w| words.contains(w))
-    {
+    let uncertain = |s: &str| {
+        [" if ", " unless ", " whether "]
+            .iter()
+            .any(|w| s.contains(w))
+    };
+    if !uncertain(words) && !words.contains(" when ") && !words.contains(" once ") {
         return terms(text);
     }
     let mut result = HashSet::new();
     for sentence in text.split(['.', ';', '!', '\n']) {
         let words = signal_words(sentence);
-        if words.contains(" if ") || words.contains(" unless ") {
+        if uncertain(&words) {
             continue;
         }
         let end = [" when ", " once "]

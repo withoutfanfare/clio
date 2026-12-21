@@ -303,7 +303,15 @@ fn time_clauses_preserve_completed_checks_and_replacements_but_not_instructions(
         "Copper invoice reconciliation was verified. If needed, contact finance.",
         "follow_up"
     ));
+    assert!(evidence(
+        "Check whether receipts arrived. Copper invoice reconciliation was verified when finance closed the ledger.",
+        "follow_up"
+    ));
     for text in [
+        "Check whether copper invoice reconciliation was verified when finance closed the ledger.",
+        "Confirm whether copper invoice reconciliation was verified.",
+        "Find out whether copper invoice reconciliation was verified once finance signed off.",
+        "Another release was verified. Ask whether copper invoice reconciliation was verified.",
         "When copper invoice reconciliation is verified, notify finance.",
         "Copper invoice reconciliation is verified only if finance agrees.",
         "Mark copper invoice reconciliation verified once finance agrees.",
@@ -317,6 +325,10 @@ fn time_clauses_preserve_completed_checks_and_replacements_but_not_instructions(
     }
     assert!(!evidence(
         "If the copper package signing script is retired, use the replacement.",
+        "workflow"
+    ));
+    assert!(!evidence(
+        "Check whether the copper package signing script was retired once the replacement shipped.",
         "workflow"
     ));
 }
