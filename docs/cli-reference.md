@@ -523,10 +523,21 @@ also excludes runtime claims at least 72 hours old. Invalid or future
 observation times cannot support a current answer. These filters leave the
 stored record unchanged.
 
+The 72-hour limit still applies to “Which build is deployed for the 2025
+tax rules?” To ask about an older release, date the deployment itself,
+for example “Which build ran in 2025?”
+
+When matching privacy guidance for an image of a list, Clio distinguishes
+the people listed from the recipient. Sharing a passenger manifest with
+staff can surface the passenger rule. An explicit staff manifest needs
+guidance that applies to staff.
+
 Give each observation its own `source_ref` to keep separate records.
 Reuse a `fact_key` in `metadata` for one fact in one environment.
 Current-state queries can find a newer observation by key even when its
-wording has changed.
+wording has changed. A short build update can omit the app or platform
+if earlier eligible evidence identifies it unambiguously. Use separate
+keys for different products and platforms.
 
 ```json
 {

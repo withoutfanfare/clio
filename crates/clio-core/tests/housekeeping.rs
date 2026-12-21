@@ -256,6 +256,70 @@ fn follow_ups_respect_due_dates_reminders_and_status_and_use_only_local_evidence
 }
 
 #[test]
+fn time_clauses_preserve_completed_checks_and_replacements_but_not_instructions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("snapshot.db");
+    let db = db::open(&path).unwrap();
+    record(
+        &db,
+        "task",
+        "project:demo",
+        "Verify copper invoice reconciliation",
+    );
+    record(
+        &db,
+        "guide",
+        "project:demo",
+        "Run copper package signing script",
+    );
+    db.execute_batch(
+        "UPDATE memories SET kind='task' WHERE id='task';
+         INSERT INTO attention_items(id,memory_id,namespace,created_at,updated_at)
+         SELECT 'open',id,namespace,created_at,updated_at FROM memories WHERE id='task';",
+    )
+    .unwrap();
+    record(&db, "later", "project:demo", "Placeholder");
+    let evidence = |text: &str, category: &str| {
+        db.execute(
+            "UPDATE memories SET content=?1, updated_at='2021-01-01T00:00:00Z' WHERE id='later'",
+            [text],
+        )
+        .unwrap();
+        preview(&path, Cadence::Monthly, None)
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.category == category && f.records.get(1).is_some_and(|r| r.id == "later"))
+    };
+    assert!(evidence(
+        "Copper invoice reconciliation was verified when finance closed the November ledger.",
+        "follow_up"
+    ));
+    assert!(evidence(
+        "Copper package signing script was retired once the release shipped.",
+        "workflow"
+    ));
+    assert!(evidence(
+        "Copper invoice reconciliation was verified. If needed, contact finance.",
+        "follow_up"
+    ));
+    for text in [
+        "When copper invoice reconciliation is verified, notify finance.",
+        "Copper invoice reconciliation is verified only if finance agrees.",
+        "Mark copper invoice reconciliation verified once finance agrees.",
+        "Copper invoice reconciliation to be verified when finance agrees.",
+        "Copper invoice reconciliation was verified unless the export failed.",
+        "A separate release shipped. If copper invoice reconciliation is verified, notify finance.",
+    ] {
+        assert!(!evidence(text, "follow_up"), "{text}");
+    }
+    assert!(!evidence(
+        "If the copper package signing script is retired, use the replacement.",
+        "workflow"
+    ));
+}
+
+#[test]
 fn workflow_review_needs_a_newer_instruction_in_the_same_project() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("snapshot.db");

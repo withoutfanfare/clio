@@ -440,6 +440,119 @@ fn deployment_questions_keep_their_tense_despite_incidental_failures_or_follow_u
 }
 
 #[test]
+fn a_shorter_deployment_revision_can_omit_an_unambiguous_app_or_platform() {
+    let question = "Which Parcel iOS app version is deployed?";
+    for (claim, same_target) in [
+        ("Parcel build 5 deployed", true),
+        ("Parcel deployed cb8eb7c", true),
+        ("iOS app version 5 deployed", true),
+        ("Build 5 deployed", true),
+        ("Parcel Android app version 5 deployed", false),
+        ("Courier iOS app version 5 deployed", false),
+        ("Courier build 5 deployed", false),
+    ] {
+        let db = db::open_in_memory().unwrap();
+        let old = put(
+            &db,
+            "fact",
+            "iOS app version 4",
+            "runtime",
+            "2026-12-14T12:00:00Z",
+            "mobile",
+        );
+        let input = serde_json::from_value(json!({
+            "namespace": NS, "kind": "fact", "content": claim,
+            "source": "monitor", "source_ref": "new",
+            "metadata": {"evidence": "runtime", "observed_at": NOW, "fact_key": "mobile"}
+        }))
+        .unwrap();
+        let new = repository::remember(&db, &input, &Default::default())
+            .unwrap()
+            .id;
+        let items = automatic(&db, question);
+        assert_eq!(items.len(), 1, "{claim}");
+        assert_eq!(
+            items[0].memory_id,
+            if same_target { new } else { old },
+            "{claim}"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_or_unrelated_keys_cannot_supply_a_missing_platform() {
+    let db = db::open_in_memory().unwrap();
+    let ios = put(
+        &db,
+        "fact",
+        "iOS app version 4",
+        "runtime",
+        "2026-12-14T12:00:00Z",
+        "mobile",
+    );
+    put(
+        &db,
+        "fact",
+        "Android app version 3",
+        "runtime",
+        "2026-12-14T13:00:00Z",
+        "mobile",
+    );
+    put(&db, "fact", "build 5", "runtime", NOW, "mobile");
+    put(&db, "fact", "build 6", "runtime", NOW, "other");
+    let items = automatic(&db, "Which Parcel iOS app version is deployed?");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].memory_id, ios);
+
+    let db = db::open_in_memory().unwrap();
+    let both = put(
+        &db,
+        "fact",
+        "iOS and Android app version 4",
+        "runtime",
+        "2026-12-14T12:00:00Z",
+        "mobile",
+    );
+    put(&db, "fact", "build 5", "runtime", NOW, "mobile");
+    let items = automatic(&db, "Which Parcel iOS app version is deployed?");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].memory_id, both);
+}
+
+#[test]
+fn a_subject_year_does_not_turn_a_current_deployment_into_history() {
+    let db = db::open_in_memory().unwrap();
+    let old = put(
+        &db,
+        "fact",
+        "build 4 for the 2025 tax rules",
+        "runtime",
+        "2025-11-15T12:00:00Z",
+        "tax",
+    );
+    for query in [
+        "Which Parcel build is deployed for the 2025 tax rules?",
+        "Which Parcel build is deployed for the tax rules introduced in 2025?",
+        "Which Parcel build has been deployed for rules introduced in 2025?",
+        "Which Parcel build for tax rules introduced in 2025 is deployed?",
+        "Which Parcel 2025 edition is installed?",
+        "Is Parcel build 2025 deployed?",
+    ] {
+        assert!(automatic(&db, query).is_empty(), "{query}");
+    }
+    for query in [
+        "Which Parcel build deployed in 2025?",
+        "In 2025, which Parcel build shipped?",
+        "Which Parcel build deployed in November 2025?",
+        "Which Parcel build deployed on 15 November 2025?",
+    ] {
+        let items = automatic(&db, query);
+        assert!(items.iter().any(|m| m.memory_id == old), "{query}");
+        assert!(items[0].reason.contains("historical"), "{query}");
+    }
+}
+
+#[test]
 fn coordinated_platforms_keep_evidence_for_each_requested_app() {
     let db = db::open_in_memory().unwrap();
     let ios = put(&db, "fact", "iOS app version 4", "runtime", NOW, "ios");

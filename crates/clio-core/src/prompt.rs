@@ -1,7 +1,8 @@
 //! Selection for prompts and current-state briefs. Explicit recall remains available
 //! for investigating older evidence and competing claims.
+use crate::continuity::fact_key;
 use crate::models::Memory;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 fn words(text: &str) -> HashSet<String> {
@@ -58,7 +59,6 @@ impl Disclosure {
         {
             return None;
         }
-        let class = |groups: &[&[&str]]| groups.iter().position(|group| any(tokens, group));
         let lower = text
             .to_lowercase()
             .replace([',', ';', '.', '!', '?', '\n'], " | ");
@@ -74,6 +74,7 @@ impl Disclosure {
             }
             .to_owned()
         };
+        let mut recipient_words = 0..0;
         let recipient = parts
             .iter()
             .position(|word| SHARING.contains(word))
@@ -85,11 +86,13 @@ impl Disclosure {
                     if !matches!(word, "with" | "to" | "for") {
                         continue;
                     }
-                    let mut rest = parts[i..]
-                        .iter()
-                        .copied()
-                        .filter(|w| !matches!(*w, "a" | "an" | "the" | "our" | "my" | "your"));
-                    let Some(first) = rest.next() else { break };
+                    let mut rest =
+                        parts.iter().copied().enumerate().skip(i).filter(|(_, w)| {
+                            !matches!(*w, "a" | "an" | "the" | "our" | "my" | "your")
+                        });
+                    let Some((index, first)) = rest.next() else {
+                        break;
+                    };
                     // Ignore the entire purpose clause, including prepositions
                     // such as "with" in "to comply with privacy rules".
                     if PURPOSES.contains(&first) {
@@ -98,22 +101,34 @@ impl Disclosure {
                         }
                         continue;
                     }
-                    return Some(if QUALIFIERS.contains(&first) {
-                        let next = rest.next()?;
-                        (Some(first.to_owned()), noun(next))
+                    let (qualifier, (index, person)) = if QUALIFIERS.contains(&first) {
+                        (Some(first.to_owned()), rest.next()?)
                     } else {
-                        (None, noun(first))
-                    });
+                        (None, (index, first))
+                    };
+                    // "Staff members" describes one recipient group.
+                    let end = index + 1;
+                    recipient_words = index..end + usize::from(parts.get(end) == Some(&"members"));
+                    return Some((qualifier, noun(person)));
                 }
                 None
             });
-        let group = class(&[
-            &["passenger", "passengers", "travellers", "travelers"],
+        // Ignore only the recipient phrase. A staff manifest can also
+        // be shared with staff.
+        let group = [
+            &["passenger", "passengers", "travellers", "travelers"][..],
             &["employees", "staff", "employee"],
             &["attendees", "attendance", "guests", "participants"],
             &["customers", "clients"],
             &["members"],
-        ])
+        ]
+        .iter()
+        .position(|group| {
+            parts
+                .iter()
+                .enumerate()
+                .any(|(i, word)| !recipient_words.contains(&i) && group.contains(word))
+        })
         .or_else(|| tokens.contains("manifest").then_some(0));
         // An empty set of recognised fields is not a wildcard. Only a
         // question asking what to hide can use a field-specific rule.
@@ -195,6 +210,48 @@ const RUNTIME: &[&str] = &[
 ];
 
 const DEBUGGING: &[&str] = &["debug", "failing", "error", "crash", "fix", "exception"];
+const PLATFORMS: &[&str] = &["ios", "android", "windows", "macos", "linux", "ipados"];
+
+// A year can be part of a build number or the name of the feature it ships.
+// Only a date phrase such as "in 2025" or "during March 2025" dates the event.
+fn dated_in_past(parts: &[&str], current_year: i32) -> bool {
+    let present = parts
+        .iter()
+        .any(|w| matches!(*w, "is" | "are" | "has" | "have"));
+    parts.iter().enumerate().any(|(i, word)| {
+        if word.len() != 4
+            || !word
+                .parse::<i32>()
+                .is_ok_and(|y| (1900..current_year).contains(&y))
+        {
+            return false;
+        }
+        let before = match &parts[..i] {
+            [
+                before @ ..,
+                "january" | "february" | "march" | "april" | "may" | "june" | "july" | "august"
+                | "september" | "october" | "november" | "december",
+            ] => before,
+            before => before,
+        };
+        let context = match before {
+            [rest @ .., "in" | "during" | "by" | "before" | "throughout"]
+            | [rest @ .., "as", "of"] => rest,
+            [rest @ .., "on", day] if day.parse::<u8>().is_ok_and(|n| (1..=31).contains(&n)) => {
+                rest
+            }
+            _ => return false,
+        };
+        // In a present-tense question, "rules introduced in 2025" dates
+        // the rules. Accept a leading date or one attached to the verb.
+        !present
+            || context.is_empty()
+            || matches!(
+                context.last(),
+                Some(&("ran" | "deployed" | "installed" | "shipped"))
+            )
+    })
+}
 
 #[derive(Clone, Copy)]
 enum Task {
@@ -333,13 +390,13 @@ impl Intent {
                 ],
             ) || past
                 || (comparison && years >= 2)
-                || (any(&tokens, &["ran", "deployed", "installed", "shipped"])
-                    && tokens.iter().any(|s| {
-                        s.len() == 4
-                            && s.parse::<i32>()
-                                .is_ok_and(|year| (1900..now.year()).contains(&year))
-                    }))
-                || (years > 0 && any(&tokens, &["back", "did", "between", "before"])));
+                || (years > 0 && any(&tokens, &["back", "did", "between"]))
+                || (years > 0
+                    && any(
+                        &tokens,
+                        &["ran", "deployed", "installed", "shipped", "before"],
+                    )
+                    && dated_in_past(&parts, now.year())));
         // A fix can qualify the build being requested. A question about
         // the cause of a build error still needs debugging evidence.
         let asking_deployment = (deployment.is_some()
@@ -424,7 +481,7 @@ impl Intent {
         let mut app_targets = HashSet::new();
         let mut platforms = HashSet::new();
         if runtime && any(&terms, &["app", "application"]) {
-            for platform in ["ios", "android", "windows", "macos", "linux", "ipados"] {
+            for &platform in PLATFORMS {
                 if terms.contains(platform) {
                     platforms.insert(platform.to_owned());
                 }
@@ -556,6 +613,23 @@ impl Intent {
             })
     }
 
+    // Only a bare build observation can omit qualifiers. An unexplained
+    // name could be another product, even when the fact key was reused.
+    fn abbreviated_build(&self, text: &HashSet<String>) -> bool {
+        self.app_targets.len() <= 1
+            && self.platforms.len() <= 1
+            && any(text, RUNTIME)
+            && text.iter().all(|word| {
+                self.app_targets.contains(word)
+                    || self.platforms.contains(word)
+                    || RUNTIME.contains(&word.as_str())
+                    || crate::repository::FTS_STOPWORDS.contains(&word.as_str())
+                    || matches!(word.as_str(), "app" | "application" | "currently")
+                    || commit_id(word)
+                    || word.trim_start_matches('v').parse::<u64>().is_ok()
+            })
+    }
+
     pub(crate) fn prioritise(&self, found: &mut Vec<(Memory, &str)>, named: &HashSet<String>) {
         if self.current {
             found.retain(|(m, _)| {
@@ -618,8 +692,11 @@ impl Intent {
             .collect();
         // Re-rank the whole candidate window before budgeting. An old direct
         // match must be able to beat recent partial matches on a history query.
-        let mut targets = std::collections::HashMap::new();
-        let mut scores = std::collections::HashMap::new();
+        let qualified = !self.app_targets.is_empty() || !self.platforms.is_empty();
+        let mut first_match = HashMap::new();
+        let mut ambiguous = HashSet::new();
+        let mut targets = HashMap::new();
+        let mut scores = HashMap::new();
         let mut supported = HashSet::new();
         for (m, _) in found.iter() {
             let mut text = words(&m.content);
@@ -646,13 +723,25 @@ impl Intent {
                 text.extend(words(tag));
             }
             if self.runtime {
-                let hits = if self.app_targets.is_empty() && self.platforms.is_empty() {
+                let hits = if !qualified {
                     subject.intersection(&text).count()
                 } else {
-                    usize::from(
-                        (self.app_targets.is_empty() || !self.app_targets.is_disjoint(&text))
-                            && (self.platforms.is_empty() || !self.platforms.is_disjoint(&text)),
-                    )
+                    let direct = (self.app_targets.is_empty()
+                        || !self.app_targets.is_disjoint(&text))
+                        && (self.platforms.is_empty() || !self.platforms.is_disjoint(&text));
+                    if let Some(key) = fact_key(m) {
+                        let other_platform = PLATFORMS
+                            .iter()
+                            .any(|&p| text.contains(p) && !self.platforms.contains(p));
+                        if direct && !other_platform {
+                            let at = observed_at(m);
+                            let first = first_match.entry(key.to_owned()).or_insert(at);
+                            *first = (*first).min(at);
+                        } else if !self.abbreviated_build(&text) {
+                            ambiguous.insert(key.to_owned());
+                        }
+                    }
+                    usize::from(direct)
                 };
                 targets.insert(m.id.clone(), hits);
             }
@@ -697,23 +786,25 @@ impl Intent {
             }
             scores.insert(m.id.clone(), hits);
         }
-        // A shared fact key cannot lend a different app its product or platform.
-        if !self.app_targets.is_empty() || !self.platforms.is_empty() {
-            found.retain(|(m, _)| targets[&m.id] > 0);
+        // Keep a short successor for normal authority and date reconciliation
+        // only when the earlier observations identify a single target.
+        if qualified {
+            found.retain(|(m, _)| {
+                targets[&m.id] > 0
+                    || fact_key(m).is_some_and(|key| {
+                        !ambiguous.contains(key)
+                            && first_match.get(key).is_some_and(|at| observed_at(m) > *at)
+                    })
+            });
         }
         if self.current {
             // A revision can omit the subject named in earlier evidence.
             // Transfer only the matching score within a declared fact, never
             // the old content or its authority.
             found.sort_by_cached_key(|(m, _)| std::cmp::Reverse((authority(m).0, observed_at(m))));
-            let mut winners = std::collections::HashMap::new();
+            let mut winners = HashMap::new();
             found.retain(|(m, _)| {
-                let Some(key) = m
-                    .metadata
-                    .get("fact_key")
-                    .and_then(|k| k.as_str())
-                    .filter(|k| !k.trim().is_empty())
-                else {
+                let Some(key) = fact_key(m) else {
                     return true;
                 };
                 let winner = winners
@@ -891,6 +982,12 @@ pub(crate) fn authority(m: &Memory) -> (u8, &'static str) {
     (0, "unverified")
 }
 
+fn commit_id(token: &str) -> bool {
+    (7..=40).contains(&token.len())
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+        && token.bytes().any(|b| b.is_ascii_digit())
+}
+
 fn revision(m: &Memory) -> bool {
     m.summary
         .as_deref()
@@ -898,9 +995,7 @@ fn revision(m: &Memory) -> bool {
         .split_whitespace()
         .any(|s| {
             let token = s.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            ((7..=40).contains(&token.len())
-                && token.bytes().all(|b| b.is_ascii_hexdigit())
-                && token.bytes().any(|b| b.is_ascii_digit()))
+            commit_id(token)
                 || (token.contains('.')
                     && token
                         .trim_start_matches('v')

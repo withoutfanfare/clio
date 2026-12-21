@@ -73,7 +73,7 @@ fn safe(m: &Memory) -> bool {
         .any(sensitive)
 }
 
-fn fact_key(m: &Memory) -> Option<&str> {
+pub(crate) fn fact_key(m: &Memory) -> Option<&str> {
     m.metadata
         .get("fact_key")?
         .as_str()

@@ -605,8 +605,69 @@ fn corroboration<'a>(record: &Record, candidates: &Signals<'a>, since: &str) -> 
         .map(|(i, _)| candidates.records[i])
 }
 
+fn signal_words(text: &str) -> String {
+    format!(
+        " {} ",
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+// A time clause may follow a completed action. Only index the claim itself,
+// so a conditional instruction cannot borrow a marker from another sentence.
+fn claim_terms(text: &str, words: &str, markers: &[String]) -> HashSet<String> {
+    let matches = |claim: &str| markers.iter().any(|m| claim.contains(m));
+    if !matches(words) {
+        return HashSet::new();
+    }
+    if ![" if ", " unless ", " when ", " once "]
+        .iter()
+        .any(|w| words.contains(w))
+    {
+        return terms(text);
+    }
+    let mut result = HashSet::new();
+    for sentence in text.split(['.', ';', '!', '\n']) {
+        let words = signal_words(sentence);
+        if words.contains(" if ") || words.contains(" unless ") {
+            continue;
+        }
+        let end = [" when ", " once "]
+            .iter()
+            .filter_map(|w| words.find(w))
+            .min();
+        let claim = end.map_or(words.as_str(), |i| &words[..=i]);
+        if !matches(claim) {
+            continue;
+        }
+        if end.is_some() {
+            if [
+                " mark ",
+                " treat ",
+                " consider ",
+                " is ",
+                " are ",
+                " only ",
+                " be ",
+            ]
+            .iter()
+            .any(|w| claim.contains(w))
+            {
+                continue;
+            }
+            result.extend(terms(claim));
+        } else {
+            result.extend(terms(sentence));
+        }
+    }
+    result
+}
+
 fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
     let mut index = Signals::default();
+    let markers: Vec<_> = markers.iter().map(|m| format!(" {} ", m.trim())).collect();
     for &r in group {
         if r.open || r.questioned || r.kind == "task" {
             continue;
@@ -616,13 +677,7 @@ fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
         if text.contains(['?', '？']) {
             continue;
         }
-        let words = format!(
-            " {} ",
-            text.split(|c: char| !c.is_alphanumeric())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        let words = signal_words(&text);
         if [
             " not ",
             " never ",
@@ -637,10 +692,6 @@ fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
             " weren t ",
             " isn t ",
             " wasn t ",
-            " if ",
-            " when ",
-            " once ",
-            " unless ",
             " still needs ",
             " should be ",
             " will be ",
@@ -651,11 +702,9 @@ fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
         {
             continue;
         }
-        if markers
-            .iter()
-            .any(|m| words.contains(&format!(" {} ", m.trim())))
-        {
-            for term in terms(&text) {
+        let evidence = claim_terms(&text, &words, &markers);
+        if !evidence.is_empty() {
+            for term in evidence {
                 index
                     .by_term
                     .entry(term)

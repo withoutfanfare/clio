@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("report", Path(__file__).with_name("working-memory-report.py"))
 report = importlib.util.module_from_spec(spec)
@@ -64,6 +65,22 @@ class WorkingMemoryReportTest(unittest.TestCase):
                 stream.truncate(report.MAX_WORKING_SET + 1)
             with self.assertRaisesRegex(ValueError, "regular"):
                 report.publish(source, target)
+            self.assertFalse(target.exists())
+
+    def test_small_preview_reads_only_its_size_and_checks_for_growth(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "preview.json"
+            target = source.with_suffix(".html")
+            source.write_text(json.dumps(self.data))
+            original = source.stat()
+            with source.open("rb") as stream, patch.object(stream, "read", wraps=stream.read) as read:
+                self.assertEqual(report.read_preview(stream), self.data)
+                read.assert_called_once_with(original.st_size + 1)
+            with source.open("ab") as stream:
+                stream.write(b" ")
+            with patch.object(os, "fstat", return_value=original):
+                with self.assertRaises(ValueError):
+                    report.publish(source, target)
             self.assertFalse(target.exists())
 
     def test_output_is_private_and_does_not_overwrite_files_or_follow_a_link(self):

@@ -313,16 +313,21 @@ Protected records sit outside this limit. Long-term memories stay searchable and
 <script>{SCRIPT}</script></body></html>"""
 
 
+def read_preview(stream):
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_WORKING_SET:
+        raise ValueError("Expected a bounded regular preview file")
+    # One extra byte detects growth without reserving the entire input limit.
+    data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        raise ValueError("Preview size changed while reading")
+    return json.loads(data)
+
+
 def publish(source, destination):
     fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_WORKING_SET:
-            raise ValueError("Expected a bounded regular preview file")
-        data = stream.read(MAX_WORKING_SET + 1)
-        if len(data) > MAX_WORKING_SET:
-            raise ValueError("Oversized preview")
-    html = page(json.loads(data))
+        html = page(read_preview(stream))
     # Link only the finished private file, without overwriting any earlier review.
     with tempfile.NamedTemporaryFile(dir=destination.parent) as output:
         output.write(html.encode())

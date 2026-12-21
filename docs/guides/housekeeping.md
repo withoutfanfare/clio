@@ -137,7 +137,9 @@ JSON private. This preview never calls a model, updates `latest.json` or
 advances the regular housekeeping schedule.
 
 For an existing, verified snapshot, set `snapshot` to its absolute path.
-Choose a new destination for each report.
+Choose a new destination for each report. Wait for the JSON export to finish.
+The renderer accepts regular files up to 512 MiB. It sizes the read buffer
+to the file and stops if it detects a change in size.
 
 ```bash
 umask 077
@@ -222,6 +224,12 @@ always runs locally.
 | Facts to verify | From the monthly scan onwards, up to five eligible project facts per project last updated at least 90 days ago. Importance comes first, then age. Check the source before changing anything. |
 
 Repeated reminders and facts due for verification stay local.
+
+Follow-up and workflow checks can use a completed action followed by a
+time clause, such as “Reconciliation was verified when finance closed
+the ledger”. Instructions such as “When reconciliation is verified,
+notify finance” do not establish completion. The preview leaves the
+decision with the reviewer.
 
 Every regular preview checks for newer evidence locally. A
 `supersession` finding lists the earlier claim first, then the possible
