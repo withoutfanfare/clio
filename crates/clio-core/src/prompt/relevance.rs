@@ -133,7 +133,9 @@ pub(super) fn reading_owners(parts: &[&str]) -> Vec<Vec<String>> {
     let parts = without_period(parts);
     let subjects = match parts {
         ["how", "many" | "much" | "often" | "long", rest @ ..] => {
-            if let Some(i) = rest
+            if let Some(i) = rest.iter().rposition(|w| *w == "on") {
+                &rest[i + 1..]
+            } else if let Some(i) = rest
                 .iter()
                 .position(|w| matches!(*w, "does" | "do" | "did"))
             {
@@ -144,7 +146,7 @@ pub(super) fn reading_owners(parts: &[&str]) -> Vec<Vec<String>> {
                     return vec![];
                 };
                 &tail[..end]
-            } else if let Some(i) = rest.iter().rposition(|w| matches!(*w, "on" | "for")) {
+            } else if let Some(i) = rest.iter().rposition(|w| *w == "for") {
                 &rest[i + 1..]
             } else {
                 return vec![];
@@ -162,10 +164,14 @@ pub(super) fn reading_owners(parts: &[&str]) -> Vec<Vec<String>> {
         _ => return vec![],
     };
     if subjects.len() > 14
+        || (subjects.contains(&"both") && !subjects.contains(&"and"))
+        || subjects
+            .windows(2)
+            .any(|w| matches!(w, ["and", "do" | "does" | "did" | "are" | "is" | "can"]))
         || subjects.iter().any(|w| {
             matches!(
                 *w,
-                "both" | "all" | "each" | "when" | "where" | "why" | "how" | "before" | "after"
+                "all" | "each" | "when" | "where" | "why" | "how" | "before" | "after"
             )
         })
     {
@@ -241,7 +247,6 @@ impl Intent {
     /// for it. Independent matches survive a comparison.
     pub(crate) fn scope_readings(&self, found: &mut Vec<(Memory, &str)>, named: &HashSet<String>) {
         let mut matches = HashMap::new();
-        let mut named_owners = HashMap::new();
         let mut excluded = HashSet::new();
         for (m, _) in found.iter() {
             let Some(key) = super::fact_key(m) else {
@@ -258,10 +263,22 @@ impl Intent {
             let Some((owner, property)) = key.rsplit_once('.') else {
                 continue;
             };
-            if !self.reading_owners.is_empty() {
+            let mut covered = words(owner);
+            let owner_terms = covered.len();
+            covered.retain(|w| self.terms.contains(w));
+            let setting = words(property);
+            let mut targets = Vec::new();
+            if self.reading_owners.is_empty() {
+                // Prefer an exact device over a longer model name only when
+                // the question actually names it. Keep general lists intact.
+                let extra = if self.reading_target.is_empty() || covered.is_empty() {
+                    0
+                } else {
+                    owner_terms - covered.len()
+                };
+                targets.push((0, extra));
+            } else {
                 let device: HashSet<_> = owner.split(['.', '-', '_']).collect();
-                let setting = words(property);
-                let mut closest = HashSet::new();
                 for (i, requested) in self.reading_owners.iter().enumerate() {
                     let name: HashSet<_> = requested
                         .iter()
@@ -271,21 +288,18 @@ impl Intent {
                         })
                         .collect();
                     if !name.is_empty() && name.is_subset(&device) {
-                        closest.insert((i, device.len() - name.len()));
+                        targets.push((i, device.len() - name.len()));
                     }
                 }
-                if closest.is_empty() {
+                if targets.is_empty() {
                     excluded.insert(key.to_owned());
                     continue;
                 }
-                named_owners.insert(key, closest);
             }
-            let mut covered = words(owner);
-            covered.retain(|w| self.terms.contains(w));
             // Plural settings often apply to several devices. A plural
             // device family should not favour one model over another.
             covered.extend(
-                words(property)
+                setting
                     .into_iter()
                     .filter(|w| self.terms.contains(w) || self.terms.contains(&format!("{w}s"))),
             );
@@ -307,23 +321,22 @@ impl Intent {
                     excluded.insert(key.to_owned());
                 }
             }
-            matches.insert(key, covered);
+            matches.insert(key, (covered, targets));
         }
-        for (key, matched) in &matches {
-            // The same device can have a capture limit and a backup limit.
-            // Prefer a strict superset of the requested words, never just
-            // the key with the largest number of matches.
-            if matches.iter().any(|(other_key, other)| {
-                other.len() >= 2
-                    && matched.len() < other.len()
-                    && matched.is_subset(other)
-                    && named_owners.get(key).is_none_or(|targets| {
-                        targets.iter().all(|(i, distance)| {
-                            named_owners[other_key]
-                                .iter()
-                                .any(|(j, other_distance)| i == j && other_distance <= distance)
+        for (key, (matched, targets)) in &matches {
+            // A model can match more than one requested name. Keep it if
+            // it is the best match for any one of them. A closer name must
+            // still cover the same setting (capture limit vs backup limit).
+            if targets.iter().all(|(i, extra)| {
+                matches.values().any(|(other, alternatives)| {
+                    other.len() >= 2
+                        && matched.is_subset(other)
+                        && alternatives.iter().any(|(j, remaining)| {
+                            i == j
+                                && (remaining < extra
+                                    || (remaining == extra && other.len() > matched.len()))
                         })
-                    })
+                })
             }) {
                 excluded.insert((*key).to_owned());
             }

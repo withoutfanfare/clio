@@ -588,8 +588,10 @@ For readings with an exact `value`, put the device or place before the
 setting in the key. For example, `mac-mini.capture-limit` and
 `mac-mini.backup-limit` describe two settings on one device. A prompt
 asking about the mini’s capture limit can exclude the backup limit and
-the same setting on another machine. Asking about both devices can
-return both readings. The desktop [Changing facts](guides/housekeeping.md#changing-facts)
+the same setting on another machine. If both a MacBook and a MacBook Pro
+have readings, naming the MacBook alone favours the exact match. Asking
+for both models can return both readings. The desktop
+[Changing facts](guides/housekeeping.md#changing-facts)
 panel can record these observations directly.
 
 ```json

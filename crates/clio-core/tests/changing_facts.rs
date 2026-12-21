@@ -714,8 +714,8 @@ fn explicit_device_questions_match_each_named_owner_independently() {
     let mini = save("mac-mini.capture-limit", "30 attempts per day");
     assert!(auto(&db, "What is the capture limit on the Studio per day?").is_empty());
     assert_eq!(
-        auto(&db, "What is the capture limit on the mini per day?"),
-        [mini]
+        auto(&db, "What is the capture limit on the mini per day?").as_slice(),
+        std::slice::from_ref(&mini)
     );
     let pro = save("macbook-pro.capture-limit", "110 attempts per day");
     assert!(
@@ -736,10 +736,39 @@ fn explicit_device_questions_match_each_named_owner_independently() {
     for q in [
         "Compare the capture limits on the MacBook and MacBook Pro",
         "Compare the MacBook and MacBook Pro capture limits",
+        "What are the capture limits on both the MacBook and MacBook Pro?",
+        "Compare the capture limits on the MacBook Pro and MacBook",
     ] {
         let got = auto(&db, q);
         assert_eq!(got.len(), 2, "{q}: {got:?}");
         assert!(got.contains(&pro) && got.contains(&base), "{q}");
+    }
+    let pair = auto(
+        &db,
+        "Compare the capture limits on the MacBook and Mac mini",
+    );
+    assert_eq!(pair.len(), 2);
+    assert!(pair.contains(&base) && pair.contains(&mini));
+    assert_eq!(
+        auto(
+            &db,
+            "What are the current capture limits and do they differ?"
+        )
+        .len(),
+        3
+    );
+    assert!(
+        auto(
+            &db,
+            "How many capture attempts per day do we allow on the MacBook Air?"
+        )
+        .is_empty()
+    );
+    for q in [
+        "How many capture attempts per day does the MacBook allow?",
+        "What is the capture limit on the MacBook?",
+    ] {
+        assert_eq!(auto(&db, q).as_slice(), std::slice::from_ref(&base), "{q}");
     }
     assert_eq!(auto(&db, "What is the MacBook Pro capture limit?"), [pro]);
 }
