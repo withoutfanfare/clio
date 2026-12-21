@@ -745,7 +745,36 @@ drains the queue on each Mac.
 | `CLIO_BIN` | Absolute path to the executable `scripts/clio_subscription.py` in a stable checkout. |
 | `CLIO_CAPTURE_PROVIDER` | `claude` or `codex`, matching the sign-in check. |
 | `CLIO_REAL_BIN` | Optional absolute path to Clio. Defaults to `~/.cargo/bin/clio`. |
-| `CLIO_CAPTURE_DAILY_LIMIT` | Optional limit of 0–12 model attempts per UTC day, shared across providers for this Mac account. Defaults to 12. |
+| `CLIO_CAPTURE_DAILY_LIMIT` | Optional limit of 0–120 model attempts per UTC day for this invocation. The lower of this and the Mac account's limit applies. |
+
+Set one limit for all capture hooks on a Mac in
+`~/Library/Application Support/clio/subscription/daily-limit`. The file
+contains a single whole number from 0 to 120. With neither a file nor an
+environment setting, the default is 12. Invalid values pause capture.
+Remove any old `CLIO_CAPTURE_DAILY_LIMIT=12` assignments from hook commands
+when moving to a higher shared limit.
+
+For example, after checking the sign-in, set the Mac's limit and confirm
+the effective allowance without making a model call.
+
+```bash
+(
+  set -e
+  umask 077
+  state="$HOME/Library/Application Support/clio/subscription"
+  tmp=$(mktemp "$state/.daily-limit.XXXXXX")
+  printf '%s\n' 30 > "$tmp"
+  mv "$tmp" "$state/daily-limit"
+  CLIO_CAPTURE_PROVIDER=codex "$HOME/bin/clio-subscription" --check-subscription
+)
+```
+
+Claude and Codex share the same counter on each Mac account. Changing the
+limit preserves attempts already used today. The counter resets at midnight
+UTC. With the updated queue, reaching the limit keeps the next job pending
+with its retries intact, even if the preceding job used the last slot. A
+session hook can try again after an hour or at midnight UTC, whichever comes
+first. A completed checkpoint can be replayed without a new model call.
 
 The provider receives the prepared prompt, including redacted session
 evidence and any prior titles. The adapter accepts digests up to 128 KiB

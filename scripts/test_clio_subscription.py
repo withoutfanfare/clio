@@ -1,6 +1,7 @@
 """Exercise the Mac hook adapter with fake CLIs, an empty home and no network."""
 import fcntl
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import runpy
 import subprocess
@@ -228,8 +229,50 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(self.invoke().returncode, 0)
         self.assertEqual(len(self.calls("claude")), 4)
 
+    def test_machine_limit_keeps_usage_across_changes_and_providers(self):
+        def status():
+            return json.loads(self.invoke(["--check-subscription"]).stdout)
+
+        self.assertEqual(status()["limit"], 12)
+        config = self.state / "daily-limit"
+        config.write_text("110\n")
+        record = self.state / "budget.json"
+        record.write_text(json.dumps({"day": datetime.now(timezone.utc).date().isoformat(),
+                                      "attempts": 109}))
+        self.assertEqual(self.invoke().returncode, 0)
+        self.env["CLIO_CAPTURE_PROVIDER"] = "codex"
+        self.assert_paused(self.invoke())
+        self.assertEqual(status()["attempts"], 110)
+        config.write_text("30\n")
+        self.assertEqual(status()["limit"], 30)
+        self.assert_paused(self.invoke())
+        self.assertEqual(status()["attempts"], 110)
+        config.write_text("120\n")
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(status()["attempts"], 111)
+
+    def test_local_limit_and_environment_use_the_lower_ceiling(self):
+        self.state.mkdir(parents=True, mode=0o700)
+        self.env["CLIO_CAPTURE_DAILY_LIMIT"] = "110"
+        check = ["--check-subscription"]
+        self.assertEqual(json.loads(self.invoke(check).stdout)["limit"], 110)
+        (self.state / "daily-limit").write_text("30\n")
+        self.assertEqual(json.loads(self.invoke(check).stdout)["limit"], 30)
+        self.env["CLIO_CAPTURE_DAILY_LIMIT"] = "0"
+        self.assert_paused(self.invoke())
+        self.assertEqual(json.loads(self.invoke(check).stdout)["limit"], 0)
+        self.assertFalse((self.state / "budget.json").exists())
+
+    def test_invalid_machine_limits_block_before_calling_a_provider(self):
+        self.state.mkdir(parents=True, mode=0o700)
+        config = self.state / "daily-limit"
+        for value in ("", "-1", "121", "1_0", "20.5", "unlimited"):
+            config.write_text(value)
+            self.assert_paused(self.invoke())
+        self.assertFalse(self.calls("claude"))
+
     def test_corrupt_budget_concurrency_or_excessive_limit_block_model(self):
-        self.env["CLIO_CAPTURE_DAILY_LIMIT"] = "13"
+        self.env["CLIO_CAPTURE_DAILY_LIMIT"] = "121"
         self.assert_paused(self.invoke())
         self.env["CLIO_CAPTURE_DAILY_LIMIT"] = "1"
         (self.state / "budget.json").write_text("{")
