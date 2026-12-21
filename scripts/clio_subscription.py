@@ -147,7 +147,7 @@ def daily_limit(root):
         finally:
             os.close(fd)
     if "CLIO_CAPTURE_DAILY_LIMIT" in os.environ:
-        limits.append(os.environ["CLIO_CAPTURE_DAILY_LIMIT"])
+        limits.append(os.environ["CLIO_CAPTURE_DAILY_LIMIT"].strip())
     for value in limits:
         if not value.isascii() or not value.isdecimal() or int(value) > MAX_DAILY_LIMIT:
             raise Pause("invalid daily limit")
@@ -240,12 +240,17 @@ def checkpoint(root, provider, args):
             items = saved["items"]
         else:
             items = extract(root, provider, prompt)
-        if not stamped:
-            # A report time is supplied by the original queue job. Never use
-            # a model guess or the time of a subsequent drain or retry.
-            for item in items:
-                if item.get("evidence") == "session":
-                    item["observed_at"] = os.environ.get("CLIO_SESSION_REPORTED_AT")
+        # An older queue may supply the original job time only on retry.
+        # Discard model guesses and keep any queue time already saved.
+        reported_at = os.environ.get("CLIO_SESSION_REPORTED_AT") or None
+        changed = not stamped
+        for item in items:
+            if item.get("evidence") != "session":
+                continue
+            if not stamped or (reported_at and item.get("observed_at") is None):
+                item["observed_at"] = reported_at
+                changed = True
+        if changed:
             write_private(pending, {"version": 2, "namespace": namespace, "items": items})
         if not any(arg == "--namespace" or arg.startswith("--namespace=") for arg in args[1:]):
             args += ["--namespace", namespace]

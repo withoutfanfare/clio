@@ -198,6 +198,23 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(json.loads(self.calls()[-1]["data"]), stored)
         self.assertEqual(len(self.calls("claude")), 2)
 
+    def test_retry_can_fill_a_missing_queue_time_without_replacing_a_saved_one(self):
+        self.env["CLIO_CAPTURE_DAILY_LIMIT"] = "1"
+        items = [{"evidence": "session", "observed_at": "2026-01-04T10:00:00Z"},
+                 {"evidence": "observation", "observed_at": "2026-01-01T10:00:00Z"}]
+        self.assert_paused(self.invoke(response=json.dumps(items), commit_fail="private failure"))
+        pending, = self.state.glob("*.pending")
+        self.assertIsNone(json.loads(pending.read_text())["items"][0]["observed_at"])
+        self.env["CLIO_SESSION_REPORTED_AT"] = "2026-01-02T03:04:05Z"
+        self.assert_paused(self.invoke(commit_fail="private failure"))
+        expected = json.loads(pending.read_text())["items"]
+        self.assertEqual(expected[0]["observed_at"], self.env["CLIO_SESSION_REPORTED_AT"])
+        self.assertEqual(expected[1], items[1])
+        self.env["CLIO_SESSION_REPORTED_AT"] = "2026-01-05T12:00:00Z"
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(json.loads(self.calls()[-1]["data"]), expected)
+        self.assertEqual(len(self.calls("claude")), 2)
+
     def test_non_regular_or_oversized_limit_pauses_before_contacting_a_provider(self):
         self.state.mkdir(mode=0o700, parents=True)
         config = self.state / "daily-limit"
@@ -291,7 +308,7 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_local_limit_and_environment_use_the_lower_ceiling(self):
         self.state.mkdir(parents=True, mode=0o700)
-        self.env["CLIO_CAPTURE_DAILY_LIMIT"] = "110"
+        self.env["CLIO_CAPTURE_DAILY_LIMIT"] = " 110 "
         check = ["--check-subscription"]
         self.assertEqual(json.loads(self.invoke(check).stdout)["limit"], 110)
         (self.state / "daily-limit").write_text("30\n")

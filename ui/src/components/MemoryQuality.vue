@@ -259,9 +259,11 @@ onUnmounted(() => { pendingGap = false; request++; });
           <span>Missed in recall <b>{{ fmt(report.missed ?? 0) }}</b></span>
           <span>Never captured <b>{{ fmt(report.uncaptured) }}</b></span>
         </div>
-        <RecallChecks v-if="workspace" :key="workspace" :namespace="workspace" @reported="gapReported" />
-        <p v-else class="note">Choose a workspace above to save and run private recall checks.</p>
       </template>
+    </template>
+    <RecallChecks v-if="workspace" :key="workspace" :namespace="workspace" @reported="gapReported" />
+    <p v-else-if="report?.uncaptured != null" class="note">Choose a workspace above to save and run private recall checks.</p>
+    <template v-if="report">
       <section class="weekly" aria-label="Weekly recall">
         <header>
           <h3>Weekly recall</h3>

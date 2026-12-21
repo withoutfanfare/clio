@@ -71,6 +71,9 @@ pub(super) fn select(m: &Memory, query: &str, fallback: &str) -> Option<String> 
     let version = ["version", "build", "revision", "commit"]
         .iter()
         .any(|w| terms.contains(w));
+    let value = crate::continuity::fact_key(m).and_then(|_| crate::continuity::fact_value(m));
+    let presents_value =
+        |text: &str| value.is_none_or(|v| crate::validate::contains_phrase(text, v));
     let score = |text: &str| {
         let text = text.to_lowercase();
         let hits = text
@@ -116,7 +119,10 @@ pub(super) fn select(m: &Memory, query: &str, fallback: &str) -> Option<String> 
     let mut high = 0;
     let lines: Vec<_> = sentences(&m.content).collect();
     for (i, &line) in lines.iter().enumerate() {
-        let points = score(line);
+        if !presents_value(line) {
+            continue;
+        }
+        let points = score(line).max(usize::from(value.is_some()));
         if points > high && !sensitive(line) && (i == 0 || !sensitive(lines[i - 1])) {
             high = points;
             best = Some(i);
@@ -124,7 +130,10 @@ pub(super) fn select(m: &Memory, query: &str, fallback: &str) -> Option<String> 
     }
     let i = best?;
     let line = lines[i];
-    if m.summary.as_ref().is_some_and(|s| !s.is_empty()) && high <= score(fallback) {
+    if m.summary.as_ref().is_some_and(|s| !s.is_empty())
+        && presents_value(fallback)
+        && high <= score(fallback)
+    {
         return None;
     }
     let mut excerpt = line.to_owned();
@@ -149,34 +158,40 @@ pub(super) fn select(m: &Memory, query: &str, fallback: &str) -> Option<String> 
             if i != 0 {
                 part = part.split_once(char::is_whitespace).map_or("", |(_, s)| s);
             }
-            let points = score(part);
+            if !presents_value(part) {
+                continue;
+            }
+            let points = score(part).max(usize::from(value.is_some()));
             if points > best.0 {
                 best = (points, format!("…{}…", part.trim()));
             }
         }
         return (best.0 > 0).then_some(best.1);
     }
-    // A task match may replace the constraint's reserved excerpt. Always
-    // fund its binding summary or opening rule before optional context.
+    // Do not detach a permission from an intervening condition. Count
+    // consecutive verbatim repetitions once and keep the fallback if the
+    // entire rule up to the match cannot be shown safely.
     if m.kind == "constraint" {
-        let lead = m
-            .summary
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(lines[0]);
-        if !excerpt.starts_with(lead) {
-            let join = if i == 1 && lead == lines[0] {
-                " "
-            } else {
-                " … "
-            };
-            if sensitive(lead)
-                || lead.chars().count() + join.chars().count() + excerpt.chars().count()
-                    > RESUME_EXCERPT_CHARS
+        excerpt.clear();
+        for repeated in lines[..=i].chunk_by(|a, b| a == b) {
+            let part = repeated[0];
+            if !excerpt.is_empty() {
+                excerpt.push(' ');
+            }
+            if excerpt.chars().count() + part.chars().count() > RESUME_EXCERPT_CHARS
+                || sensitive(part)
             {
                 return None;
             }
-            excerpt = format!("{lead}{join}{excerpt}");
+            excerpt.push_str(part);
+        }
+        if let Some(lead) = m.summary.as_deref().filter(|s| !s.is_empty())
+            && !excerpt.starts_with(lead)
+        {
+            if lead.chars().count() + 3 + excerpt.chars().count() > RESUME_EXCERPT_CHARS {
+                return None;
+            }
+            excerpt = format!("{lead} … {excerpt}");
         }
     }
     // Keep the contiguous qualifications around the best line. Prioritise

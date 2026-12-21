@@ -772,3 +772,148 @@ fn explicit_device_questions_match_each_named_owner_independently() {
     }
     assert_eq!(auto(&db, "What is the MacBook Pro capture limit?"), [pro]);
 }
+
+#[test]
+fn structured_capture_respects_archives_from_before_readings_existed() {
+    let db = db::open_in_memory().unwrap();
+    let input = serde_json::from_value(json!({
+        "namespace": NS, "content": "Ferry luggage allowance is 13 kg.", "kind":"fact"
+    }))
+    .unwrap();
+    let old = repository::remember(&db, &input, &Default::default()).unwrap();
+    repository::archive(&db, &old.id).unwrap();
+    let seen = report_reading(&db, "after-upgrade", json!(date(2)));
+    assert!(seen.stored_memory_ids.is_empty());
+    let proposal = clio_core::review::get_review(&db, &seen.queued_review_ids[0]).unwrap();
+    assert_eq!(proposal.metadata["revive_memory_id"], old.id);
+    clio_core::review::reject_review(&db, &proposal.id).unwrap();
+    let later = report_reading(&db, "after-rejection", json!(date(1)));
+    assert!(later.stored_memory_ids.is_empty());
+    assert!(later.queued_review_ids.is_empty());
+    assert!(repository::get(&db, &old.id).unwrap().archived_at.is_some());
+    assert!(auto(&db, "What is the ferry luggage allowance?").is_empty());
+}
+
+#[test]
+fn a_reversal_without_a_timestamp_keeps_its_reason_and_retries_only_once() {
+    let db = db::open_in_memory().unwrap();
+    let store = |session: &str, value: &str, reason: &str, evidence: &str| {
+        let req = serde_json::from_value(json!({
+            "default_namespace":NS, "namespace_override":NS, "source":"test-session",
+            "session_id":session, "cursor":1
+        }))
+        .unwrap();
+        let raw = json!([{"kind":"fact","content":format!("Ferry limit is {value}. {reason}"),
+            "fact_key":EAST,"value":value,"evidence":evidence,"confidence":0.99}]);
+        let items = parse_distillation(&raw.to_string()).unwrap();
+        store_checkpoint(&db, &req, &items, &Default::default()).unwrap()
+    };
+    let first = store("one", "10 kg", "Initial limit.", "session");
+    store("two", "20 kg", "Extra capacity.", "session");
+    let back = || store("three", "10 kg", "Capacity fell.", "session");
+    let third = back();
+    assert_ne!(first.stored_memory_ids, third.stored_memory_ids);
+    assert_eq!(back().stored_memory_ids, third.stored_memory_ids);
+    let third_id = &third.stored_memory_ids[0];
+    assert!(
+        repository::get(&db, third_id)
+            .unwrap()
+            .content
+            .contains("Capacity fell.")
+    );
+    assert_eq!(
+        store("four", "10 kg", "Confirmed.", "session").stored_memory_ids,
+        third.stored_memory_ids
+    );
+    let inferred = store("five", "15 kg", "Estimated.", "inference");
+    assert!(inferred.stored_memory_ids.is_empty());
+    let pending = clio_core::review::get_review(&db, &inferred.queued_review_ids[0]).unwrap();
+    assert_eq!(pending.metadata["evidence"], "inference");
+    assert_eq!(pending.metadata.get("observed_at"), Some(&json!(null)));
+    let facts = continuity::report(&db, NS, None, None, Some(EAST))
+        .unwrap()
+        .facts
+        .unwrap();
+    assert_eq!(facts.observations.len(), 3);
+    assert!(facts.current.is_none());
+}
+
+#[test]
+fn the_fact_picker_orders_keys_by_the_first_visible_reading() {
+    let db = db::open_in_memory().unwrap();
+    for (day, key, private) in [
+        (1, EAST, false),
+        (2, WEST, false),
+        (3, EAST, true),
+        (4, "private.only", true),
+    ] {
+        let mut input =
+            continuity::prepare_reading(NS, key, &format!("{day} kg"), "Board", None).unwrap();
+        if private {
+            input.tags.push("private".into());
+        }
+        let m = repository::remember(&db, &input, &Default::default()).unwrap();
+        db.execute(
+            "UPDATE memories SET updated_at=?1 WHERE id=?2",
+            [format!("2026-01-{day:02}T12:00:00Z"), m.id],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        continuity::report(&db, NS, None, None, None)
+            .unwrap()
+            .fact_keys,
+        vec![WEST, EAST]
+    );
+}
+
+#[test]
+fn a_time_qualifier_does_not_replace_the_device_name() {
+    let db = db::open_in_memory().unwrap();
+    let input = continuity::prepare_reading(
+        NS,
+        "atlas.capture-limit",
+        "17 attempts per day",
+        "Settings",
+        None,
+    )
+    .unwrap();
+    let atlas = repository::remember(&db, &input, &Default::default()).unwrap();
+    for question in [
+        "How many capture attempts does Atlas allow on weekdays?",
+        "What was the initial Atlas capture limit?",
+        "What was the original Atlas capture limit?",
+    ] {
+        assert!(auto(&db, question).contains(&atlas.id), "{question}");
+    }
+    assert!(auto(&db, "How many capture attempts does West allow on Atlas?").is_empty());
+}
+
+#[test]
+fn replacing_a_rate_preserves_a_numeric_device_name() {
+    for (device, replaced) in [("1", false), ("2", true), ("10", false)] {
+        let db = db::open_in_memory().unwrap();
+        for (content, at, evidence) in [
+            (
+                format!("Atlas {device} allows 10 requests per day."),
+                date(6),
+                "observation",
+            ),
+            (
+                "Atlas 2 supersedes 10 requests per day. The limit is 20 requests per day."
+                    .to_owned(),
+                date(2),
+                "documentation",
+            ),
+        ] {
+            let input = serde_json::from_value(json!({"content":content, "kind":"fact","namespace":NS,"source":"guide","source_ref":content,
+                "metadata":{"evidence":evidence,"observed_at":at}})).unwrap();
+            repository::remember(&db, &input, &Default::default()).unwrap();
+        }
+        assert_eq!(
+            auto(&db, "Atlas requests").len(),
+            if replaced { 1 } else { 2 },
+            "Atlas {device}"
+        );
+    }
+}

@@ -794,8 +794,9 @@ The JSON result has `outcome`, a one-based `position` when shown and a
 are `present` (phrase in the title or excerpt), `incomplete` (only in the
 full text of a shown source), `missed` (possible match elsewhere in the
 workspace) and `not_found` (no eligible match). Missing fields are null.
-The check uses whole words and ignores case. A numeric sign belongs to
-the value, so “10 °C” does not match “−10 °C”.
+The check uses whole words and ignores case. Signs and groups of three
+digits belong to the number. “10” does not match “−10” or “10 000”,
+including when the thousands separator is a non-breaking space.
 
 ## `memory_report_gap`
 
@@ -805,8 +806,9 @@ cannot establish a gap. Supply a canonical `namespace`, a stable UUID
 Only a miss takes `memory_id` and `updated_at`, both required. It must
 still match that eligible source in this workspace. A confirmation counts
 once per workspace, check ID, outcome and source revision. An identical
-retry returns `true`, including a retry of a pre-upgrade report. A new
-outcome or a different source revision can be confirmed separately.
+retry returns `true`, including a pre-upgrade report or a confirmation
+whose source has since changed. A new outcome or a different source
+revision can be confirmed separately.
 The request contains no question or phrase.
 
 ## `memory_quality`

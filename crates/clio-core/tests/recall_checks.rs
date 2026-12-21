@@ -148,7 +148,12 @@ fn one_explicit_report_per_result_with_no_question_or_phrase_in_events() {
     }
     db.execute("UPDATE memories SET updated_at='2020-01-01T00:00:00Z'", [])
         .unwrap();
+    // A lost reply is still an exact retry. A new check on the old
+    // revision has no prior confirmation and must be refused.
+    assert!(checks::report_gap(&db, &gap).unwrap());
+    let saved = std::mem::replace(&mut gap.check_id, new_id());
     assert!(checks::report_gap(&db, &gap).is_err());
+    gap.check_id = saved;
     gap.updated_at = Some("2020-01-01T00:00:00Z".into());
     for _ in 0..2 {
         assert!(checks::report_gap(&db, &gap).unwrap());
@@ -277,4 +282,45 @@ fn concurrent_saves_publish_only_one_example() {
     });
     assert_eq!(results.len(), 1);
     assert_eq!(files::list(&root, A).unwrap().len(), 1);
+}
+
+#[test]
+fn numeric_checks_match_the_complete_grouped_quantity() {
+    for space in [" ", "\u{a0}", "\u{202f}"] {
+        let db = db::open_in_memory().unwrap();
+        let amount = format!("10{space}000");
+        let input = serde_json::from_value(json!({
+            "namespace":A,"kind":"fact",
+            "content":format!("The Comice shipping limit is {amount} cartons.")
+        }))
+        .unwrap();
+        repository::remember(&db, &input, &Default::default()).unwrap();
+        let q = "What is the Comice shipping limit?";
+        assert_eq!(run(&db, q, &amount).outcome, Outcome::Present);
+        for partial in ["10", "000 cartons", "limit is 10"] {
+            assert_eq!(run(&db, q, partial).outcome, Outcome::NotFound, "{partial}");
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_legacy_miss_can_be_retried_after_the_source_changes() {
+    let db = db::open_in_memory().unwrap();
+    let m = store(&db, A, "Frostproof cartons", false);
+    let gap = Gap {
+        namespace: A.into(),
+        check_id: new_id(),
+        kind: "missed".into(),
+        memory_id: Some(m.id.clone()),
+        updated_at: Some(m.updated_at),
+    };
+    assert!(checks::report_gap(&db, &gap).unwrap());
+    db.execute(
+        "UPDATE memory_events SET idempotency_key=?1 WHERE actor='recall-check'",
+        [format!("recall-check:{}", gap.check_id)],
+    )
+    .unwrap();
+    repository::archive(&db, &m.id).unwrap();
+    assert!(checks::report_gap(&db, &gap).unwrap());
+    assert_eq!(quality::report(&db, Some(A), true).unwrap().missed, 1);
 }

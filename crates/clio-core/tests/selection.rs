@@ -78,13 +78,17 @@ fn learnt_is_scoped_and_omits_hidden_or_sensitive_sources() {
 fn a_named_approval_after_a_proposal_is_preserved_without_promoting_speculation() {
     let raw = json!([
         {"kind":"decision","basis":"accepted","content":"The assistant proposed SQLite. Danny approved it because the index must work offline."},
+        {"kind":"decision","basis":"accepted","content":"The assistant proposed a nightly export, which Danny approved because it avoids peak load."},
+        {"kind":"decision","basis":"accepted","content":"The assistant proposed a nightly service, which Danny has not approved."},
+        {"kind":"decision","basis":"accepted","content":"The assistant proposed a nightly service, if Danny approved it."},
         {"kind":"decision","basis":"accepted","content":"The assistant proposed a service. Danny has not approved it."},
         {"kind":"decision","basis":"proposal","content":"The assistant proposed SQLite. If Danny approved it we could work offline."},
         {"kind":"decision","basis":"accepted","content":"The assistant proposed SQLite. If approved it could work offline."},
         {"kind":"decision","content":"The assistant proposed an online index."}
     ]);
     let kept = parse_distillation(&raw.to_string()).unwrap();
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].kind, "decision");
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|m| m.kind == "decision"));
     assert!(kept[0].content.contains("must work offline"));
+    assert!(kept[1].content.contains("avoids peak load"));
 }

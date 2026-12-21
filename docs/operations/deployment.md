@@ -808,8 +808,9 @@ The queue passes the original job time to the subscription adapter in
 `CLIO_SESSION_REPORTED_AT`. Only the adapter dates a `session` reading.
 On the first retry of an older pending extraction, the adapter replaces
 any guessed session time with the queue time and saves that correction.
-Later retries keep it. Without a queue time the session report remains
-undated. An explicitly dated observation retains its own timestamp.
+If the queue first supplies the job time on a later retry, the adapter
+fills a missing session time before writing to Clio. Further retries keep
+that timestamp. An explicitly dated observation retains its own time.
 The provider never receives the queue environment.
 Update the adapter and the queue on each Mac, then check a disposable
 checkpoint and its replay. No daily limit change is required.

@@ -620,6 +620,8 @@ fn a_subject_year_does_not_turn_a_current_deployment_into_history() {
         "Which Parcel build deployed on 2026-12-16?",
         "Which Parcel build deployed on February 29, 2025?",
         "Which Parcel build deployed on 31 November 2025?",
+        "Which Parcel build deployed on 31 Nov 2025?",
+        "Which Parcel build deployed on Feb 29, 2025?",
         "Which Parcel build deployed on December 15, 2026?",
         "Which Parcel build deployed on December 16, 2026?",
         "Which Parcel build is deployed for rules introduced on November 15, 2025?",
@@ -794,7 +796,10 @@ fn relevant_passages_are_bounded_preserve_exceptions_and_respect_privacy() {
         let items = automatic(&db, query);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].memory_id, id);
-        assert_eq!(items[0].content.contains(answer), found);
+        assert_eq!(items[0].content.contains("28.5 kg"), found);
+        if found {
+            assert!(items[0].content.contains(answer));
+        }
         assert!(!items[0].content.contains("password"));
         assert!(items[0].content.chars().count() <= 400);
         assert_eq!(repository::get(&db, &id).unwrap().content, text);
@@ -886,6 +891,7 @@ fn conditional_rules_are_quiet_for_unrelated_questions_but_active_for_the_action
     ));
     assert!(!seen("Draft a letter about the timetable", 2));
     assert!(seen("Review this diff", 2));
+    assert!(seen("Continue the code review", 2));
 }
 
 #[test]
@@ -970,6 +976,8 @@ fn a_dated_destination_does_not_make_a_historical_build_current() {
         "Which build shipped to production on 2025-11-15?",
         "Which Parcel build deployed to production on 15 November 2025?",
         "Which Parcel build was installed in production on November 15, 2025?",
+        "Which build ran on 15 Nov 2025?",
+        "Which build ran on Nov 15, 2025?",
     ] {
         let items = automatic(&db, query);
         assert!(
@@ -1063,4 +1071,55 @@ fn asking_about_erasing_an_account_keeps_the_approval_rule() {
             assert!(!automatic(&db, "How long should I wait for account approval?").is_empty());
         }
     }
+}
+
+#[test]
+fn a_permission_cannot_be_separated_from_its_condition() {
+    for (condition, fits) in [
+        (
+            "This permission applies only to synthetic data.".to_owned(),
+            true,
+        ),
+        (
+            "Permission depends on the full policy. ".repeat(2)
+                + &"Very long policy wording ".repeat(25),
+            false,
+        ),
+    ] {
+        let db = db::open_in_memory().unwrap();
+        let input = serde_json::from_value(json!({
+            "namespace": NS, "kind":"constraint", "importance":5,
+            "content":format!("Export policy. {condition} Operators may export customer records. {}", "Review the rules. ".repeat(30))
+        })).unwrap();
+        repository::remember(&db, &input, &Default::default()).unwrap();
+        let items = automatic(&db, "May operators export customer records?");
+        let excerpt = &items[0].content;
+        assert!(excerpt.starts_with("Export policy."));
+        assert_eq!(
+            excerpt.contains("may export customer records"),
+            fits,
+            "{excerpt}"
+        );
+        if fits {
+            assert!(excerpt.contains(&condition), "{excerpt}");
+        }
+    }
+}
+
+#[test]
+fn a_passage_must_not_replace_the_recorded_value_with_a_previous_one() {
+    let db = db::open_in_memory().unwrap();
+    let input = serde_json::from_value(json!({
+        "namespace":NS,"kind":"fact","source":"guide","source_ref":"east",
+        "summary":"Four bags are allowed.",
+        "metadata":{"fact_key":"east-quay.luggage","value":"Four bags","evidence":"observation","observed_at":NOW},
+        "content":format!("The previous East Quay ferry luggage allowance was two bags per passenger per day. {} Four bags are allowed.", "See the guide. ".repeat(32))
+    })).unwrap();
+    repository::remember(&db, &input, &Default::default()).unwrap();
+    let items = automatic(
+        &db,
+        "What is the East Quay ferry luggage allowance per passenger per day?",
+    );
+    assert!(items[0].content.contains("Four bags"), "{items:?}");
+    assert!(!items[0].content.contains("two bags"));
 }

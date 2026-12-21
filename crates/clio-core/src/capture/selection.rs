@@ -116,10 +116,15 @@ pub(super) fn keep(
     let accepted = basis == Some(Basis::Accepted)
         && c.kind == "decision"
         && content
-            .split(['.', ';', '!', '\n'])
+            .split(['.', ';', '!', '\n', ','])
             .skip(1)
-            .any(|sentence| {
-                let mut words = sentence.split_whitespace();
+            .any(|clause| {
+                let clause = clause.trim_start();
+                let mut words = clause
+                    .strip_prefix("which ")
+                    .or_else(|| clause.strip_prefix("and "))
+                    .unwrap_or(clause)
+                    .split_whitespace();
                 let Some(name) = words.next() else {
                     return false;
                 };

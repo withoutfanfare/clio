@@ -394,7 +394,10 @@ Use one key per device or environment. Distilled
 readings can report observations or session statements. They cannot claim
 the authority of a verified runtime check. Retrying the same reading costs
 no extra knowledge slot. A later reading, including a return to an earlier
-value, keeps its own source and time.
+value, keeps its own source and time. For undated reports, a return to
+an earlier value after an intervening change gets its own entry. Inferences
+go to review even without a timestamp. An earlier archive decision still
+applies when identical text first arrives as a structured reading.
 
 ### Checkpoint (exact-once session capture)
 
@@ -575,7 +578,9 @@ the earlier values. In a manual topic brief, repeated readings of the same
 key and value share one slot. Ask for a before-and-after comparison to
 see the observations separately. Clio can omit an older rate when a
 stronger dated source explicitly replaces it for the same group and
-subject.
+subject. Device numbers are part of that identity. A dated build question
+accepts both “15 November 2025” and “Nov 15, 2025”. Clio can match the
+recorded observation day even if the build note omits it.
 
 A short update that identifies a build can omit the app or platform
 if current evidence identifies it unambiguously. If you

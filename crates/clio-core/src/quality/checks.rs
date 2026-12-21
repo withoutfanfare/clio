@@ -211,18 +211,10 @@ pub fn report_gap(conn: &Connection, gap: &Gap) -> Result<bool> {
     }
     db::with_savepoint(conn, "confirm_gap", || {
         let (event_type, metadata) = match (gap.kind.as_str(), &gap.memory_id, &gap.updated_at) {
-            ("missed", Some(id), Some(revision)) => {
-                let m = repository::get_raw(conn, id)?;
-                if m.updated_at != *revision || !eligible(conn, &m, &gap.namespace)? {
-                    return Err(ClioError::Conflict(
-                        "Memory changed. Run the check again.".into(),
-                    ));
-                }
-                (
-                    events::EVENT_MISSED,
-                    serde_json::json!({"memory_updated_at":revision}),
-                )
-            }
+            ("missed", Some(_), Some(revision)) => (
+                events::EVENT_MISSED,
+                serde_json::json!({"memory_updated_at":revision}),
+            ),
             ("uncaptured", None, None) => (events::EVENT_UNCAPTURED, serde_json::json!({})),
             _ => return Err(invalid()),
         };
@@ -244,10 +236,18 @@ pub fn report_gap(conn: &Connection, gap: &Gap) -> Result<bool> {
                 |r| r.get::<_, bool>(0),
             )
         };
-        if matches(&legacy)? {
+        let key = format!("{legacy}:{:x}", Sha256::digest(serde_json::to_vec(gap)?));
+        if matches(&legacy)? || matches(&key)? {
             return Ok(true);
         }
-        let key = format!("{legacy}:{:x}", Sha256::digest(serde_json::to_vec(gap)?));
+        if let (Some(id), Some(revision)) = (&gap.memory_id, &gap.updated_at) {
+            let m = repository::get_raw(conn, id)?;
+            if m.updated_at != *revision || !eligible(conn, &m, &gap.namespace)? {
+                return Err(ClioError::Conflict(
+                    "Memory changed. Run the check again.".into(),
+                ));
+            }
+        }
         let saved = events::record_event(
             conn,
             &events::EventInput {

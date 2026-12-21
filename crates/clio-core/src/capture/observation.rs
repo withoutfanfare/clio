@@ -11,7 +11,7 @@ pub struct Observation {
     pub fact_key: String,
     pub value: String,
     pub evidence: String,
-    // Null means an undated session report. Omitting the field entirely
+    // Null means an undated report. Omitting the field entirely
     // would let older clients mistake the write time for an observation.
     pub observed_at: Option<String>,
 }
@@ -57,7 +57,7 @@ impl Observation {
                 }
                 Some(at.to_offset(UtcOffset::UTC).format(&Rfc3339).ok()?)
             }
-            None if evidence == "session" => None,
+            None if matches!(evidence, "session" | "inference") => None,
             None => return None,
         };
         if !Self::valid_key(key)
@@ -114,16 +114,25 @@ pub(crate) fn duplicate(
             AND s.relationship='supersedes')"
             .into(),
     };
+    // Checkpoint and distillation receipts already identify exact retries.
+    // Without a date, only a consecutive sighting can reuse the last value.
+    let latest = if matches!(state, State::Current) && reading.observed_at.is_none() {
+        "ORDER BY created_at DESC,id DESC LIMIT 1"
+    } else {
+        ""
+    };
     let sql = format!(
-        "SELECT id FROM memories m WHERE namespace=?1 AND {filter}
-         AND json_valid(metadata_json)
-         AND json_extract(metadata_json,'$.fact_key')=?2
-         AND json_extract(metadata_json,'$.value')=?3
+        "SELECT id FROM (
+            SELECT id, created_at, metadata_json FROM memories m WHERE namespace=?1 AND {filter}
+            AND json_valid(metadata_json)
+            AND json_extract(metadata_json,'$.fact_key')=?2
+            {latest}
+         ) WHERE json_extract(metadata_json,'$.value')=?3
          AND json_extract(metadata_json,'$.observed_at') IS ?4
          AND json_extract(metadata_json,'$.evidence')=?5
          ORDER BY created_at,id LIMIT 1"
     );
-    Ok(conn
+    let matched = conn
         .query_row(
             &sql,
             params![
@@ -135,5 +144,19 @@ pub(crate) fn duplicate(
             ],
             |row| row.get(0),
         )
-        .optional()?)
+        .optional()?;
+    if matched.is_some() || !matches!(state, State::Archived) {
+        return Ok(matched);
+    }
+    // An archive decision made before structured capture still applies.
+    // A different dated reading of the same value has its own identity.
+    Ok(conn.query_row(
+        "SELECT id FROM memories
+         WHERE namespace=?1 AND length(content)=length(?2) AND content=?2
+         AND archived_at IS NOT NULL
+         AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.fact_key') END IS NULL
+         ORDER BY created_at,id LIMIT 1",
+        params![namespace, content],
+        |row| row.get(0),
+    ).optional()?)
 }

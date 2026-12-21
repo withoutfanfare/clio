@@ -294,41 +294,33 @@ fn history(conn: &Connection, namespace: &str, key: &str, now: OffsetDateTime) -
 
 fn recent_keys(conn: &Connection, namespace: &str) -> Result<Vec<String>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id FROM memories WHERE namespace=?1 AND archived_at IS NULL
-         AND kind NOT IN ('task','receipt')
+        "SELECT id, json_extract(metadata_json,'$.fact_key') FROM memories
+         WHERE namespace=?1 AND archived_at IS NULL AND kind NOT IN ('task','receipt')
          AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now'))
          AND CASE WHEN json_valid(metadata_json) THEN json_type(metadata_json,'$.fact_key') END = 'text'
          ORDER BY updated_at DESC,id"
     )?;
-    // Page in one snapshot. A busy device can have hundreds of revisions
-    // before the first visible reading of another property.
-    let mut ids = stmt.query_map([namespace], |r| r.get::<_, String>(0))?;
+    // Only load a full memory until we find a safe example of its key.
+    // A newer private reading must neither hide nor promote an older one.
+    let mut rows = stmt.query([namespace])?;
     let mut seen = HashSet::new();
     let mut keys = Vec::new();
-    while keys.len() < 25 {
-        let page = ids
-            .by_ref()
-            .take(128)
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if page.is_empty() {
-            break;
+    while let Some(row) = rows.next()? {
+        let key = row.get::<_, String>(1)?;
+        if seen.contains(&key)
+            || key.trim().is_empty()
+            || key.len() > 240
+            || key.chars().any(char::is_control)
+            || sensitive(&key)
+        {
+            continue;
         }
-        let mut rows = repository::get_many_eligible(conn, &page, true, false)?;
-        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-        for m in rows {
-            if let Some(k) = fact_key(&m)
-                && k.len() <= 240
-                && !k.chars().any(char::is_control)
-                && !seen.contains(k)
-                && !sensitive(k)
-                && safe(&m)
-                && m.source.as_deref() != Some(crate::consolidate::CONSOLIDATED_SOURCE)
-            {
-                seen.insert(k.to_owned());
-                keys.push(k.to_owned());
-                if keys.len() == 25 {
-                    break;
-                }
+        let m = repository::get_raw(conn, &row.get::<_, String>(0)?)?;
+        if safe(&m) && m.source.as_deref() != Some(crate::consolidate::CONSOLIDATED_SOURCE) {
+            seen.insert(key.clone());
+            keys.push(key);
+            if keys.len() == 25 {
+                break;
             }
         }
     }

@@ -133,19 +133,24 @@ pub(super) fn reading_owners(parts: &[&str]) -> Vec<Vec<String>> {
     let parts = without_period(parts);
     let subjects = match parts {
         ["how", "many" | "much" | "often" | "long", rest @ ..] => {
-            if let Some(i) = rest.iter().rposition(|w| *w == "on") {
-                &rest[i + 1..]
-            } else if let Some(i) = rest
+            // “Does Atlas allow on weekdays” names Atlas. With “do we
+            // have on Atlas” the device follows the preposition instead.
+            let subject = rest
                 .iter()
                 .position(|w| matches!(*w, "does" | "do" | "did"))
+                .and_then(|i| {
+                    let tail = &rest[i + 1..];
+                    let end = tail.iter().position(|w| {
+                        matches!(*w, "allow" | "have" | "get" | "support" | "permit" | "use")
+                    })?;
+                    Some(&tail[..end])
+                });
+            if let Some(name) =
+                subject.filter(|s| !matches!(*s, [] | ["we" | "you" | "i" | "it" | "they"]))
             {
-                let tail = &rest[i + 1..];
-                let Some(end) = tail.iter().position(|w| {
-                    matches!(*w, "allow" | "have" | "get" | "support" | "permit" | "use")
-                }) else {
-                    return vec![];
-                };
-                &tail[..end]
+                name
+            } else if let Some(i) = rest.iter().rposition(|w| *w == "on") {
+                &rest[i + 1..]
             } else if let Some(i) = rest.iter().rposition(|w| *w == "for") {
                 &rest[i + 1..]
             } else {
@@ -225,7 +230,11 @@ pub(super) fn reading_target(parts: &[&str]) -> Vec<String> {
                     "known",
                     "s",
                     "previous",
+                    "previously",
                     "original",
+                    "initial",
+                    "formerly",
+                    "historical",
                     "old",
                     "right",
                     "today",
@@ -469,7 +478,19 @@ impl Intent {
         .iter()
         .any(|s| context.contains(s))
         {
-            return self.review() || any(&self.terms, &["patch", "reviewing", "diffs", "pull"]);
+            return self.review()
+                || any(
+                    &self.terms,
+                    &[
+                        "patch",
+                        "review",
+                        "reviews",
+                        "reviewing",
+                        "diff",
+                        "diffs",
+                        "pull",
+                    ],
+                );
         }
         if [
             "when deploying",

@@ -87,7 +87,9 @@ when the drawer closes. Private and sensitive records are omitted.
 Choose one workspace and enter a short question and the phrase you expect
 to see. Use a non-sensitive example without links. **Save check** keeps
 the example in the app’s private data folder on this Mac. Removing it
-leaves any confirmed gap count in place.
+leaves any confirmed gap count in place. If a quality refresh fails,
+your draft question, results and confirmations stay visible while you
+remain in the same workspace.
 
 **Run check** or **Run all** sends each question and phrase to the configured
 Clio store, including Atlas in remote mode. Clio previews a fresh session.

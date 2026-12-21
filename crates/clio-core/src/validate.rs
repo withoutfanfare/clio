@@ -17,17 +17,24 @@ pub(crate) fn contains_phrase(text: &str, phrase: &str) -> bool {
         return false;
     }
     let digit = |c: char| c.is_ascii_digit();
+    let spaces = [' ', '\u{a0}', '\u{202f}'];
+    let group = |s: &str| s.bytes().take(4).take_while(u8::is_ascii_digit).count() == 3;
     text.match_indices(phrase).any(|(i, _)| {
         let before = &text[..i];
         let after = &text[i + phrase.len()..];
         !before.ends_with(char::is_alphanumeric)
             && !after.starts_with(char::is_alphanumeric)
             && !(phrase.ends_with(digit)
-                && after
+                && (after
                     .strip_prefix(['.', ','])
-                    .is_some_and(|s| s.starts_with(digit)))
+                    .is_some_and(|s| s.starts_with(digit))
+                    || after.strip_prefix(spaces).is_some_and(group)))
             && !(phrase.starts_with(digit)
                 && (before.ends_with(['-', '−', '+'])
+                    || (group(&text[i..])
+                        && before
+                            .strip_suffix(spaces)
+                            .is_some_and(|s| s.ends_with(digit)))
                     || before
                         .strip_suffix(['.', ','])
                         .is_some_and(|s| s.ends_with(digit))))

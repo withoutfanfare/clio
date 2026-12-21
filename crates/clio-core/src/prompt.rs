@@ -265,9 +265,15 @@ const RUNTIME: &[&str] = &[
 const DEBUGGING: &[&str] = &["debug", "failing", "error", "crash", "fix", "exception"];
 const PLATFORMS: &[&str] = &["ios", "android", "windows", "macos", "linux", "ipados"];
 
+#[derive(Clone, Copy)]
+enum PastDeployment {
+    Day(time::Date),
+    Period,
+}
+
 // A year can be part of a build number or the name of the feature it ships.
 // Only a date phrase such as "in 2025" or "during March 2025" dates the event.
-fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
+fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<PastDeployment> {
     // A date can follow the deployment itself or its destination.
     // Do not attach a feature's introduction date to the deployment.
     let event = |context: &[&str]| {
@@ -290,25 +296,35 @@ fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
             .filter(|s| !s.is_empty())
             .collect();
         let format = time::macros::format_description!("[year]-[month]-[day]");
-        if dated.windows(2).enumerate().any(|(i, pair)| {
-            pair[0] == "on"
+        for (i, pair) in dated.windows(2).enumerate() {
+            if pair[0] == "on"
                 && event(&dated[..i])
-                && time::Date::parse(pair[1], format).is_ok_and(|day| day < today)
-        }) {
-            return true;
+                && let Ok(day) = time::Date::parse(pair[1], format)
+                && day < today
+            {
+                return Some(PastDeployment::Day(day));
+            }
         }
     }
     let current_year = today.year();
     let present = parts
         .iter()
         .any(|w| matches!(*w, "is" | "are" | "has" | "have"));
-    parts.iter().enumerate().any(|(i, word)| {
-        let Ok(year) = word.parse::<i32>() else {
-            return false;
-        };
+    parts.iter().enumerate().find_map(|(i, word)| {
+        let year = word.parse::<i32>().ok()?;
         if word.len() != 4 || !(1900..=current_year).contains(&year) {
-            return false;
+            return None;
         }
+        let written_date = |day: &str, month: &str| {
+            let text = format!("{day} {month} {year}");
+            let long = time::macros::format_description!(
+                "[day padding:none] [month repr:long case_sensitive:false] [year]"
+            );
+            let short = time::macros::format_description!(
+                "[day padding:none] [month repr:short case_sensitive:false] [year]"
+            );
+            time::Date::parse(&text, long).or_else(|_| time::Date::parse(&text, short))
+        };
         if let [context @ .., "on", first, second] = &parts[..i] {
             // A date on a feature ("rules introduced on ...") cannot date
             // the build. Check both written orders against the calendar.
@@ -317,21 +333,15 @@ fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
             } else {
                 (second, first)
             };
-            let format = time::macros::format_description!(
-                "[day padding:none] [month repr:long case_sensitive:false] [year]"
-            );
-            if let Ok(date) = time::Date::parse(&format!("{day} {month} {year}"), format) {
-                return date < today && event(context);
+            if let Ok(date) = written_date(day, month) {
+                return (date < today && event(context)).then_some(PastDeployment::Day(date));
             }
         }
         let mut before = &parts[..i];
         if let [prefix @ .., month] = before {
-            let format = time::macros::format_description!(
-                "[month repr:long case_sensitive:false] [year]-[day]"
-            );
-            if let Ok(start) = time::Date::parse(&format!("{month} {year}-01"), format) {
+            if let Ok(start) = written_date("1", month) {
                 if start > today {
-                    return false;
+                    return None;
                 }
                 before = prefix;
             } else if matches!(*month, "early" | "mid" | "late") && year != current_year {
@@ -339,16 +349,16 @@ fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
             }
         }
         if year == current_year && before.last() != Some(&"before") {
-            return false;
+            return None;
         }
         let context = match before {
             [rest @ .., "in" | "during" | "by" | "before" | "throughout"]
             | [rest @ .., "as", "of"] => rest,
-            _ => return false,
+            _ => return None,
         };
         // In a present-tense question, "rules introduced in 2025" dates
         // the rules. Accept a leading date or one attached to the verb.
-        !present || event(context)
+        (!present || event(context)).then_some(PastDeployment::Period)
     })
 }
 
@@ -456,6 +466,7 @@ pub(crate) struct Intent {
     disclosure: Option<Disclosure>,
     redaction_retry: bool,
     runtime: bool,
+    past_deployment: Option<PastDeployment>,
     activation: bool,
     app_targets: HashSet<String>,
     platforms: HashSet<String>,
@@ -522,6 +533,16 @@ impl Intent {
             .rev()
             .take_while(|word| !matches!(**word, "what" | "which" | "when" | "where" | "how"))
             .any(|word| matches!(*word, "was" | "were"));
+        let past_deployment = if (!present || comparison)
+            && years > 0
+            && any(
+                &tokens,
+                &["ran", "deployed", "installed", "shipped", "before"],
+            ) {
+            past_deployment(&lower, &parts, now.date())
+        } else {
+            None
+        };
         let history = (!present || comparison)
             && (any(
                 &tokens,
@@ -544,12 +565,7 @@ impl Intent {
                 || before_after
                 || (comparison && years >= 2)
                 || (years > 0 && any(&tokens, &["back", "did", "between"]))
-                || (years > 0
-                    && any(
-                        &tokens,
-                        &["ran", "deployed", "installed", "shipped", "before"],
-                    )
-                    && dated_in_past(&lower, &parts, now.date())));
+                || past_deployment.is_some());
         // A fix can qualify the build being requested. A question about
         // the cause of a build error still needs debugging evidence.
         let asking_deployment = (deployment.is_some()
@@ -761,6 +777,7 @@ impl Intent {
             task,
             current,
             runtime,
+            past_deployment,
             activation,
             now,
         }
@@ -1031,6 +1048,19 @@ impl Intent {
                 }
             }
             let mut hits = self.terms.intersection(&text).count();
+            // A short build report can carry the date only in its evidence.
+            // Use the observed day, never the edit time or a partial date.
+            if let Some(PastDeployment::Day(day)) = self.past_deployment
+                && hits > 0
+                && runtime_claim(m)
+                && m.metadata
+                    .get("observed_at")
+                    .and_then(|v| v.as_str())
+                    .and_then(date)
+                    .is_some_and(|at| at.date() == day)
+            {
+                hits += 2;
+            }
             if self.quantity && hits >= 2 {
                 // A measure of the requested unit beats a date or a ticket
                 // number that happens to occur in a matching note.

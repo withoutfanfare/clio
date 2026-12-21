@@ -11,7 +11,7 @@ fn tokens(s: &str) -> impl Iterator<Item = &str> {
         .map(|w| w.strip_suffix('s').unwrap_or(w))
 }
 
-fn rates(text: &str) -> Vec<(&str, &str, &str)> {
+fn rates(text: &str) -> Vec<(usize, &str, &str, &str)> {
     let parts: Vec<_> = tokens(text).collect();
     let mut result = Vec::new();
     for (i, n) in parts.iter().enumerate() {
@@ -35,7 +35,7 @@ fn rates(text: &str) -> Vec<(&str, &str, &str)> {
                 .take_while(|w| *w != period)
                 .any(|w| w.parse::<u32>().is_ok())
         {
-            result.push((*n, *unit, *period));
+            result.push((i, *n, *unit, *period));
         }
     }
     result
@@ -45,8 +45,12 @@ fn rates(text: &str) -> Vec<(&str, &str, &str)> {
 // remaining subject words, including qualifications after the rate.
 // Ambiguous legacy wording is safer left visible.
 fn subject<'a>(text: &'a str, unit: &str, period: &str) -> HashSet<&'a str> {
+    // A device number may itself equal a quota. Skip only rate positions.
+    let quantities: HashSet<_> = rates(text).into_iter().map(|r| r.0).collect();
     text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty() && w.parse::<u32>().is_err())
+        .filter(|w| !w.is_empty())
+        .enumerate()
+        .filter_map(|(i, word)| (!quantities.contains(&i)).then_some(word))
         .filter(|w| {
             !matches!(
                 *w,
@@ -103,10 +107,10 @@ pub(super) fn suppress_old_rates(
             };
             let next = rest.chars().take(400).collect::<String>();
             let replacements = rates(&next);
-            for (n, unit, period) in rates(retired) {
+            for (_, n, unit, period) in rates(retired) {
                 if !replacements
                     .iter()
-                    .any(|&(v, u, p)| u == unit && p == period && n != v)
+                    .any(|&(_, v, u, p)| u == unit && p == period && n != v)
                 {
                     continue;
                 }
@@ -130,7 +134,9 @@ pub(super) fn suppress_old_rates(
                         continue;
                     }
                     let text = old.content.to_lowercase();
-                    if !rates(&text).contains(&(n, unit, period))
+                    if !rates(&text)
+                        .iter()
+                        .any(|&(_, v, u, p)| (v, u, p) == (n, unit, period))
                         || subject(&text, unit, period) != scope
                     {
                         continue;
