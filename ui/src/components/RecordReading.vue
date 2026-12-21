@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, shallowRef } from "vue";
 import { SButton, SInput } from "@stuntrocket/ui";
-import { prepareReading, type ReadingPreview } from "@/api/continuity";
+import { prepareReading, type ContinuityReport, type ReadingPreview } from "@/api/continuity";
 import { remember } from "@/api/memory";
 import { memoryTimestamp } from "@/utils/memoryPresentation";
 
-const props = defineProps<{ namespace: string; factKey: string }>();
+const props = defineProps<{
+  namespace: string;
+  factKey: string;
+  history?: ContinuityReport["facts"];
+  loading?: boolean;
+}>();
 const emit = defineEmits<{
   cancel: [];
+  reload: [];
   recorded: [namespace: string, key: string, id: string | null];
 }>();
 const key = ref(props.factKey);
@@ -16,6 +22,15 @@ const source = ref("");
 const checked = ref("");
 const preview = shallowRef<ReadingPreview | null>(null);
 const busy = ref(false);
+const uncertain = ref(false);
+const checkedHistory = computed(() => !!preview.value && !props.loading
+  && props.history?.key === preview.value.metadata.fact_key);
+const inHistory = computed(() => {
+  const draft = preview.value;
+  return !!(draft && checkedHistory.value && props.history?.observations.some(item =>
+    !item.undated && item.source === draft.source && item.value === draft.metadata.value
+    && item.at === draft.metadata.observed_at));
+});
 const error = ref("");
 const ready = computed(() => key.value.trim() && value.value.trim() && source.value.trim());
 let active = true;
@@ -44,7 +59,8 @@ async function review() {
 
 async function confirm() {
   const draft = preview.value;
-  if (!active || !draft || busy.value || draft.namespace !== props.namespace) return;
+  if (!active || !draft || busy.value || draft.namespace !== props.namespace
+    || (uncertain.value && (!checkedHistory.value || inHistory.value))) return;
   busy.value = true;
   let id: string | null = null;
   try {
@@ -54,7 +70,8 @@ async function confirm() {
   } catch {
     // The remote write may have succeeded. Open history before any new attempt.
   } finally {
-    preview.value = null;
+    uncertain.value = !id;
+    if (id) preview.value = null;
     busy.value = false;
     if (active) emit("recorded", draft.namespace, draft.metadata.fact_key, id);
   }
@@ -68,7 +85,22 @@ async function confirm() {
       <p class="preview">{{ preview.content }}</p>
       <p class="note">Fact key · {{ preview.metadata.fact_key }}</p>
       <p class="note">Checked {{ memoryTimestamp(preview.metadata.observed_at) }} · Previous readings will stay in history.</p>
-      <div class="actions">
+      <template v-if="uncertain">
+        <p v-if="loading" role="status">Checking history for this reading…</p>
+        <p v-else-if="inHistory" role="status">History already shows this value at the same time.</p>
+        <p v-else-if="checkedHistory" role="alert">Save unconfirmed. Check the history below before retrying. The original time will stay the same.</p>
+        <p v-else role="alert">Save unconfirmed. Reload history before retrying.</p>
+        <div class="actions">
+          <SButton v-if="!loading && !checkedHistory" size="sm" :disabled="busy" @click="emit('reload')">Reload history</SButton>
+          <SButton v-if="checkedHistory && !inHistory" size="sm" :disabled="busy" @click="confirm">
+            {{ busy ? "Saving…" : "Retry save" }}
+          </SButton>
+          <SButton size="sm" variant="secondary" :disabled="busy || loading" @click="emit('cancel')">
+            {{ inHistory ? "Done" : "Discard preview" }}
+          </SButton>
+        </div>
+      </template>
+      <div v-else class="actions">
         <SButton size="sm" :disabled="busy" @click="confirm">{{ busy ? "Saving…" : "Save reading" }}</SButton>
         <SButton size="sm" variant="secondary" :disabled="busy" @click="preview = null">Edit</SButton>
         <SButton size="sm" variant="ghost" :disabled="busy" @click="emit('cancel')">Cancel</SButton>

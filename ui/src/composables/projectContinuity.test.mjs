@@ -2,6 +2,7 @@ import '../../test/setup.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createPinia, setActivePinia } from 'pinia';
+import { shallowReactive } from 'vue';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 import { mountSetup } from '../../test/setup.mjs';
 
@@ -196,12 +197,13 @@ const preview = {
 function form(t, handler, key = factKey) {
   const events = [], calls = [];
   mockIPC((cmd, args) => { calls.push([cmd, args]); return handler(cmd, args); });
-  const mounted = mountSetup(() => RecordReading.setup({ namespace: project, factKey: key },
+  const props = shallowReactive({ namespace: project, factKey: key });
+  const mounted = mountSetup(() => RecordReading.setup(props,
     { expose() {}, emit: (...args) => events.push(args) }));
   t.after(() => { mounted.unmount(); clearMocks(); });
   mounted.state.value.value = ' 30 attempts per day ';
   mounted.state.source.value = ' Settings ';
-  return { ...mounted, calls, events };
+  return { ...mounted, calls, events, props };
 }
 
 test('a new reading previews the exact checked value and writes once after confirmation', async t => {
@@ -255,6 +257,7 @@ test('an uncertain reply opens history and never retries the write automatically
   await state.confirm();
   await state.confirm();
   assert.equal(calls.length, 2);
+  assert.deepEqual(state.preview.value, preview);
   assert.deepEqual(events, [['recorded', project, factKey, null]]);
 });
 
@@ -270,9 +273,10 @@ test('a new reading locks project actions and reopens history for older or uncon
     assert.equal(state.pending.value, null);
     assert.equal(state.recording.value, true);
     await state.recorded(project, factKey, id);
-    assert.equal(state.recording.value, false);
+    assert.equal(state.recording.value, id === null);
     assert.equal(state.history.value, id !== 'new');
-    assert.match(state.message.value, id ? /saved/ : /unconfirmed/);
+    if (id) assert.match(state.message.value, /saved/);
+    else state.closeReading();
     assert.deepEqual(calls.at(-1), ['cmd_continuity', { namespace: project, factKey }]);
   }
   state.startReading();
@@ -283,4 +287,79 @@ test('a new reading locks project actions and reopens history for older or uncon
   assert.equal(state.factKey.value, '');
   assert.equal(state.message.value, '');
   assert.equal(state.report.value.namespace, 'project:other');
+});
+
+test('retry requires refreshed history and reuses the original preview and check time', async t => {
+  let writes = 0;
+  const { state, props, events, calls } = form(t, cmd => {
+    if (cmd === 'cmd_prepare_reading') return preview;
+    if (++writes === 1) throw Error('private diagnostic');
+    return { ...preview, id: 'retried' };
+  });
+  await state.review();
+  await state.confirm();
+  assert.deepEqual(state.preview.value, preview);
+  props.history = { key: 'other.key', observations: [] };
+  await state.confirm();
+  assert.equal(writes, 1);
+  props.history = { key: factKey, observations: [] };
+  await Promise.all([state.confirm(), state.confirm()]);
+  assert.equal(writes, 2);
+  assert.deepEqual(calls[2], calls[1]);
+  assert.deepEqual(events, [['recorded', project, factKey, null], ['recorded', project, factKey, 'retried']]);
+  assert.equal(state.preview.value, null);
+});
+
+test('a matching saved reading in history prevents a duplicate after a lost reply', async t => {
+  const { state, props, calls } = form(t, cmd => cmd === 'cmd_prepare_reading' ? preview : {});
+  await state.review();
+  await state.confirm();
+  props.history = { key: factKey, observations: [{
+    value: preview.metadata.value, at: preview.metadata.observed_at, source: preview.source, id: 'found',
+  }] };
+  await state.confirm();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(state.preview.value, preview);
+  assert.equal(state.inHistory.value, true);
+});
+
+test('a delayed fact selection keeps the picker available without showing the previous reading', async t => {
+  let finish;
+  const keys = [factKey, 'backup.interval', 'mac-studio.capture-limit'];
+  const data = key => ({ ...report(project), fact_keys: keys, facts: key
+    ? { key, current: key, observations: [{ id: key }] } : null });
+  const { state } = await mount(t, (cmd, args) => {
+    if (cmd !== 'cmd_continuity') return {};
+    if (args.factKey === keys[1]) return new Promise(done => { finish = done; });
+    return data(args.factKey);
+  });
+  await state.chooseFact(keys[0]);
+  const loading = state.chooseFact(keys[1]);
+  await flush();
+  assert.deepEqual(state.report.value?.fact_keys, keys);
+  assert.deepEqual(state.readings.value, []);
+  state.startReading();
+  assert.equal(state.recording.value, false);
+  await state.chooseFact(keys[2]);
+  finish(data(keys[1]));
+  await loading;
+  assert.equal(state.factKey.value, keys[2]);
+  assert.equal(state.facts.value.key, keys[2]);
+});
+
+test('an unsuccessful history read keeps an unconfirmed preview mounted until discard', async t => {
+  const { state, calls } = await mount(t, (cmd, args) => {
+    if (cmd !== 'cmd_continuity') return {};
+    if (args.factKey) throw Error('connection lost');
+    return { ...report(project), fact_keys: [] };
+  });
+  state.startReading();
+  await state.recorded(project, factKey, null);
+  assert.equal(state.report.value?.namespace, project);
+  assert.equal(state.recording.value, true);
+  assert.match(state.error.value, /Could not load/);
+  state.closeReading();
+  assert.equal(state.factKey.value, '');
+  assert.equal(state.locked.value, false);
+  assert.equal(calls.filter(([cmd]) => cmd === 'cmd_remember').length, 0);
 });

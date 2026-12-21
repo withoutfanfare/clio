@@ -58,12 +58,15 @@ function cancel() {
   remaining.value = "";
 }
 
-async function loadProject(notice = "") {
+async function loadProject(notice = "", keepPicker = false) {
   const current = ++request;
   const namespace = workspace.value;
   cancel();
-  report.value = null;
-  showAll.value = false;
+  // Leave the selector and any unconfirmed preview mounted. A previous
+  // reading must never appear under the newly selected key.
+  report.value = keepPicker && report.value?.namespace === namespace
+    ? { ...report.value, facts: null } : null;
+  if (!keepPicker) showAll.value = false;
   error.value = "";
   message.value = notice;
   loading.value = isProject(namespace);
@@ -86,21 +89,29 @@ function chooseFact(key: string | number) {
   if (locked.value || (key && !report.value?.fact_keys.includes(String(key)))) return;
   factKey.value = String(key);
   history.value = false;
-  return loadProject();
+  return loadProject("", true);
 }
 
 function startReading() {
-  if (locked.value || report.value?.namespace !== workspace.value) return;
+  if (loading.value || locked.value || report.value?.namespace !== workspace.value) return;
   message.value = "";
   recording.value = true;
 }
 
+function closeReading() {
+  recording.value = false;
+  if (report.value && !report.value.fact_keys.includes(factKey.value) && !facts.value?.observations.length) {
+    factKey.value = "";
+    report.value = { ...report.value, facts: null };
+  }
+}
+
 async function recorded(namespace: string, key: string, id: string | null) {
   if (!recording.value || namespace !== workspace.value || report.value?.namespace !== namespace) return;
-  recording.value = false;
+  recording.value = !id;
   factKey.value = key;
   history.value = true;
-  await loadProject(id ? "Reading saved." : "Save unconfirmed. Check the history before recording this value again.");
+  await loadProject(id ? "Reading saved." : "", true);
   if (id && workspace.value === namespace && facts.value?.current === id) history.value = false;
 }
 
@@ -116,12 +127,12 @@ function openReading(id: string) {
 }
 
 function choose(review: CommitmentReview, action: ReviewAction) {
-  if (locked.value || !report.value?.reviews.includes(review)) return;
+  if (loading.value || locked.value || !report.value?.reviews.includes(review)) return;
   pending.value = { review, action };
 }
 
 function openSource(review: CommitmentReview, source: "memory_id" | "evidence_id") {
-  if (locked.value || !report.value?.reviews.includes(review)) return;
+  if (loading.value || locked.value || !report.value?.reviews.includes(review)) return;
   const current = request;
   return store.openDrawer(review[source], {
     eligibleOnly: true,
@@ -208,8 +219,8 @@ onUnmounted(() => {
       <h3 v-if="report.reviews.length">Commitments to review ({{ report.reviews.length }})</h3>
       <p v-else>No commitments need review.</p>
       <article v-for="review in showAll ? report.reviews : report.reviews.slice(0, 1)" :key="review.memory_id">
-        <p><strong>{{ review.title }}</strong> <button class="source" :disabled="locked" @click="openSource(review, 'memory_id')">Open commitment</button></p>
-        <p>Evidence · {{ review.evidence }} <button class="source" :disabled="locked" @click="openSource(review, 'evidence_id')">Open evidence</button></p>
+        <p><strong>{{ review.title }}</strong> <button class="source" :disabled="locked || loading" @click="openSource(review, 'memory_id')">Open commitment</button></p>
+        <p>Evidence · {{ review.evidence }} <button class="source" :disabled="locked || loading" @click="openSource(review, 'evidence_id')">Open evidence</button></p>
         <p v-if="review.remaining">Possible remaining step · {{ review.remaining }}</p>
         <template v-if="pending?.review === review">
           <label v-if="pending.action === 'partial'">
@@ -227,9 +238,9 @@ onUnmounted(() => {
           </div>
         </template>
         <div v-else class="actions" role="group" :aria-label="`Review ${review.title}`">
-          <SButton size="sm" variant="secondary" :disabled="locked" @click="choose(review, 'keep')">Keep open</SButton>
-          <SButton size="sm" variant="secondary" :disabled="locked" @click="choose(review, 'partial')">Partly done</SButton>
-          <SButton size="sm" variant="secondary" :disabled="locked" @click="choose(review, 'resolve')">Mark complete</SButton>
+          <SButton size="sm" variant="secondary" :disabled="locked || loading" @click="choose(review, 'keep')">Keep open</SButton>
+          <SButton size="sm" variant="secondary" :disabled="locked || loading" @click="choose(review, 'partial')">Partly done</SButton>
+          <SButton size="sm" variant="secondary" :disabled="locked || loading" @click="choose(review, 'resolve')">Mark complete</SButton>
         </div>
       </article>
       <SButton v-if="report.reviews.length > 1" size="sm" variant="ghost" :aria-expanded="showAll"
@@ -239,7 +250,7 @@ onUnmounted(() => {
       <section class="facts" aria-label="Changing facts">
         <header>
           <h3>Changing facts</h3>
-          <SButton v-if="!recording" size="sm" variant="secondary" :disabled="locked" @click="startReading">
+          <SButton v-if="!recording" size="sm" variant="secondary" :disabled="locked || loading" @click="startReading">
             {{ factKey ? "Record new value" : "Track a fact" }}
           </SButton>
         </header>
@@ -256,7 +267,8 @@ onUnmounted(() => {
           </template>
         </div>
         <RecordReading v-if="recording" :key="workspace" :namespace="workspace" :fact-key="factKey"
-          @cancel="recording = false" @recorded="recorded" />
+          :history="facts" :loading="loading" @cancel="closeReading" @recorded="recorded" @reload="loadProject('', true)" />
+        <p v-if="loading && !recording" class="note" role="status">Loading readings…</p>
         <template v-if="facts">
           <p v-if="facts.status === 'conflicting'" role="alert">The evidence disagrees. Review the sources before using a value.</p>
           <p v-else-if="!facts.current" class="note">There is no reliable current value.</p>

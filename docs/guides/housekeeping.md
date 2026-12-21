@@ -36,8 +36,14 @@ source and time before choosing **Save reading**. The preview saves nothing.
 Select a recent fact and choose **Record new value** to add another reading
 under the same key. **Current** shows the best supported reading and its
 source. **History** includes up to 25 readings. An earlier check entered
-later keeps its original date. If a save is unconfirmed, check the history
-before trying again.
+later keeps its original date. Undated session reports show **Time unknown**
+and cannot replace a dated reading.
+
+If a save is unconfirmed, the preview stays open while Clio checks the
+history. Choose **Reload history** if the connection failed. If history
+already shows the same reading, choose **Done**. Otherwise check the
+entries before choosing **Retry save** to send the original value, source
+and time again. **Discard preview** closes the form without another write.
 
 When the strongest observations disagree, the panel shows the competing
 sources and leaves the current value blank. **Open source** checks that
