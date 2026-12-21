@@ -643,18 +643,16 @@ fn claim_terms(text: &str, words: &str, markers: &[String]) -> HashSet<String> {
             continue;
         }
         if end.is_some() {
-            if [
-                " mark ",
-                " treat ",
-                " consider ",
-                " is ",
-                " are ",
-                " only ",
-                " be ",
-            ]
-            .iter()
-            .any(|w| claim.contains(w))
-            {
+            // Require an assertion of completion before the time clause.
+            // Instructions such as "report as verified once ..." lack one.
+            if !markers.iter().any(|marker| {
+                claim.split_once(marker).is_some_and(|(before, _)| {
+                    matches!(
+                        before.split_whitespace().next_back(),
+                        Some("was" | "were" | "been" | "had" | "we" | "they" | "i")
+                    )
+                })
+            }) {
                 continue;
             }
             result.extend(terms(claim));

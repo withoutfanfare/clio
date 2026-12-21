@@ -307,6 +307,8 @@ fn time_clauses_preserve_completed_checks_and_replacements_but_not_instructions(
         "When copper invoice reconciliation is verified, notify finance.",
         "Copper invoice reconciliation is verified only if finance agrees.",
         "Mark copper invoice reconciliation verified once finance agrees.",
+        "Report the copper invoice reconciliation as verified once finance signs off.",
+        "Log copper invoice reconciliation as completed when finance signs off.",
         "Copper invoice reconciliation to be verified when finance agrees.",
         "Copper invoice reconciliation was verified unless the export failed.",
         "A separate release shipped. If copper invoice reconciliation is verified, notify finance.",

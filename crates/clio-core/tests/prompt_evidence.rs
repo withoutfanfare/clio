@@ -447,6 +447,8 @@ fn a_shorter_deployment_revision_can_omit_an_unambiguous_app_or_platform() {
         ("Parcel deployed cb8eb7c", true),
         ("iOS app version 5 deployed", true),
         ("Build 5 deployed", true),
+        ("Build deployed", false),
+        ("Parcel deployed", false),
         ("Parcel Android app version 5 deployed", false),
         ("Courier iOS app version 5 deployed", false),
         ("Courier build 5 deployed", false),
@@ -477,6 +479,32 @@ fn a_shorter_deployment_revision_can_omit_an_unambiguous_app_or_platform() {
             "{claim}"
         );
     }
+}
+
+#[test]
+fn old_platforms_can_prevent_inheritance_but_cannot_answer_a_current_question() {
+    let db = db::open_in_memory().unwrap();
+    put(
+        &db,
+        "fact",
+        "Android app version 3",
+        "runtime",
+        "2026-12-11T12:00:00Z",
+        "mobile",
+    );
+    let ios = put(
+        &db,
+        "fact",
+        "iOS app version 4",
+        "runtime",
+        "2026-12-14T12:00:00Z",
+        "mobile",
+    );
+    put(&db, "fact", "build 9", "runtime", NOW, "mobile");
+    let items = automatic(&db, "Which Parcel iOS app version is deployed?");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].memory_id, ios);
+    assert!(automatic(&db, "Which Parcel Android app version is deployed?").is_empty());
 }
 
 #[test]
@@ -542,6 +570,8 @@ fn a_subject_year_does_not_turn_a_current_deployment_into_history() {
     }
     for query in [
         "Which Parcel build deployed in 2025?",
+        "Which Parcel build deployed before 2026?",
+        "Which Parcel build deployed in late 2025?",
         "In 2025, which Parcel build shipped?",
         "Which Parcel build deployed in November 2025?",
         "Which Parcel build deployed on 15 November 2025?",

@@ -525,19 +525,20 @@ stored record unchanged.
 
 The 72-hour limit still applies to “Which build is deployed for the 2025
 tax rules?” To ask about an older release, date the deployment itself,
-for example “Which build ran in 2025?”
+for example “Which build ran in late 2025?”
 
 When matching privacy guidance for an image of a list, Clio distinguishes
 the people listed from the recipient. Sharing a passenger manifest with
-staff can surface the passenger rule. An explicit staff manifest needs
-guidance that applies to staff.
+staff can surface the passenger rule. Clio only applies a group-specific
+rule when it recognises the same group in the question.
 
 Give each observation its own `source_ref` to keep separate records.
 Reuse a `fact_key` in `metadata` for one fact in one environment.
 Current-state queries can find a newer observation by key even when its
-wording has changed. A short build update can omit the app or platform
-if earlier eligible evidence identifies it unambiguously. Use separate
-keys for different products and platforms.
+wording has changed. A short update that identifies a build can omit the
+app or platform if current evidence identifies it unambiguously. Older
+reports for another platform can still flag a shared key as ambiguous.
+Use separate keys for different products and platforms.
 
 ```json
 {

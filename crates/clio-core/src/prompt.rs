@@ -151,17 +151,20 @@ impl Disclosure {
         .enumerate()
         .filter_map(|(i, aliases)| any(tokens, aliases).then_some(i))
         .collect();
-        (group.is_some() || !fields.is_empty() || any(tokens, &["contacts", "personal", "people"]))
-            .then_some(Self {
-                group,
-                fields,
-                open_fields,
-                recipient,
-            })
+        (group.is_some()
+            || !fields.is_empty()
+            || (open_fields && tokens.contains("directory"))
+            || any(tokens, &["contacts", "personal", "people"]))
+        .then_some(Self {
+            group,
+            fields,
+            open_fields,
+            recipient,
+        })
     }
 
     fn compatible(&self, rule: &Self) -> bool {
-        self.group.zip(rule.group).is_none_or(|(a, b)| a == b)
+        rule.group.is_none_or(|group| self.group == Some(group))
             && (self.open_fields || !self.fields.is_empty())
             && self.fields.is_subset(&rule.fields)
             && self
@@ -219,18 +222,20 @@ fn dated_in_past(parts: &[&str], current_year: i32) -> bool {
         .iter()
         .any(|w| matches!(*w, "is" | "are" | "has" | "have"));
     parts.iter().enumerate().any(|(i, word)| {
-        if word.len() != 4
-            || !word
-                .parse::<i32>()
-                .is_ok_and(|y| (1900..current_year).contains(&y))
-        {
+        let Ok(year) = word.parse::<i32>() else {
+            return false;
+        };
+        if word.len() != 4 || !(1900..=current_year).contains(&year) {
+            return false;
+        }
+        if year == current_year && parts[..i].last() != Some(&"before") {
             return false;
         }
         let before = match &parts[..i] {
             [
                 before @ ..,
-                "january" | "february" | "march" | "april" | "may" | "june" | "july" | "august"
-                | "september" | "october" | "november" | "december",
+                "early" | "mid" | "late" | "january" | "february" | "march" | "april" | "may"
+                | "june" | "july" | "august" | "september" | "october" | "november" | "december",
             ] => before,
             before => before,
         };
@@ -631,9 +636,11 @@ impl Intent {
     }
 
     pub(crate) fn prioritise(&self, found: &mut Vec<(Memory, &str)>, named: &HashSet<String>) {
+        let qualified = !self.app_targets.is_empty() || !self.platforms.is_empty();
         if self.current {
             found.retain(|(m, _)| {
-                current_evidence(m, self.now, self.runtime)
+                // Check qualified builds for conflicting targets before ageing them out.
+                (qualified || current_evidence(m, self.now, self.runtime))
                     && (!(self.activation || self.runtime)
                         || m.kind != "task"
                         || named.contains(&m.id))
@@ -692,7 +699,6 @@ impl Intent {
             .collect();
         // Re-rank the whole candidate window before budgeting. An old direct
         // match must be able to beat recent partial matches on a history query.
-        let qualified = !self.app_targets.is_empty() || !self.platforms.is_empty();
         let mut first_match = HashMap::new();
         let mut ambiguous = HashSet::new();
         let mut targets = HashMap::new();
@@ -726,6 +732,7 @@ impl Intent {
                 let hits = if !qualified {
                     subject.intersection(&text).count()
                 } else {
+                    let current = current_evidence(m, self.now, true);
                     let direct = (self.app_targets.is_empty()
                         || !self.app_targets.is_disjoint(&text))
                         && (self.platforms.is_empty() || !self.platforms.is_disjoint(&text));
@@ -733,13 +740,16 @@ impl Intent {
                         let other_platform = PLATFORMS
                             .iter()
                             .any(|&p| text.contains(p) && !self.platforms.contains(p));
-                        if direct && !other_platform {
+                        if other_platform || (!direct && !self.abbreviated_build(&text)) {
+                            ambiguous.insert(key.to_owned());
+                        } else if current && direct {
                             let at = observed_at(m);
                             let first = first_match.entry(key.to_owned()).or_insert(at);
                             *first = (*first).min(at);
-                        } else if !self.abbreviated_build(&text) {
-                            ambiguous.insert(key.to_owned());
                         }
+                    }
+                    if !current {
+                        continue;
                     }
                     usize::from(direct)
                 };
@@ -790,11 +800,15 @@ impl Intent {
         // only when the earlier observations identify a single target.
         if qualified {
             found.retain(|(m, _)| {
-                targets[&m.id] > 0
-                    || fact_key(m).is_some_and(|key| {
-                        !ambiguous.contains(key)
-                            && first_match.get(key).is_some_and(|at| observed_at(m) > *at)
-                    })
+                let Some(hits) = targets.get(&m.id) else {
+                    return false;
+                };
+                *hits > 0
+                    || (numbered_build(m)
+                        && fact_key(m).is_some_and(|key| {
+                            !ambiguous.contains(key)
+                                && first_match.get(key).is_some_and(|at| observed_at(m) > *at)
+                        }))
             });
         }
         if self.current {
@@ -986,6 +1000,36 @@ fn commit_id(token: &str) -> bool {
     (7..=40).contains(&token.len())
         && token.bytes().all(|b| b.is_ascii_hexdigit())
         && token.bytes().any(|b| b.is_ascii_digit())
+}
+
+// Ranking words discard single digits. Check the original observation so
+// "Build 5 deployed" can replace a version but "Build deployed" cannot.
+fn numbered_build(m: &Memory) -> bool {
+    std::iter::once(m.content.as_str())
+        .chain(m.title.as_deref())
+        .chain(m.summary.as_deref())
+        .any(|text| {
+            let mut label = false;
+            for token in text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+            {
+                if commit_id(token)
+                    || (label && token.parse::<u64>().is_ok())
+                    || token
+                        .strip_prefix(['v', 'V'])
+                        .is_some_and(|n| n.parse::<u64>().is_ok())
+                {
+                    return true;
+                }
+                label = matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "version" | "build" | "revision" | "release"
+                );
+            }
+            false
+        })
+        || revision(m)
 }
 
 fn revision(m: &Memory) -> bool {

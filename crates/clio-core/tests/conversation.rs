@@ -214,6 +214,14 @@ fn personal_information_rules_must_match_the_group_field_and_recipient() {
         (passenger, staff_query),
         (staff, traveller),
         (
+            "Redact passenger names in a directory screenshot before sharing it with staff.",
+            "Should I redact names in a contractor directory screenshot before sharing it with staff?",
+        ),
+        (
+            "Redact passenger names in a directory screenshot before sharing it with staff.",
+            "What should I redact in a contractor directory screenshot before sharing it with staff?",
+        ),
+        (
             "Redact staff names on a manifest screenshot before sharing it with staff.",
             "What should I redact on the manifest screenshot before sharing it with staff?",
         ),
