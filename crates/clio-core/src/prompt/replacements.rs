@@ -41,6 +41,41 @@ fn rates(text: &str) -> Vec<(&str, &str, &str)> {
     result
 }
 
+// The number and unit alone cannot identify a policy. Compare the
+// remaining subject words, including qualifications after the rate.
+// Ambiguous legacy wording is safer left visible.
+fn subject<'a>(text: &'a str, unit: &str, period: &str) -> HashSet<&'a str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && w.parse::<u32>().is_err())
+        .filter(|w| {
+            !matches!(
+                *w,
+                "a" | "an"
+                    | "the"
+                    | "has"
+                    | "have"
+                    | "is"
+                    | "was"
+                    | "are"
+                    | "of"
+                    | "per"
+                    | "limit"
+                    | "allows"
+                    | "receive"
+                    | "original"
+                    | "previous"
+                    | "old"
+                    | "new"
+                    | "now"
+                    | "supersedes"
+                    | "replaces"
+            )
+        })
+        .map(|w| w.strip_suffix('s').unwrap_or(w))
+        .filter(|w| *w != unit && *w != period)
+        .collect()
+}
+
 pub(super) fn suppress_old_rates(
     found: &mut Vec<(Memory, &str)>,
     named: &HashSet<String>,
@@ -75,6 +110,10 @@ pub(super) fn suppress_old_rates(
                 {
                     continue;
                 }
+                let scope = subject(&body, unit, period);
+                if scope.is_empty() {
+                    continue;
+                }
                 let topic = words(&body);
                 for (old, _) in found.iter() {
                     if new.namespace != old.namespace
@@ -91,7 +130,9 @@ pub(super) fn suppress_old_rates(
                         continue;
                     }
                     let text = old.content.to_lowercase();
-                    if !rates(&text).contains(&(n, unit, period)) {
+                    if !rates(&text).contains(&(n, unit, period))
+                        || subject(&text, unit, period) != scope
+                    {
                         continue;
                     }
                     let prior = words(&text);

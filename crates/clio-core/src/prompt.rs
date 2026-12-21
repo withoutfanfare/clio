@@ -148,7 +148,8 @@ impl Disclosure {
             | [
                 ..,
                 "|" | "a" | "an" | "the" | "our" | "my" | "your" | "this" | "that" | "any" | "each"
-                | "every" | "all" | "on" | "in" | "of" | "from" | "and" | "or",
+                | "every" | "all" | "on" | "in" | "of" | "from" | "and" | "or" | "attached"
+                | "enclosed" | "uploaded",
             ] => None,
             [.., word] if REDACTION.contains(word) || SHARING.contains(word) => None,
             [.., qualifier] => Some(*qualifier),
@@ -164,18 +165,25 @@ impl Disclosure {
                     }
                     _ => {}
                 }
-                subject_before(i).or_else(|| {
-                    if parts[i] == "manifest" {
-                        return Some("passenger");
-                    }
-                    parts
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, word)| FIELDS.iter().any(|aliases| aliases.contains(word)))
-                        .find_map(|(i, _)| subject_before(i))
-                })
+                subject_before(i)
+                    .or_else(|| {
+                        parts
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, word)| FIELDS.iter().any(|aliases| aliases.contains(word)))
+                            .find_map(|(i, _)| subject_before(i))
+                    })
+                    .or((parts[i] == "manifest").then_some("passenger"))
             })
-            .map(str::to_owned);
+            .map(|group| {
+                // Treat "contractors' directory" and "directory of contractors"
+                // like "contractor directory", without shortening "business".
+                group
+                    .strip_suffix('s')
+                    .filter(|stem| stem.len() > 2 && !stem.ends_with(['s', 'u', 'i']))
+                    .unwrap_or(group)
+                    .to_owned()
+            });
         // An empty set of recognised fields is not a wildcard. Only a
         // question asking what to hide can use a field-specific rule.
         let open_fields = parts.iter().enumerate().any(|(i, word)| {
@@ -260,6 +268,20 @@ const PLATFORMS: &[&str] = &["ios", "android", "windows", "macos", "linux", "ipa
 // A year can be part of a build number or the name of the feature it ships.
 // Only a date phrase such as "in 2025" or "during March 2025" dates the event.
 fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
+    // A date can follow the deployment itself or its destination.
+    // Do not attach a feature's introduction date to the deployment.
+    let event = |context: &[&str]| {
+        matches!(
+            context,
+            [] | [.., "ran" | "deployed" | "installed" | "shipped"]
+                | [
+                    ..,
+                    "ran" | "deployed" | "installed" | "shipped",
+                    "in" | "on" | "to" | "at",
+                    _
+                ]
+        )
+    };
     // Preserve the separators to validate a calendar date before treating
     // "deployed on 2025-11-15" as history, including earlier this year.
     if query.contains('-') {
@@ -270,7 +292,7 @@ fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
         let format = time::macros::format_description!("[year]-[month]-[day]");
         if dated.windows(2).enumerate().any(|(i, pair)| {
             pair[0] == "on"
-                && (i == 0 || matches!(dated[i - 1], "ran" | "deployed" | "installed" | "shipped"))
+                && event(&dated[..i])
                 && time::Date::parse(pair[1], format).is_ok_and(|day| day < today)
         }) {
             return true;
@@ -299,24 +321,26 @@ fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
                 "[day padding:none] [month repr:long case_sensitive:false] [year]"
             );
             if let Ok(date) = time::Date::parse(&format!("{day} {month} {year}"), format) {
-                return date < today
-                    && matches!(
-                        context.last(),
-                        None | Some(&("ran" | "deployed" | "installed" | "shipped"))
-                    );
+                return date < today && event(context);
             }
         }
-        if year == current_year && parts[..i].last() != Some(&"before") {
+        let mut before = &parts[..i];
+        if let [prefix @ .., month] = before {
+            let format = time::macros::format_description!(
+                "[month repr:long case_sensitive:false] [year]-[day]"
+            );
+            if let Ok(start) = time::Date::parse(&format!("{month} {year}-01"), format) {
+                if start > today {
+                    return false;
+                }
+                before = prefix;
+            } else if matches!(*month, "early" | "mid" | "late") && year != current_year {
+                before = prefix;
+            }
+        }
+        if year == current_year && before.last() != Some(&"before") {
             return false;
         }
-        let before = match &parts[..i] {
-            [
-                before @ ..,
-                "early" | "mid" | "late" | "january" | "february" | "march" | "april" | "may"
-                | "june" | "july" | "august" | "september" | "october" | "november" | "december",
-            ] => before,
-            before => before,
-        };
         let context = match before {
             [rest @ .., "in" | "during" | "by" | "before" | "throughout"]
             | [rest @ .., "as", "of"] => rest,
@@ -324,12 +348,7 @@ fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
         };
         // In a present-tense question, "rules introduced in 2025" dates
         // the rules. Accept a leading date or one attached to the verb.
-        !present
-            || context.is_empty()
-            || matches!(
-                context.last(),
-                Some(&("ran" | "deployed" | "installed" | "shipped"))
-            )
+        !present || event(context)
     })
 }
 
@@ -431,6 +450,7 @@ pub(crate) struct Intent {
     safety: bool,
     quantity: bool,
     reading_target: Vec<String>,
+    reading_owners: Vec<Vec<String>>,
     read_only: bool,
     expansion: Vec<&'static str>,
     disclosure: Option<Disclosure>,
@@ -491,6 +511,8 @@ impl Intent {
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty())
             .collect();
+        let before_after = parts.windows(3).any(|w| w == ["before", "and", "after"]);
+        let comparison = comparison || before_after;
         let deployment = parts
             .iter()
             .position(|word| matches!(*word, "deployed" | "installed" | "running"));
@@ -519,6 +541,7 @@ impl Intent {
                         &tokens,
                         &["limit", "limits", "reading", "readings", "values"],
                     ))
+                || before_after
                 || (comparison && years >= 2)
                 || (years > 0 && any(&tokens, &["back", "did", "between"]))
                 || (years > 0
@@ -726,6 +749,7 @@ impl Intent {
             terms,
             quantity,
             reading_target: relevance::reading_target(&parts),
+            reading_owners: relevance::reading_owners(&parts),
             expansion,
             read_only,
             app_targets,
@@ -1012,7 +1036,7 @@ impl Intent {
                 // number that happens to occur in a matching note.
                 let measure = measured_unit(&m.content, &self.terms);
                 let rate = self.supports_rate(m);
-                if measure || text.iter().any(|s| s.parse::<u32>().is_ok()) {
+                if measure || rate || text.iter().any(|s| s.parse::<u32>().is_ok()) {
                     hits += 1;
                 }
                 if (measure || rate) && authority(m).0 >= 2 && current_evidence(m, self.now, false)

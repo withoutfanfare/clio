@@ -614,6 +614,8 @@ fn a_subject_year_does_not_turn_a_current_deployment_into_history() {
         "Which Parcel build is deployed for rules introduced on 2025-11-15?",
         "Which Parcel build deployed on 2025-02-29?",
         "Which Parcel build deployed on 2025-13-01?",
+        "Which Parcel build shipped to production on 2025-13-01?",
+        "Which Parcel build shipped to production on 29 February 2025?",
         "Which Parcel build deployed on 2025-11?",
         "Which Parcel build deployed on 2026-12-16?",
         "Which Parcel build deployed on February 29, 2025?",
@@ -629,6 +631,7 @@ fn a_subject_year_does_not_turn_a_current_deployment_into_history() {
         "Which Parcel build deployed in 2025?",
         "Which Parcel build deployed on Atlas in 2025?",
         "Which Parcel build deployed before 2026?",
+        "Which Parcel build deployed before March 2026?",
         "Which Parcel build deployed in late 2025?",
         "In 2025, which Parcel build shipped?",
         "Which Parcel build deployed in November 2025?",
@@ -949,4 +952,115 @@ fn requested_unit_beats_an_earlier_count_of_related_checks() {
         "How many reservations can I make before boarding each ferry?",
     );
     assert!(items[0].content.contains("47 reservations per day"));
+}
+
+#[test]
+fn a_dated_destination_does_not_make_a_historical_build_current() {
+    let db = db::open_in_memory().unwrap();
+    let old = put(
+        &db,
+        "fact",
+        "build 4 to production",
+        "runtime",
+        "2025-11-15T12:00:00Z",
+        "web",
+    );
+    put(&db, "fact", "build 5 to production", "runtime", NOW, "web");
+    for query in [
+        "Which build shipped to production on 2025-11-15?",
+        "Which Parcel build deployed to production on 15 November 2025?",
+        "Which Parcel build was installed in production on November 15, 2025?",
+    ] {
+        let items = automatic(&db, query);
+        assert!(
+            items
+                .iter()
+                .any(|m| m.memory_id == old && m.reason.contains("historical")),
+            "{query}: {items:?}"
+        );
+    }
+}
+
+#[test]
+fn a_matching_passage_must_keep_the_binding_rule() {
+    for (summary, content, fits) in [
+        (
+            Some("Encrypt exports before uploading."),
+            "Keep export receipts for 90 days.".into(),
+            true,
+        ),
+        (
+            Some("Encrypt exports before uploading."),
+            format!(
+                "See the handbook. {} Keep export receipts for 90 days.",
+                "Refer to the guide. ".repeat(30)
+            ),
+            true,
+        ),
+        (
+            Some("Encrypt exports before uploading."),
+            format!(
+                "See the handbook. {} keep export receipts for 90 days.",
+                "For each task ".repeat(55)
+            ),
+            false,
+        ),
+        (
+            None,
+            format!(
+                "Owner approval is required. {} keep export receipts for 90 days.",
+                "For each task ".repeat(55)
+            ),
+            false,
+        ),
+        (
+            None,
+            format!(
+                "Owner approval is required. Keep export receipts for 90 days. {}",
+                "Refer to the guide. ".repeat(30)
+            ),
+            true,
+        ),
+    ] {
+        let db = db::open_in_memory().unwrap();
+        let input = serde_json::from_value(json!({
+            "namespace":NS,"kind":"constraint","title":"Export retention","summary":summary,
+            "content":content,"importance":5
+        }))
+        .unwrap();
+        repository::remember(&db, &input, &Default::default()).unwrap();
+        let items = automatic(&db, "How long must we keep export receipts?");
+        assert_eq!(items.len(), 1);
+        let excerpt = &items[0].content;
+        assert!(
+            excerpt.starts_with(summary.unwrap_or("Owner approval is required.")),
+            "{excerpt}"
+        );
+        assert_eq!(excerpt.contains("90 days"), fits, "{excerpt}");
+    }
+}
+
+#[test]
+fn asking_about_erasing_an_account_keeps_the_approval_rule() {
+    for importance in [4, 5] {
+        let db = db::open_in_memory().unwrap();
+        let input = serde_json::from_value(json!({
+            "namespace":NS, "kind":"constraint", "importance":importance,
+            "content":"Before deleting an account, wait for written approval from the owner."
+        }))
+        .unwrap();
+        let rule = repository::remember(&db, &input, &Default::default()).unwrap();
+        for query in [
+            "How long must I wait before erasing an account?",
+            "How long before an account can be erased?",
+        ] {
+            assert!(
+                automatic(&db, query).iter().any(|r| r.memory_id == rule.id),
+                "{query}"
+            );
+        }
+        if importance == 5 {
+            assert!(!automatic(&db, "How long should I wait for account approval?").is_empty());
+        }
+    }
 }

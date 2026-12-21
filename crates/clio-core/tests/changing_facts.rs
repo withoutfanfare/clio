@@ -605,3 +605,141 @@ fn a_busy_fact_cannot_crowd_other_visible_keys_out_of_the_picker() {
         vec![EAST, WEST]
     );
 }
+
+#[test]
+fn an_unsigned_value_cannot_be_read_from_a_negative_quantity() {
+    for sign in ["-", "−"] {
+        let raw = json!([{"content":format!("The storage temperature is {sign}10 °C."), "kind":"fact", "value":"10 °C",
+            "evidence":"observation", "observed_at":date(1), "fact_key":"hold.temperature"}]);
+        assert!(
+            parse_distillation(&raw.to_string()).unwrap()[0]
+                .observation
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn regular_topic_briefs_do_not_repeat_an_unchanged_answer() {
+    let db = db::open_in_memory().unwrap();
+    let west = reading(&db, WEST, 12, &date(8), "west");
+    let changed = reading(&db, EAST, 16, &date(7), "first");
+    for h in 1..=5 {
+        reading(&db, EAST, 12, &date(h), &format!("east-{h}"));
+    }
+    let manual = |query: &str| {
+        clio_core::assembly::build_resume_brief(
+            &db,
+            &ResumeRequest {
+                namespace: Some(NS.into()),
+                query: Some(query.into()),
+                max_items: 8,
+                char_budget: Some(3500),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .sections
+        .into_iter()
+        .flat_map(|section| section.items)
+        .map(|m| m.memory_id)
+        .collect::<Vec<_>>()
+    };
+    let topic = manual("Ferry luggage allowance");
+    assert_eq!(topic.len(), 3, "{topic:?}");
+    assert!(topic.contains(&west) && topic.contains(&changed));
+    assert!(manual("Compare the previous ferry luggage allowance readings").len() > 3);
+}
+
+#[test]
+fn a_policy_comparison_preserves_readings_on_both_sides_of_the_change() {
+    let db = db::open_in_memory().unwrap();
+    let old = reading(&db, EAST, 12, &date(150), "first");
+    let new = reading(&db, EAST, 15, &date(2), "second");
+    let got = auto(
+        &db,
+        "Compare the ferry luggage allowance before and after the policy change",
+    );
+    assert!(got.contains(&old) && got.contains(&new), "{got:?}");
+}
+
+#[test]
+fn rates_for_different_groups_are_not_replacements() {
+    for (old, new) in [
+        (
+            "Under the ferry voucher policy children receive 8 tickets per week.",
+            "The adult ferry voucher policy supersedes 8 tickets per week. The limit is 17 tickets per week.",
+        ),
+        (
+            "The ferry voucher policy for children has an 8 ticket limit per week.",
+            "The adult ferry voucher policy supersedes 8 tickets per week. The limit is 17 tickets per week.",
+        ),
+        (
+            "The ferry voucher policy allows 8 tickets per week for children.",
+            "The ferry voucher policy supersedes 8 tickets per week for adults. The limit is 17 tickets per week.",
+        ),
+        (
+            "The ferry voucher policy has an 8 ticket limit per week.",
+            "The adult ferry voucher policy supersedes 8 tickets per week. The limit is 17 tickets per week.",
+        ),
+    ] {
+        let db = db::open_in_memory().unwrap();
+        for (content, at, evidence) in [
+            (old, date(6), "observation"),
+            (new, date(2), "documentation"),
+        ] {
+            let input = serde_json::from_value(json!({"content":content, "kind":"fact","namespace":NS,"source":"guide","source_ref":content,
+                "metadata":{"evidence":evidence,"observed_at":at}})).unwrap();
+            repository::remember(&db, &input, &Default::default()).unwrap();
+        }
+        assert_eq!(
+            auto(&db, "What is the ferry voucher policy limit?").len(),
+            2,
+            "{old}"
+        );
+    }
+}
+
+#[test]
+fn explicit_device_questions_match_each_named_owner_independently() {
+    let db = db::open_in_memory().unwrap();
+    let save = |key, value| {
+        let input =
+            continuity::prepare_reading(NS, key, value, "Subscription settings", Some(&date(1)))
+                .unwrap();
+        repository::remember(&db, &input, &Default::default())
+            .unwrap()
+            .id
+    };
+    let mini = save("mac-mini.capture-limit", "30 attempts per day");
+    assert!(auto(&db, "What is the capture limit on the Studio per day?").is_empty());
+    assert_eq!(
+        auto(&db, "What is the capture limit on the mini per day?"),
+        [mini]
+    );
+    let pro = save("macbook-pro.capture-limit", "110 attempts per day");
+    assert!(
+        auto(
+            &db,
+            "How many capture attempts per day does the MacBook Air allow?"
+        )
+        .is_empty()
+    );
+    assert!(
+        auto(
+            &db,
+            "How many capture attempts per day are allowed on the MacBook Air?"
+        )
+        .is_empty()
+    );
+    let base = save("macbook.capture-limit", "60 attempts per day");
+    for q in [
+        "Compare the capture limits on the MacBook and MacBook Pro",
+        "Compare the MacBook and MacBook Pro capture limits",
+    ] {
+        let got = auto(&db, q);
+        assert_eq!(got.len(), 2, "{q}: {got:?}");
+        assert!(got.contains(&pro) && got.contains(&base), "{q}");
+    }
+    assert_eq!(auto(&db, "What is the MacBook Pro capture limit?"), [pro]);
+}

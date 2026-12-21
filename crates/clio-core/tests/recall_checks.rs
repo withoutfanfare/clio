@@ -44,7 +44,7 @@ fn distinguishes_an_omission_from_a_poor_excerpt_without_training_or_rating() {
     let m = store(
         &db,
         A,
-        "The cartons are frostproof. Standard capacity is 110 or 10.7 kg. A bale costs 2,500. Épicerie.",
+        "The cartons are frostproof. Standard capacity is 110 or 10.7 kg. A bale costs 2,500. Store at -18 °C, −14 °C or +11 °C. Épicerie.",
         false,
     );
     let writes = db.total_changes();
@@ -58,7 +58,12 @@ fn distinguishes_an_omission_from_a_poor_excerpt_without_training_or_rating() {
     let missed = run(&db, other, "épicerie");
     assert_eq!((missed.outcome, missed.position), (Outcome::Missed, None));
     assert_eq!(missed.source.unwrap().memory_id, m.id);
-    for phrase in ["10", "7", "proof", "FROST", "10.70", "500", "2"] {
+    for phrase in ["-18 °C", "−14 °C", "+11 °C"] {
+        assert_eq!(run(&db, other, phrase).outcome, Outcome::Missed);
+    }
+    for phrase in [
+        "10", "7", "proof", "FROST", "10.70", "500", "2", "18 °C", "14 °C", "11 °C",
+    ] {
         assert_eq!(run(&db, other, phrase).outcome, Outcome::NotFound);
     }
     assert_eq!(db.total_changes(), writes);

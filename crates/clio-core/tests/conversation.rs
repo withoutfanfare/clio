@@ -254,6 +254,10 @@ fn personal_information_rules_must_match_the_group_field_and_recipient() {
             "Should I mask names on the supplier manifest photo before sharing it with staff?",
         ),
         (
+            "Redact contractor names in a manifest screenshot before sharing it with staff.",
+            "Should I redact passenger names in a manifest screenshot before sharing it with staff?",
+        ),
+        (
             "Mask names on a contractor manifest photo before sharing it with staff.",
             "Should I mask names on a passenger manifest photo before sharing it with staff?",
         ),
@@ -384,6 +388,22 @@ fn a_note_mentioning_the_register_does_not_block_the_rule_retry() {
 #[test]
 fn disclosure_checks_all_fields_and_skips_prepositions_inside_purpose_clauses() {
     for (rule, question) in [
+        (
+            "Redact names in the attached directory screenshot before sharing it with payroll.",
+            "Should I redact names in the directory screenshot before sharing it with payroll?",
+        ),
+        (
+            "Redact names in a contractor directory screenshot before sharing it with payroll.",
+            "Should I redact names in the contractors' directory screenshot before sharing it with payroll?",
+        ),
+        (
+            "Redact names in a photo of the directory of contractors before sharing it with payroll.",
+            "Should I redact names in the contractor directory screenshot before sharing it with payroll?",
+        ),
+        (
+            "Redact contractor names in a manifest screenshot before sharing it with staff.",
+            "Should I redact names in a contractor manifest screenshot before sharing it with staff?",
+        ),
         (
             "Redact contractor names in a directory screenshot before sharing it with staff.",
             "What should I redact in a contractor directory screenshot before sharing it with staff?",

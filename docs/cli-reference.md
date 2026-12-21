@@ -545,7 +545,9 @@ about a limit. Mixed requests involving deletion retain their safeguards.
 A matching passage can replace a generic summary or opening paragraph.
 Clio selects up to 400 characters around the matching sentence, including
 nearby qualifications where space allows. The request budget can shorten
-it further. The source stays intact.
+it further. A matching constraint keeps its summary or opening rule. If
+the matching sentence will not fit alongside it, Clio keeps the original
+excerpt. The source stays intact.
 
 Historical questions can retrieve older evidence. Automatic knowledge skips
 muted, disputed and stale records even for historical questions. Ordinary
@@ -557,8 +559,8 @@ stored record unchanged.
 
 The 72-hour limit still applies to “Which build is deployed for the 2025
 tax rules?” To ask about an older release, date the deployment itself,
-for example “Which build ran in late 2025?” or “Which build deployed on
-2025-11-15?”
+for example “Which build ran before March 2026?” or “Which build shipped
+to production on 2025-11-15?”
 
 When matching privacy guidance for an image of a list, Clio distinguishes
 the people listed from the recipient. Sharing a passenger manifest with
@@ -569,9 +571,14 @@ Give each observation its own `source_ref` to keep separate records.
 Reuse a `fact_key` in `metadata` for one fact in one environment.
 Automatic questions about a setting can find a newer observation by key
 even when its wording has changed. A request for history still reaches
-the earlier values. When a stronger dated source explicitly replaces a
-legacy rate, Clio can omit the earlier rate from current answers. A short update that identifies a build can omit the
-app or platform if current evidence identifies it unambiguously. If you
+the earlier values. In a manual topic brief, repeated readings of the same
+key and value share one slot. Ask for a before-and-after comparison to
+see the observations separately. Clio can omit an older rate when a
+stronger dated source explicitly replaces it for the same group and
+subject.
+
+A short update that identifies a build can omit the app or platform
+if current evidence identifies it unambiguously. If you
 ask for the Parcel app version and only iOS appears under that key,
 “Build 5 deployed” can update “Parcel iOS app version 4”. Even an older
 Android report under the same key makes that shorthand ambiguous.

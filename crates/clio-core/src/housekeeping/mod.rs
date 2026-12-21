@@ -623,16 +623,34 @@ fn claim_terms(text: &str, words: &str, markers: &[String]) -> HashSet<String> {
         return HashSet::new();
     }
     let uncertain = |s: &str| {
-        [" if ", " unless ", " whether "]
-            .iter()
-            .any(|w| s.contains(w))
+        [
+            " if ",
+            " unless ",
+            " whether ",
+            " would have ",
+            " could have ",
+            " should have ",
+            " might have ",
+            " may have ",
+        ]
+        .iter()
+        .any(|w| s.contains(w))
     };
     if !uncertain(words) && !words.contains(" when ") && !words.contains(" once ") {
         return terms(text);
     }
     let mut result = HashSet::new();
-    // A line wrap can separate "If approved," from its instruction.
-    for sentence in text.split(['.', ';', '!']) {
+    // Keep wrapped instructions and versions such as "If v1.2 passes,"
+    // in the same sentence as the action they qualify.
+    let mut start = 0;
+    for end in text
+        .match_indices(['.', ';', '!'])
+        .filter(|(i, mark)| *mark != "." || text[*i + 1..].starts_with(char::is_whitespace))
+        .map(|(i, _)| i + 1)
+        .chain(std::iter::once(text.len()))
+    {
+        let sentence = &text[start..end];
+        start = end;
         let words = signal_words(sentence);
         if uncertain(&words) {
             continue;

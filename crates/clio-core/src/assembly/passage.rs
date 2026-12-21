@@ -129,6 +129,10 @@ pub(super) fn select(m: &Memory, query: &str, fallback: &str) -> Option<String> 
     }
     let mut excerpt = line.to_owned();
     if excerpt.chars().count() > RESUME_EXCERPT_CHARS {
+        // Cropping a rule could remove its condition or an exception.
+        if m.kind == "constraint" {
+            return None;
+        }
         // Half-overlapping windows retain phrases that straddle a boundary.
         // Work in characters and trim partial words at either end.
         let width = RESUME_EXCERPT_CHARS - 2;
@@ -152,6 +156,29 @@ pub(super) fn select(m: &Memory, query: &str, fallback: &str) -> Option<String> 
         }
         return (best.0 > 0).then_some(best.1);
     }
+    // A task match may replace the constraint's reserved excerpt. Always
+    // fund its binding summary or opening rule before optional context.
+    if m.kind == "constraint" {
+        let lead = m
+            .summary
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(lines[0]);
+        if !excerpt.starts_with(lead) {
+            let join = if i == 1 && lead == lines[0] {
+                " "
+            } else {
+                " … "
+            };
+            if sensitive(lead)
+                || lead.chars().count() + join.chars().count() + excerpt.chars().count()
+                    > RESUME_EXCERPT_CHARS
+            {
+                return None;
+            }
+            excerpt = format!("{lead}{join}{excerpt}");
+        }
+    }
     // Keep the contiguous qualifications around the best line. Prioritise
     // following exceptions and consequences over unrelated introductory text.
     for part in lines[i + 1..].iter().take(3) {
@@ -163,19 +190,8 @@ pub(super) fn select(m: &Memory, query: &str, fallback: &str) -> Option<String> 
         excerpt.push(' ');
         excerpt.push_str(part);
     }
-    if m.kind == "constraint" && i > 1 {
-        // Keep the opening rule alongside a qualification from later in
-        // the text. If both will not fit, keep the original safeguard.
-        let lead = m
-            .summary
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(lines[0]);
-        return (!sensitive(lead)
-            && lead.chars().count() + 3 + excerpt.chars().count() <= RESUME_EXCERPT_CHARS)
-            .then(|| format!("{lead} … {excerpt}"));
-    }
-    if let Some(before) = lines[..i].last()
+    if m.kind != "constraint"
+        && let Some(before) = lines[..i].last()
         && before.chars().count() + 1 + excerpt.chars().count() <= RESUME_EXCERPT_CHARS
         && !sensitive(before)
     {

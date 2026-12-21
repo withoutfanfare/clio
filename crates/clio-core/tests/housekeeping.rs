@@ -311,7 +311,14 @@ fn time_clauses_preserve_completed_checks_and_replacements_but_not_instructions(
         "Check whether receipts arrived. Copper invoice reconciliation was verified when finance closed the ledger.",
         "follow_up"
     ));
+    assert!(evidence(
+        "Copper invoice reconciliation has been verified once finance signed off.",
+        "follow_up"
+    ));
     for text in [
+        "If v1.2 is approved, reuse the verified copper invoice reconciliation.",
+        "Copper invoice reconciliation would have been verified once finance signed off.",
+        "Copper invoice reconciliation could have been verified.",
         "If finance approves,\nmark copper invoice reconciliation verified.",
         "Check whether\ncopper invoice reconciliation was verified.",
         "Once finance approves,\r\nmark copper invoice reconciliation as verified.",

@@ -27,9 +27,10 @@ pub(crate) fn contains_phrase(text: &str, phrase: &str) -> bool {
                     .strip_prefix(['.', ','])
                     .is_some_and(|s| s.starts_with(digit)))
             && !(phrase.starts_with(digit)
-                && before
-                    .strip_suffix(['.', ','])
-                    .is_some_and(|s| s.ends_with(digit)))
+                && (before.ends_with(['-', '−', '+'])
+                    || before
+                        .strip_suffix(['.', ','])
+                        .is_some_and(|s| s.ends_with(digit))))
     })
 }
 

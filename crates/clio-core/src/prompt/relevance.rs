@@ -31,6 +31,9 @@ pub(super) const MUTATIONS: &[&str] = &[
     "truncate",
     "prune",
     "erase",
+    "erased",
+    "erasing",
+    "erasure",
     "forget",
     "archive",
     "unarchive",
@@ -104,11 +107,91 @@ pub(crate) fn rate_positions(lower: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+fn without_period<'a>(parts: &'a [&'a str]) -> &'a [&'a str] {
+    match parts {
+        [
+            rest @ ..,
+            "in",
+            "attempts" | "requests" | "runs" | "calls",
+            "per",
+            "hour" | "day" | "week" | "month" | "year",
+        ]
+        | [rest @ .., "per", "hour" | "day" | "week" | "month" | "year"]
+        | [
+            rest @ ..,
+            "per",
+            "utc" | "calendar" | "working" | "business",
+            "hour" | "day" | "week" | "month" | "year",
+        ] => rest,
+        _ => parts,
+    }
+}
+
+// Keep named owners separate. "MacBook and MacBook Pro" asks for two
+// settings even though the second name contains every word in the first.
+pub(super) fn reading_owners(parts: &[&str]) -> Vec<Vec<String>> {
+    let parts = without_period(parts);
+    let subjects = match parts {
+        ["how", "many" | "much" | "often" | "long", rest @ ..] => {
+            if let Some(i) = rest
+                .iter()
+                .position(|w| matches!(*w, "does" | "do" | "did"))
+            {
+                let tail = &rest[i + 1..];
+                let Some(end) = tail.iter().position(|w| {
+                    matches!(*w, "allow" | "have" | "get" | "support" | "permit" | "use")
+                }) else {
+                    return vec![];
+                };
+                &tail[..end]
+            } else if let Some(i) = rest.iter().rposition(|w| matches!(*w, "on" | "for")) {
+                &rest[i + 1..]
+            } else {
+                return vec![];
+            }
+        }
+        ["compare" | "what" | "which", rest @ ..]
+            if rest.iter().any(|w| matches!(*w, "and" | "versus" | "vs")) =>
+        {
+            let start = rest
+                .iter()
+                .position(|w| matches!(*w, "on" | "for"))
+                .map_or(0, |i| i + 1);
+            &rest[start..]
+        }
+        _ => return vec![],
+    };
+    if subjects.len() > 14
+        || subjects.iter().any(|w| {
+            matches!(
+                *w,
+                "both" | "all" | "each" | "when" | "where" | "why" | "how" | "before" | "after"
+            )
+        })
+    {
+        return vec![];
+    }
+    subjects
+        .split(|w| matches!(*w, "and" | "versus" | "vs"))
+        .map(|s| {
+            s.iter()
+                .copied()
+                .filter(|w| {
+                    !crate::repository::FTS_STOPWORDS.contains(w)
+                        && !matches!(*w, "current" | "daily" | "today" | "s" | "right")
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 // Short, direct questions often name a device we have never seen. Treat
 // "the East Pier loading limit" and "the loading limit on East Pier"
 // alike. Leave comparisons and questions with further clauses to ranking.
 pub(super) fn reading_target(parts: &[&str]) -> Vec<String> {
-    let terms = match parts {
+    let terms = match without_period(parts) {
         ["what" | "which", "is" | "was" | "s", rest @ ..] | ["which", rest @ ..] => rest,
         _ => return vec![],
     };
@@ -158,6 +241,7 @@ impl Intent {
     /// for it. Independent matches survive a comparison.
     pub(crate) fn scope_readings(&self, found: &mut Vec<(Memory, &str)>, named: &HashSet<String>) {
         let mut matches = HashMap::new();
+        let mut named_owners = HashMap::new();
         let mut excluded = HashSet::new();
         for (m, _) in found.iter() {
             let Some(key) = super::fact_key(m) else {
@@ -174,6 +258,28 @@ impl Intent {
             let Some((owner, property)) = key.rsplit_once('.') else {
                 continue;
             };
+            if !self.reading_owners.is_empty() {
+                let device: HashSet<_> = owner.split(['.', '-', '_']).collect();
+                let setting = words(property);
+                let mut closest = HashSet::new();
+                for (i, requested) in self.reading_owners.iter().enumerate() {
+                    let name: HashSet<_> = requested
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|w| {
+                            !setting.contains(*w) && !setting.contains(w.trim_end_matches('s'))
+                        })
+                        .collect();
+                    if !name.is_empty() && name.is_subset(&device) {
+                        closest.insert((i, device.len() - name.len()));
+                    }
+                }
+                if closest.is_empty() {
+                    excluded.insert(key.to_owned());
+                    continue;
+                }
+                named_owners.insert(key, closest);
+            }
             let mut covered = words(owner);
             covered.retain(|w| self.terms.contains(w));
             // Plural settings often apply to several devices. A plural
@@ -207,8 +313,17 @@ impl Intent {
             // The same device can have a capture limit and a backup limit.
             // Prefer a strict superset of the requested words, never just
             // the key with the largest number of matches.
-            if matches.values().any(|other| {
-                other.len() >= 2 && matched.len() < other.len() && matched.is_subset(other)
+            if matches.iter().any(|(other_key, other)| {
+                other.len() >= 2
+                    && matched.len() < other.len()
+                    && matched.is_subset(other)
+                    && named_owners.get(key).is_none_or(|targets| {
+                        targets.iter().all(|(i, distance)| {
+                            named_owners[other_key]
+                                .iter()
+                                .any(|(j, other_distance)| i == j && other_distance <= distance)
+                        })
+                    })
             }) {
                 excluded.insert((*key).to_owned());
             }
@@ -296,6 +411,14 @@ impl Intent {
                     "wording",
                 ],
             ) || !self.terms.is_disjoint(&rule);
+        }
+        // An important approval requirement still applies to a question
+        // about its subject even when no action verb is repeated.
+        if m.importance >= 5
+            && any(&rule, &["approval", "permission", "consent"])
+            && !self.terms.is_disjoint(&rule)
+        {
+            return true;
         }
         // Only suppress an explicitly conditional deletion rule for an
         // unrelated quantity question. Keep all unrecognised safeguards.

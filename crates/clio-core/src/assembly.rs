@@ -1707,6 +1707,13 @@ fn resume_eligible(
             intent.prioritise(&mut found, &named);
         }
     }
+    // Manual topic lookups skip automatic ranking. Preserve separate
+    // observations only when the question asks for history.
+    let distinct = intent.is_none()
+        && recall_query.query.as_deref().is_some_and(|query| {
+            crate::prompt::Intent::new(query, &crate::models::now_utc()).resolves_facts()
+        });
+    let mut seen = std::collections::HashSet::new();
     let mut items = Vec::new();
     for (m, reason) in found {
         if knowledge
@@ -1745,11 +1752,14 @@ fn resume_eligible(
         {
             continue;
         }
-        // A title or vector can be almost identical on two devices with
-        // different limits. Dated readings were reconciled by key above.
-        let reading = crate::continuity::fact_key(&m).is_some()
-            && crate::continuity::fact_value(&m).is_some();
-        if !reading && copies.repeats(conn, &m)? {
+        // Two devices may have the same title, vector and value.
+        if let Some((key, value)) =
+            crate::continuity::fact_key(&m).zip(crate::continuity::fact_value(&m))
+        {
+            if distinct && !seen.insert((m.namespace.clone(), key.to_owned(), value.to_owned())) {
+                continue;
+            }
+        } else if copies.repeats(conn, &m)? {
             continue;
         }
         let why = if named.contains(&m.id) {
