@@ -24,3 +24,4 @@ jobs:
           python3 -B scripts/bench/quality-eval.py --clio target/debug/clio \
             --output "$RUNNER_TEMP/clio-recall-quality.json" --check
           python3 -B scripts/bench/continuity-eval.py --clio target/debug/clio
+          python3 -B scripts/bench/efficacy-eval.py --clio target/debug/clio

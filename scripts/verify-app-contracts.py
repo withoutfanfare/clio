@@ -466,6 +466,42 @@ def run(cli_binary, mcp_binary):
                 return cli("resume", "--namespace", scope, "--session", session,
                            "--no-record", "--query", "Windbreak")
 
+            example = mcp.tool("memory_recall_check", namespace=scope, question="Windbreak", expected="Windbreak")
+            check(example["outcome"] == "present" and example["position"] == 1
+                  and example["source"]["memory_id"] == memory and quality()["shown"] == 0,
+                  "A private replay must find the source without acknowledging it")
+            missing = mcp.tool("memory_recall_check", namespace=scope, question="Windbreak", expected="Unwritten")
+            check(missing["outcome"] == "not_found" and quality()["uncaptured"] == 0,
+                  "A phrase missing from the store is not a confirmed gap")
+            example_id = str(uuid.uuid4())
+            for _ in range(2):
+                check(mcp.tool("memory_report_gap", namespace=scope, kind="uncaptured", check_id=example_id) is True,
+                      "Confirmed example must accept retries")
+            check(quality()["uncaptured"] == sum(w["uncaptured"] for w in quality()["weeks"]) == 1,
+                  "Confirmed example counts once, even before there are any deliveries")
+            passed_check("private recall checks and explicit reports without counting previews")
+
+            scope_checks = "project:example"
+            source = cli("remember", "--namespace", scope_checks, "--kind", "fact", "--title", "Orchard opening",
+                         "--content", "Orchard opening times. " + "The orchard is open until dusk. " * 18
+                         + "Credit card receipts are kept for six weeks.")
+            def replay(question):
+                return mcp.tool("memory_recall_check", namespace=scope_checks, question=question, expected="six weeks")
+
+            omitted = replay("Orchard opening times")
+            missed = replay("Orange submarine")
+            check(omitted["outcome"] == "incomplete" and omitted["position"] == 1
+                  and missed["outcome"] == "missed" and missed["source"]["memory_id"] == source["id"],
+                  "A relevant but incomplete excerpt must differ from missing the source")
+            check_id = str(uuid.uuid4())
+            for _ in range(2):
+                check(mcp.tool("memory_report_gap", namespace=scope_checks, kind="missed", check_id=check_id,
+                               memory_id=source["id"], updated_at=source["updated_at"]) is True,
+                      "Confirmed missed source must accept retries")
+            totals = mcp.tool("memory_quality", namespace=scope_checks, response_format="json")
+            check(totals["missed"] == 1 and totals["shown"] == totals["uncaptured"] == totals["incomplete"] == 0,
+                  "Only the confirmed gap is counted")
+            passed_check("right source with an incomplete excerpt, omitted source and confirmed gap are distinct")
             preview = automatic("first")
             hook = mcp.tool("memory_resume", namespace=scope, session_id="first",
                             query="Windbreak", no_record=True, response_format="json")
@@ -487,7 +523,7 @@ def run(cli_binary, mcp_binary):
                       == {"recorded": expected}, "Agent rating is retry-safe")
             check(quality()["weeks"][-1]["agent_rated"] == 1, "Agent rating reached the dashboard")
             revision = report["recent"][0]["updated_at"]
-            for verdict, count in (("mute", 0), ("unmute", 1), ("unhelpful", 1), ("wrong", 0), ("useful", 1)):
+            for verdict, count in (("mute", 0), ("unmute", 1), ("unhelpful", 1), ("incomplete", 1), ("wrong", 0), ("useful", 1)):
                 check(mcp.tool("memory_quality_feedback", memory_id=memory, updated_at=revision,
                                verdict=verdict, delivery_id=report["recent"][0]["delivery_id"]) is True, "Quality action must return a JSON boolean")
                 check(automatic("next")["total_items"] == count and memory in ids(recall(namespace=scope)),
@@ -498,7 +534,8 @@ def run(cli_binary, mcp_binary):
                   and sum(w["shown"] for w in weeks) == sum(w["useful"] for w in weeks) == 1
                   and sum(w["wrong"] + w["unhelpful"] + w["stale"] for w in weeks) == 0
                   and memory not in json.dumps(weeks) and updated["unhelpful"] == 2
-                  and updated["rated_deliveries"] == {"useful": 1, "wrong": 0, "stale": 0, "unhelpful": 0}
+                  and updated["incomplete"] == 1
+                  and updated["rated_deliveries"] == {"useful": 1, "wrong": 0, "stale": 0, "unhelpful": 0, "incomplete": 0}
                   and sum(w["agent_rated"] for w in weeks) == 1
                   and sum(w["agent_useful"] for w in weeks) == 0,
                   "Desktop corrections win overall without erasing the agent's independent verdict")

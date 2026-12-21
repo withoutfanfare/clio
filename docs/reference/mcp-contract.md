@@ -761,8 +761,9 @@ accuracy feedback and ranking.
 ## `memory_rate_suggestions`
 
 Both profiles accept a batch of relevance ratings for one numbered hook brief.
-Before finishing, send the positions that helped and those clearly unrelated
-to the task. Leave uncertain items unrated. Never include prompt or memory text.
+Send `useful` for positions that helped, `unhelpful` for clearly irrelevant
+ones and `incomplete` when the right source omitted the answer. Leave
+uncertain items unrated. Never include prompt or memory text.
 
 ```json
 { "receipt": "f81d4fae7dec11d0a76500a0", "useful": [1, 3], "unhelpful": [2] }
@@ -776,6 +777,35 @@ unknown receipt, a missing position, duplicate numbers or a conflicting
 rating rejects the whole batch. Ratings leave ranking, warnings and follow-ups
 unchanged. Use `memory_feedback` separately for deliberate accuracy feedback.
 
+## `memory_recall_check`
+
+Full profile only. Preview a short, non-sensitive example against the
+configured store using a fresh automatic brief. No delivery, access count
+or feedback is recorded. Embedding is local only. Use a canonical
+`namespace`, a single-line `question` of up to 320 characters and
+an `expected` phrase of up to 160 characters.
+
+```json
+{"namespace":"project:demo","question":"How often do we back up?","expected":"every night"}
+```
+
+The JSON result has `outcome`, a one-based `position` when shown and a
+`source` with `memory_id`, `title` and `updated_at` when found. Outcomes
+are `present` (phrase in the title or excerpt), `incomplete` (only in the
+full text of a shown source), `missed` (possible match elsewhere in the
+workspace) and `not_found` (no eligible match). Missing fields are null.
+The check uses whole words and ignores case.
+
+## `memory_report_gap`
+
+Full profile only. Require explicit confirmation. A failed search alone
+cannot establish a gap. Supply a canonical `namespace`, a stable UUID
+`check_id` for the example, and a `kind` of `uncaptured` or `missed`.
+Only a miss takes `memory_id` and `updated_at`, both required. It must
+still match that eligible source in this workspace. The first confirmed
+gap counts once. An identical retry returns `true`. A different report
+for the same ID conflicts. The request contains no question or phrase.
+
 ## `memory_quality`
 
 Full profile only. Read [Memory quality](../guides/housekeeping.md#memory-quality)
@@ -788,12 +818,13 @@ Omitting it includes **all workspaces**. The output is JSON.
 
 - `namespace`, `generated_at`, `days`, `working_memory` and `cap` describe scope and policy.
 - `sessions`, `shown`, `repeats`, `measured` and `estimated_tokens` cover 30 days of acknowledgements. Unmeasured deliveries contribute no size estimate.
-- `useful`, `unhelpful`, `stale` and `wrong` count submitted verdicts over that period, including corrections.
-- `rated_deliveries` gives the four corrected counts for suggestions shown in the last 30 days. Each delivery counts once.
-- `weeks` contains eight full weeks and the current week, oldest first. Each row has `start` (Monday UTC), `partial`, `sessions`, `shown`, `repeats`, `measured`, `estimated_tokens`, `useful`, `unhelpful`, `stale` and `wrong`. Repeats restart each week. The four verdict counts cover only rated deliveries. Zero ratings means unknown usefulness.
+- `useful`, `unhelpful`, `incomplete`, `stale` and `wrong` count submitted verdicts over that period, including corrections.
+- `rated_deliveries` gives the five corrected counts for suggestions shown in the last 30 days. Each delivery counts once.
+- `weeks` contains eight full weeks and the current week, oldest first. Each row has `start` (Monday UTC), `partial`, `sessions`, `shown`, `repeats`, `measured`, `estimated_tokens`, `useful`, `unhelpful`, `incomplete`, `stale` and `wrong`. Repeats restart each week. The five verdict counts cover only rated deliveries. Zero ratings means unknown usefulness.
 - A validated desktop receipt attributes the rating to that exact delivery for up to 30 days. Without a receipt, Clio matches the nearest preceding acknowledged delivery of the same workspace, memory and revision within seven days. Agents must pass the receiving `session_id` to `memory_feedback`. Desktop ratings can omit the session. The latest matching desktop verdict takes precedence over agent ratings. Otherwise the last matching agent verdict counts.
 - Weekly `agent_rated` and `agent_useful` count the latest agent verdict independently of any desktop correction. `background_shown` and `background_repeats` cover waiting, dormant and project-session follow-ups plus decisions and constraints with recorded importance below five. Old servers may omit these fields.
-- Weekly `missed` counts omissions by reporting week, including sessions with no acknowledged suggestions. Older servers may omit it.
+- `missed` counts reported omissions and `uncaptured` counts confirmed missing knowledge over 30 days and by reporting week. Both include sessions with no acknowledged suggestions. Older servers may omit them.
+- `learnt` lists up to twelve recent safe captures with `id`, `namespace`, `title`, `kind`, `importance`, `source`, `created_at` and `reason`.
 - `overdue`, `conflicts` and `duplicates` count current overdue work, linked contradictions and surplus copies with identical content within a workspace. Cross-workspace contradictions count in both affected workspaces and once in the unfiltered report.
 - `recent` includes up to 12 recent suggestions plus eligible muted records. Each entry has `id`, `namespace`, `title`, `reason`, `source`, `shown_at`, `delivery_id`, `updated_at`, `muted` and `verdict`. The source, delivery time, delivery ID and verdict can be null. Private flags, private or sensitive tags and sensitive-looking titles or sources cause the label to be withheld.
 
@@ -803,7 +834,7 @@ Full profile only. Apply a requested change to the revision shown in the
 quality report. Use its full ID and exact `updated_at` value. For ratings,
 pass the returned `delivery_id` when available. A supplied receipt must match
 the latest delivery of this version in the last 30 days. The `unhelpful`
-verdict requires a receipt and records irrelevance without affecting ranking.
+and `incomplete` verdicts require a receipt. Neither affects ranking.
 
 ```json
 {
@@ -1354,6 +1385,8 @@ items have `id`, `kind`, `title`, `detail` and `at`. Clio returns up to
 `memory_id`, `title`, `evidence_id`, `evidence`, `revision` and an optional
 suggested `remaining` step. Suggestions never close work.
 
+The response lists up to 25 recent `fact_keys` from visible project sources.
+Readings include optional `source` and `value` fields.
 Supply a non-blank `fact_key` of up to 240 bytes. The `facts` object contains
 `key`, up to 25 dated `observations`, `status` and `current`.
 Only `supported` includes a current memory ID. For
@@ -1406,7 +1439,7 @@ The core selects open work, blocked items, constraints, recent decisions and pro
 0. Relevant knowledge is fused retrieval (`scoring.fusion`, on by default): any-word keyword search and semantic search over the project namespace, merged by rank position. The default reasons are `similar in meaning to the task` for semantic-only matches and `matches task terms` for keyword matches. With no embedding backend, a failed embedding or an overrun of `scoring.fusion_budget_ms`, the section is the keyword result alone and the call still succeeds. The section is empty when the most similar memory in the namespace is below `scoring.quiet_similarity` and no keyword match either shares three of the query's chosen terms (all of them, when it has fewer) or contains an identifier the query names: nothing there is about the task. That rule needs the semantic side: with `scoring.fusion` off, or when the call falls back to keywords (no backend, a failed embedding, the budget overrun), nothing is quietened
 1. Prompt briefs prioritise Relevant knowledge, then Needs attention, Waiting on, Active constraints, and Recent decisions. Session starts show attention, waiting, constraints and decisions; recent work comes from the project log, which the session-start hook shows.
 2. Empty sections release capacity. Attention, waiting and constraints reserve slots when capacity allows. Small budgets can omit a later section. On a prompt call (a `query` is given) Relevant knowledge is allocated its ten slots whether or not it fills them: the slots it leaves empty may go to Needs attention and Waiting on only, and constraints, decisions and activity get what they would have had beside a full section. A brief with nothing matched stays short instead of padding itself. Session start is unaffected.
-3. Items are deduplicated across sections by memory ID; archived, superseded, expired, resolved and cancelled records never appear. Within Relevant knowledge a near-copy of an item already chosen (stored embeddings from the same model at least `scoring.dedup_similarity` similar, or the same title where the two have no vectors to compare) is skipped and the next candidate takes its slot. Receipts are left out before either side's candidates are cut. Fused knowledge reads 50 merged candidates (30 from each side); if filtering and near-copy skipping leave slots empty after a full 50, it reads once more at 100 (60 from each side), and nothing beyond that is considered. If that wider read loses its semantic side to the time budget, the first read's items stand. Keyword-only knowledge reads one window of 50. Near-copy skipping applies to this section only, not to `memory_search` results
+3. Items are deduplicated across sections by memory ID; archived, superseded, expired, resolved and cancelled records never appear. Within Relevant knowledge a near-copy of an item already chosen (stored embeddings from the same model at least `scoring.dedup_similarity` similar, or the same title where the two have no vectors to compare) is skipped and the next candidate takes its slot. Receipts are left out before either side's candidates are cut. Fused knowledge reads 50 merged candidates (30 from each side); if filtering and near-copy skipping leave slots empty after a full 50, it reads once more at 100 (60 from each side), and nothing beyond that is considered. If that wider read loses its semantic side to the time budget, the first read's items stand. Keyword-only knowledge reads one window of 50. Dated values are reconciled by fact key, so matching titles on two devices can both appear. Near-copy skipping applies to this section only, not to `memory_search` results
 4. A resume never counts as use for ranking: `access_count` and `last_accessed_at` stay unchanged. It is not write-free, though (see 5)
 5. With `session_id`, default selection records idempotent surfaced events. Attention is suppressed until its state changes. Prompt requests skip constraints and decisions already acknowledged in the same session at the same revision. Deferred selection records nothing until acknowledgement.
 6. The character budget counts the serialised representation (title + bounded content + reason); at least one item is always kept
@@ -1415,7 +1448,7 @@ The core selects open work, blocked items, constraints, recent decisions and pro
 9. Attention reasons are `overdue` (past due date), `reminder_due` (reminder or snooze due), `project_session` (project-session trigger in the same namespace) and `dormant` (untouched beyond the configured interval).
 10. By default, named identifiers lead the task matches. Within each priority band, current matches precede warnings and useful items rank first. The `reason` explains identifier matches, useful feedback and warnings.
 11. After acknowledgement, unsolicited constraints and decisions of importance 1–4 pause across sessions for 24 hours. Importance 1–3 items also pause after acknowledgements in three distinct sessions in seven days for the same revision. Both pauses exempt explicitly useful items and warnings. Edits and direct task matches remain eligible.
-12. Current-state questions can find other observations under the same project and `fact_key`. Other project prompts may include one [approved shared lesson](../cli-reference.md#share-a-lesson).
+12. Automatic questions about a setting can find other observations under the same project and `fact_key`. Historical questions preserve earlier readings. A query can select a verbatim passage of up to 400 characters instead of a generic excerpt. Other project prompts may include one [approved shared lesson](../cli-reference.md#share-a-lesson).
 
 ### Deferred preview
 
@@ -2060,6 +2093,8 @@ Recommended annotation intent:
 | `memory_recent` | true | false | true |
 | `memory_feedback` | false | false | false |
 | `memory_rate_suggestions` | false | false | false |
+| `memory_recall_check` | true | false | true |
+| `memory_report_gap` | false | false | true |
 | `memory_quality` | true | false | true |
 | `memory_quality_feedback` | false | false | false |
 | `memory_link` | false | false | true |

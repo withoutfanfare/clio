@@ -776,6 +776,13 @@ with its retries intact, even if the preceding job used the last slot. A
 session hook can try again after an hour or at midnight UTC, whichever comes
 first. A completed checkpoint can be replayed without a new model call.
 
+The queue passes the original job time to the subscription adapter in
+`CLIO_SESSION_REPORTED_AT`. Only the adapter dates a `session` reading.
+A delayed retry keeps that time. An explicitly dated observation retains
+its own timestamp. The provider never receives the queue environment.
+Update the adapter and the queue on each Mac, then check a disposable
+checkpoint and its replay. No daily limit change is required.
+
 The provider receives the prepared prompt, including redacted session
 evidence and any prior titles. The adapter accepts digests up to 128 KiB
 and prompts up to 48,000 characters. Failed model attempts count towards the

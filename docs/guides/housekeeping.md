@@ -21,9 +21,17 @@ before trying again. Capture counts and encrypted backup age come from
 this Mac even when the connection is remote. **Present** only confirms
 that Clio found a recent file. A recovery drill checks whether it works.
 
+### Changing facts
+
+Choose a dated fact in **Project review**. **Current** shows the best
+supported reading and its source. **History** includes up to 25 readings.
+When the strongest observations disagree, the panel shows the competing
+sources and leaves the current value blank. **Open source** checks that
+the memory is still available in this project.
+
 ## Memory quality
 
-Choose a workspace or **All workspaces**. **Refresh quality** reads the
+Under **Recall insights**, choose a workspace or **All workspaces**. **Refresh quality** reads the
 configured database. In remote mode a fresh read can reconnect to Atlas after
 a dropped connection. Clio never switches silently to local data. If a write
 fails with an uncertain outcome, refresh before deciding whether to retry it.
@@ -47,6 +55,38 @@ warnings can remain. **Don’t suggest automatically** mutes a memory across
 edits. **Unmute suggestions** reverses this. Deliberate search, overdue
 items and due reminders remain available.
 
+### What Clio learnt
+
+Open the list to see up to twelve recent captures, their type, importance,
+source and reason for keeping them. Older captures may lack a recorded
+reason. Select a title to check or edit the memory. The list refreshes
+when the drawer closes. Private and sensitive records are omitted.
+
+### Private recall checks
+
+Choose one workspace and enter a short question and the phrase you expect
+to see. Use a non-sensitive example without links. **Save check** keeps
+the example in the app’s private data folder on this Mac. Removing it
+leaves any confirmed gap count in place.
+
+**Run check** or **Run all** sends each question and phrase to the configured
+Clio store, including Atlas in remote mode. Clio previews a fresh session.
+It can use local embeddings, never a hosted embedding service. It checks
+for the phrase in the selected workspace, ignoring case and respecting
+word boundaries. A phrase match alone cannot judge the answer’s accuracy.
+
+| Result | What to check |
+|---|---|
+| Answer shown | Open the source to verify the evidence. |
+| Right source, answer left out | The full text contains the answer. The suggested excerpt missed it. |
+| Possible missed source | Open the matching record. Confirm a miss only if it should have appeared. |
+| No eligible source matched | Check other wordings. Confirm **Never captured** only if the information really was missing. |
+
+Running checks leaves access counts, ratings and delivery figures unchanged.
+Each example can contribute one confirmed gap. Clio stores the check ID,
+workspace and type of gap, plus the source ID and revision for a missed
+record. The event contains neither the question nor the expected phrase.
+
 ### Weekly recall
 
 The session and prompt hooks ask the receiving agent to rate numbered
@@ -58,8 +98,9 @@ ordinary decisions and constraints. Other repeats include task matches
 and critical rules.
 
 Use **Rate suggestions** for optional manual review. Choose **Not helpful**
-when a memory was accurate but irrelevant. It counts towards usefulness
-without changing the memory's ranking or clearing an accuracy warning.
+when a memory was accurate but irrelevant. Choose **Incomplete** if Clio
+found the right source and omitted the answer from the excerpt. Both count
+towards usefulness without changing ranking or clearing an accuracy warning.
 If the same version arrives again while the panel is open, refresh before
 rating the new suggestion.
 
@@ -78,8 +119,8 @@ rating takes precedence. Otherwise the latest matching agent rating counts.
 
 **Missed** counts [reported omissions](../cli-reference.md#feedback)
 in the week they were reported, including sessions with no suggestions.
-Zero means nobody reported a miss. **Unknown** means the server did
-not provide the count.
+**Never captured** counts confirmed gaps in what was recorded. Zero means
+nobody reported a gap. **Unknown** means the server did not provide the count.
 
 Compare **Useful / rated** alongside **Rated / shown** in the same workspace.
 For example, two useful ratings from two reviews tell us little about a

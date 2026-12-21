@@ -607,7 +607,7 @@ pub struct ResumeItem {
     pub memory_id: String,
     pub kind: String,
     pub title: Option<String>,
-    /// Bounded content: the summary when present, otherwise a truncated
+    /// Bounded content from a matching passage, a summary or a truncated
     /// excerpt. This is exactly what the budget counts.
     pub content: String,
     pub source: Option<String>,
@@ -789,7 +789,9 @@ fn record_repeated_reference(conn: &Connection, event: &crate::events::EventInpu
 /// brings it back.
 pub const IGNORED_SESSION_LIMIT: usize = 20;
 
-/// Upper bound on a resume item's excerpt when no summary exists.
+mod passage;
+
+/// Upper bound on a selected passage or the prefix when no summary exists.
 const RESUME_EXCERPT_CHARS: usize = 400;
 
 fn resume_excerpt(memory: &Memory) -> String {
@@ -1151,6 +1153,28 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
         }
     }
 
+    // A writing request can use an explicit global style preference even
+    // when the project and the preference share no subject words.
+    if namespace != "global"
+        && let Some(context) = intent.as_ref().filter(|i| i.writing())
+    {
+        let preferences = resume_recall(
+            conn,
+            resume_query(
+                Some("global"),
+                Some("preference"),
+                None,
+                24,
+                &request.scoring,
+            ),
+            "global writing preference",
+            suppression_scope,
+            None,
+            Some(context),
+        )?;
+        knowledge.extend(preferences.into_iter().take(1));
+    }
+
     // Only separately approved wording may travel between projects.
     if namespace.starts_with("project:")
         && !query_intent.current
@@ -1180,6 +1204,12 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
 
     // A constraint that matches the task leads its section, so the section's
     // reserved slot funds it and not whichever constraint ranks first.
+    // The constraint keeps its reserved slot and the matching excerpt.
+    for rule in &mut constraints {
+        if let Some(hit) = knowledge.iter().find(|k| k.memory_id == rule.memory_id) {
+            rule.content.clone_from(&hit.content);
+        }
+    }
     constraints.sort_by_key(|c| !knowledge.iter().any(|k| k.memory_id == c.memory_id));
     let task_matches: std::collections::HashSet<_> =
         knowledge.iter().map(|item| item.memory_id.clone()).collect();
@@ -1209,7 +1239,7 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
         ]
     };
 
-    let sections = if record {
+    let mut sections = if record {
         allocate_resume_budget(ordered, request.max_items, request.char_budget, !has_query)
     } else {
         let urgent: std::collections::HashSet<_> = surfaced.iter()
@@ -1218,6 +1248,22 @@ fn build_resume(conn: &Connection, request: &ResumeRequest, record: bool) -> Res
             .collect();
         automatic_sections(conn, request, ordered, &cooling, &task_matches, has_query, &urgent)?
     };
+
+    // Reorder only after allocating the shared budget. A review rule can
+    // lead without letting unrelated constraints displace the evidence.
+    if has_query
+        && intent.as_ref().is_some_and(|i| i.review())
+        && let Some(index) = sections.iter().position(|section| {
+            section.heading == "Active constraints"
+                && section
+                    .items
+                    .iter()
+                    .any(|item| task_matches.contains(&item.memory_id))
+        })
+    {
+        let rules = sections.remove(index);
+        sections.insert(0, rules);
+    }
 
     let mut pending_delivery = Vec::new();
     if let Some(scope) = &request.session_id {
@@ -1633,15 +1679,16 @@ fn resume_eligible(
     }
     if let Some(intent) = intent {
         if knowledge
-            && intent.current
+            && intent.resolves_facts()
             && let Some(scope) = &recall_query.namespace
         {
-            crate::continuity::include_revisions(conn, scope, &mut found)?;
+            crate::continuity::include_revisions(conn, scope, &mut found, intent.now)?;
         }
         let mut eligible = Vec::new();
         for pair in found {
             let m = &pair.0;
             if m.kind == "receipt"
+                || !intent.applicable(m)
                 || intent.retired(m)
                 || crate::quality::muted(conn, &m.id)?
                 || (intent.current
@@ -1695,7 +1742,11 @@ fn resume_eligible(
         {
             continue;
         }
-        if copies.repeats(conn, &m)? {
+        // A title or vector can be almost identical on two devices with
+        // different limits. Dated readings were reconciled by key above.
+        let reading = crate::continuity::fact_key(&m).is_some()
+            && crate::continuity::fact_value(&m).is_some();
+        if !reading && copies.repeats(conn, &m)? {
             continue;
         }
         let why = if named.contains(&m.id) {
@@ -1712,7 +1763,13 @@ fn resume_eligible(
         items.push(if m.kind == "task" {
             followup_item(conn, &m, "knowledge", reason)?
         } else {
-            resume_item_from_memory(&m, "knowledge", reason)
+            let mut item = resume_item_from_memory(&m, "knowledge", reason);
+            if let Some(query) = recall_query.query.as_deref()
+                && let Some(excerpt) = passage::select(&m, query, &item.content)
+            {
+                item.content = excerpt;
+            }
+            item
         });
         if items.len() >= limit {
             break;

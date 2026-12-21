@@ -119,6 +119,8 @@ mod tests {
             attention: None,
             resolves: None,
             lifetime: Default::default(),
+            observation: None,
+            basis: None,
         };
         store_checkpoint(conn, &req, &[atom], &Settings::default())
             .expect("checkpoint failed")

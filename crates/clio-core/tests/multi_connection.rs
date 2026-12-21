@@ -494,6 +494,8 @@ fn checkpoint_atom(content: &str) -> clio_core::capture::DistilledMemory {
         attention: None,
         resolves: None,
         lifetime: Default::default(),
+        observation: None,
+        basis: None,
     }
 }
 

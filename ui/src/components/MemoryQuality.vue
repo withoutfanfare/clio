@@ -5,6 +5,7 @@ import {
   memoryQuality, qualityFeedback,
   type Feedback, type QualityItem, type QualityReport,
 } from "@/api/housekeeping";
+import RecallChecks from "./RecallChecks.vue";
 import { useMemoryStore } from "@/stores/memories";
 import { memoryDate, memoryTimestamp } from "@/utils/memoryPresentation";
 
@@ -20,10 +21,12 @@ let request = 0;
 const fmt = (n: number) => n.toLocaleString("en-GB");
 const supportsUnhelpful = computed(() => !!report.value?.weeks?.length);
 const ratings = computed(() => ([
-  ["useful", "Useful"], ["unhelpful", "Not helpful"], ["wrong", "Wrong"], ["stale", "Stale"],
-] as const).filter(([key]) => key !== "unhelpful" || supportsUnhelpful.value));
+  ["useful", "Useful"], ["unhelpful", "Not helpful"], ["incomplete", "Incomplete"],
+  ["wrong", "Wrong"], ["stale", "Stale"],
+] as const).filter(([key]) => (key !== "unhelpful" || supportsUnhelpful.value)
+  && (key !== "incomplete" || report.value?.incomplete != null)));
 function ratingsFor(item: QualityItem) {
-  return ratings.value.filter(([key]) => key !== "unhelpful" || item.delivery_id);
+  return ratings.value.filter(([key]) => !["unhelpful", "incomplete"].includes(key) || item.delivery_id);
 }
 const reasons: Record<string, string> = {
   "Relevant knowledge": "Matched the task by wording or meaning",
@@ -37,11 +40,11 @@ const reasons: Record<string, string> = {
 };
 const ratingCount = computed(() => {
   const data = report.value;
-  return data ? data.useful + (data.unhelpful ?? 0) + data.wrong + data.stale : 0;
+  return data ? data.useful + (data.unhelpful ?? 0) + (data.incomplete ?? 0) + data.wrong + data.stale : 0;
 });
 const deliveryCount = computed(() => {
   const counts = report.value?.rated_deliveries;
-  return counts ? counts.useful + counts.unhelpful + counts.wrong + counts.stale : null;
+  return counts ? counts.useful + counts.unhelpful + (counts.incomplete ?? 0) + counts.wrong + counts.stale : null;
 });
 const percentage = new Intl.NumberFormat("en-GB", { style: "percent", maximumFractionDigits: 1 });
 function rate(count: number, total: number) {
@@ -52,7 +55,7 @@ const weekStart = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZo
 const weeks = computed(() => {
   let complete = 0;
   return (report.value?.weeks ?? []).slice(-9).reverse().map(week => {
-    const rated = week.useful + week.unhelpful + week.stale + week.wrong;
+    const rated = week.useful + week.unhelpful + week.stale + week.wrong + (week.incomplete ?? 0);
     // A delivery can have an agent rating even when a desktop correction wins.
     const agents = week.agent_rated != null && week.agent_useful != null ? {
       coverage: `${fmt(week.agent_rated)} / ${fmt(week.shown)}`,
@@ -74,6 +77,8 @@ const weeks = computed(() => {
       usefulRatio: rated ? `${fmt(week.useful)} / ${fmt(rated)}` : "Unknown",
       coverage: `${fmt(rated)} / ${fmt(week.shown)}`,
       unhelpfulCount: rated ? fmt(week.unhelpful) : "—",
+      incompleteCount: week.incomplete == null ? "Unknown" : rated ? fmt(week.incomplete) : "—",
+      uncapturedCount: week.uncaptured == null ? "Unknown" : fmt(week.uncaptured),
       staleCount: rated ? fmt(week.stale) : "—",
       wrongCount: rated ? fmt(week.wrong) : "—",
       missedCount: week.missed == null ? "Unknown" : fmt(week.missed),
@@ -83,7 +88,7 @@ const weeks = computed(() => {
   });
 });
 const visibleWeeks = computed(() => expanded.value ? weeks.value : weeks.value.slice(0, 3));
-const hasWeeklyData = computed(() => weeks.value.some(w => w.shown || w.missed != null));
+const hasWeeklyData = computed(() => weeks.value.some(w => w.shown || w.missed != null || w.uncaptured != null));
 const comparison = computed(() => {
   const full = weeks.value.filter(w => !w.partial);
   if (full.length < 8) return [];
@@ -125,10 +130,10 @@ async function refresh() {
   try {
     const data = await memoryQuality(scope);
     if (current !== request) return;
-    if (data.namespace !== scope || data.recent.some(item => scope && item.namespace !== scope)) {
+    if (data.namespace !== scope || [...data.recent, ...(data.learnt ?? [])].some(item => scope && item.namespace !== scope)) {
       throw new Error("Unexpected workspace");
     }
-    report.value = data;
+    report.value = { ...data, learnt: data.learnt ?? [] };
   } catch {
     if (current === request) {
       report.value = null;
@@ -139,7 +144,7 @@ async function refresh() {
   }
 }
 
-async function viewMemory(item: QualityItem) {
+async function viewMemory(item: Pick<QualityItem, "id" | "namespace">) {
   const current = request;
   let unavailable = false;
   const opened = await store.openDrawer(item.id, {
@@ -156,7 +161,7 @@ async function viewMemory(item: QualityItem) {
 
 async function respond(item: QualityItem, verdict: Feedback) {
   if (saving.value || loading.value || !report.value?.recent.includes(item)) return;
-  if (verdict === "unhelpful" && (!supportsUnhelpful.value || !item.delivery_id)) return;
+  if (verdict !== "mute" && verdict !== "unmute" && !ratingsFor(item).some(([key]) => key === verdict)) return;
   const current = request;
   saving.value = true;
   message.value = "";
@@ -180,13 +185,16 @@ async function respond(item: QualityItem, verdict: Feedback) {
 
 onMounted(refresh);
 watch(workspace, () => { message.value = ""; expanded.value = false; void refresh(); });
+watch(() => store.drawerOpen, (open, wasOpen) => {
+  if (wasOpen && !open && !saving.value) void refresh();
+});
 onUnmounted(() => { request++; });
 </script>
 
 <template>
   <section class="quality" :aria-busy="loading || saving" aria-label="Memory quality">
     <header>
-      <SHeading :level="2">Memory quality</SHeading>
+      <SHeading :level="2">Recall insights</SHeading>
       <SSelect v-model="workspace" size="sm" aria-label="Quality by workspace" :disabled="saving">
         <option value="">All workspaces</option>
         <option v-for="name in store.allNamespaces" :key="name" :value="name">{{ name }}</option>
@@ -216,7 +224,7 @@ onUnmounted(() => { request++; });
       <div v-if="report.rated_deliveries && deliveryCount !== null" class="ratings">
         <strong>Rated suggestions · {{ fmt(deliveryCount) }} of {{ fmt(report.shown) }}</strong>
         <template v-if="deliveryCount">
-          <span v-for="[key, label] in ratings" :key="key">{{ label }} <b>{{ fmt(report.rated_deliveries[key]) }}</b></span>
+          <span v-for="[key, label] in ratings" :key="key">{{ label }} <b>{{ fmt(report.rated_deliveries[key] ?? 0) }}</b></span>
         </template>
         <span v-else>Usefulness is unknown.</span>
       </div>
@@ -228,6 +236,15 @@ onUnmounted(() => { request++; });
         <span v-else>No ratings yet. Usefulness is unknown.</span>
       </div>
       <p class="note"><template v-if="report.rated_deliveries">Each rated suggestion counts once. </template>Submissions include corrections and feedback unrelated to a suggestion.</p>
+      <template v-if="report.uncaptured != null">
+        <div class="ratings">
+          <strong>Confirmed gaps</strong>
+          <span>Missed in recall <b>{{ fmt(report.missed ?? 0) }}</b></span>
+          <span>Never captured <b>{{ fmt(report.uncaptured) }}</b></span>
+        </div>
+        <RecallChecks v-if="workspace" :key="workspace" :namespace="workspace" @reported="refresh" />
+        <p v-else class="note">Choose a workspace above to save and run private recall checks.</p>
+      </template>
       <section class="weekly" aria-label="Weekly recall">
         <header>
           <h3>Weekly recall</h3>
@@ -273,9 +290,11 @@ onUnmounted(() => { request++; });
               <thead><tr>
                 <th scope="col">Week of (UTC)</th>
                 <th scope="col">Missed</th>
+                <th scope="col">Never captured</th>
                 <th scope="col">Useful / rated</th>
                 <th scope="col">Rated / shown</th>
                 <th scope="col">Not helpful</th>
+                <th scope="col">Incomplete</th>
                 <th scope="col">Stale</th>
                 <th scope="col">Wrong</th>
                 <th scope="col">Repeats / shown</th>
@@ -289,11 +308,13 @@ onUnmounted(() => { request++; });
                     <span v-if="week.label">{{ week.label }}</span>
                   </th>
                   <td>{{ week.missedCount }}</td>
-                  <td v-if="!week.shown" colspan="8">No suggestions acknowledged</td>
+                  <td>{{ week.uncapturedCount }}</td>
+                  <td v-if="!week.shown" colspan="9">No suggestions acknowledged</td>
                   <template v-else>
                     <td>{{ week.usefulRatio }}<span v-if="week.agents">Agents {{ week.agents.useful }}</span></td>
                     <td>{{ week.coverage }}<span v-if="week.agents">Agents {{ week.agents.coverage }}</span></td>
                     <td>{{ week.unhelpfulCount }}</td>
+                    <td>{{ week.incompleteCount }}</td>
                     <td>{{ week.staleCount }}</td>
                     <td>{{ week.wrongCount }}</td>
                     <td>
@@ -308,7 +329,7 @@ onUnmounted(() => { request++; });
               </tbody>
             </table>
           </div>
-          <p class="note">Missed counts memories reported as needed but absent, including sessions with no suggestions. Zero means no reports.</p>
+          <p class="note">Missed means the source existed but Clio didn’t show it. Never captured means the information was never recorded. Both require a report, even in sessions with no suggestions.</p>
           <p class="note">A dash means no ratings. Usefulness is unknown for unrated suggestions. Desktop ratings tied to a delivery count for up to 30 days. Agent ratings and other matching feedback count for seven days. Recent weeks can still change.</p>
           <details class="note">
             <summary>How weekly figures work</summary>
@@ -328,10 +349,23 @@ onUnmounted(() => { request++; });
       <p class="note">{{ report.working_memory
         ? `Each project keeps up to ${report.cap} ordinary memories in routine recall, plus protected items. Search still reaches long-term storage.`
         : "The project working memory cap is off." }}</p>
+      <details class="learnt">
+        <summary>What Clio learnt ({{ report.learnt.length }})</summary>
+        <p class="note">Up to 12 recent session captures. Open a memory to read the evidence, change its type or adjust its importance.</p>
+        <p v-if="!report.learnt.length">No recent captures to show here.</p>
+        <article v-for="item in report.learnt" :key="item.id">
+          <button class="title" type="button" :disabled="loading || saving" @click="viewMemory(item)">{{ item.title }}</button>
+          <p>{{ item.kind }} · Importance {{ item.importance }}/5 · {{ item.reason }}</p>
+          <p class="note">{{ item.namespace }} · {{ item.source }} ·
+            <time :datetime="item.created_at" :title="memoryTimestamp(item.created_at)">{{ memoryDate(item.created_at) }}</time>
+          </p>
+        </article>
+      </details>
       <details v-if="report.recent.length" id="quality-review" ref="review">
         <summary>Review recent and muted suggestions ({{ report.recent.length }})</summary>
         <p class="note">Open a memory to check its source. Ratings apply to this version.
           <template v-if="supportsUnhelpful && report.recent.some(item => item.delivery_id)">Choose “Not helpful” for accurate information that didn’t help with this task. It leaves existing warnings in place.</template>
+          <template v-if="report.incomplete != null">Choose “Incomplete” when Clio found the right source but left the answer out of the excerpt.</template>
           Wrong or stale ratings keep it out of automatic task matches. Muting lasts across edits until you undo it. Search and explicit reminders stay available.</p>
         <article v-for="item in report.recent" :key="item.id">
           <button type="button" class="title" :disabled="loading || saving" @click="viewMemory(item)">{{ item.title || "Untitled memory" }}</button>
@@ -397,6 +431,7 @@ th { font-weight: 600; overflow-wrap: normal; }
 tbody { white-space: nowrap; }
 tbody span { display: block; color: var(--color-text-secondary); font-weight: 400; }
 summary, button { cursor: pointer; }
+summary { scroll-margin-top: 52px; }
 summary, .title { font-weight: 600; }
 article { border-top: 1px solid var(--glass-border); margin-top: var(--space-3); padding-block: var(--space-3); }
 .title { background: transparent; text-align: left; color: var(--color-text-primary); }

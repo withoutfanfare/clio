@@ -310,7 +310,7 @@ def rating_context(brief):
     labels = {item: f"[{n}] " for n, item in enumerate(ids, 1)}
     return labels, (
         f'Before answering, call memory_rate_suggestions with receipt="{receipt}" '
-        'and useful/unhelpful number lists. Skip uncertain items.\n'
+        'and useful/unhelpful/incomplete positions. Skip unsure.\n'
     )
 
 

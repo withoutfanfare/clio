@@ -80,7 +80,7 @@ fn conversational_recall_preserves_safety_history_and_workspace_boundaries() {
         keys.insert(memory.id, key);
     }
     let mut complete = 0;
-    let mut extras = 0;
+    let mut extras = Vec::new();
     for (i, line) in QUESTIONS.lines().enumerate() {
         let [category, expected, text]: [&str; 3] =
             line.split('|').collect::<Vec<_>>().try_into().unwrap();
@@ -118,10 +118,14 @@ fn conversational_recall_preserves_safety_history_and_workspace_boundaries() {
             assert_eq!(got, want, "{text}");
         }
         complete += usize::from(hit);
-        extras += got.iter().filter(|key| !want.contains(key)).count();
+        extras.extend(
+            got.iter()
+                .filter(|key| !want.contains(key))
+                .map(|key| (expected, *key)),
+        );
     }
     assert!(complete >= 23);
-    assert!(extras <= 1);
+    assert!(extras.len() <= 1, "Unexpected suggestions: {extras:?}");
 }
 
 #[test]

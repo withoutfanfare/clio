@@ -2,6 +2,8 @@
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 const now = () => new Date().toISOString();
 const qualityFeedback = [];
+const examples = new Map();
+const gaps = new Map();
 let commitmentReviewed = false;
 const deliveryId = memory => `fixture-receipt-${memory.id}`;
 const muted = new Set();
@@ -27,6 +29,14 @@ mockIPC(async (command, a = {}) => {
             const evidence = memories[2];
             return {
                 namespace: a.namespace, generated_at: now(), since: current.created_at,
+                fact_keys: active ? ['backup.cadence'] : [],
+                facts: active && a.factKey === 'backup.cadence' ? {
+                    key: a.factKey, current: current.id, status: 'supported',
+                    observations: [current, evidence].map((m, i) => ({
+                        id: m.id, title: m.title, detail: m.content, at: m.updated_at, kind: m.kind, source: 'fixture',
+                        value: i ? 'Weekly backup' : 'Nightly backup',
+                    })),
+                } : null,
                 next_step: active ? 'Check the handover notes' : null,
                 changes: [{ id: current.id, title: current.title, detail: current.content, kind: current.kind, at: current.updated_at }],
                 open: active ? [{ id: action.memory_id, title: current.title, detail: action.completion_condition, kind: 'task', at: action.updated_at }] : [],
@@ -82,6 +92,23 @@ mockIPC(async (command, a = {}) => {
             const tally = key => [...new Set(list.map(m => m[key]))].map(k => [k, list.filter(m => m[key] === k).length]);
             return { namespace: a.namespace || null, total_memories: list.length, active_memories: list.filter(m => !m.archived_at).length, archived_memories: list.filter(m => m.archived_at).length, total_embeddings: 0, embedding_coverage: 0, by_namespace: tally('namespace'), by_kind: tally('kind'), by_week: [], top_tags: [['demo', list.length]], total_links: 0, link_density: 0 };
         }
+        case 'cmd_recall_checks': return [...examples.values()].filter(row => row.check.namespace === a.namespace);
+        case 'cmd_save_recall_check': {
+            const row = { id: crypto.randomUUID(), check: a.check };
+            examples.set(row.id, row);
+            return row;
+        }
+        case 'cmd_remove_recall_check': return examples.delete(a.id);
+        case 'cmd_run_recall_check': {
+            const m = memories.find(m => a.check.namespace === m.namespace && m.content.includes(a.check.expected));
+            if (!m) return { outcome: 'not_found', position: null, source: null };
+            const outcome = a.check.question.includes(m.title) ? 'present' : 'missed';
+            return { outcome, position: outcome === 'present' ? 1 : null,
+                source: { title: m.title, memory_id: m.id, updated_at: m.updated_at } };
+        }
+        case 'cmd_report_gap':
+            gaps.set(a.gap.check_id, a.gap);
+            return true;
         case 'cmd_quality_feedback': {
             const m = find(a.memoryId);
             if (a.updatedAt !== m.updated_at) throw Error('Changed');
@@ -106,7 +133,7 @@ mockIPC(async (command, a = {}) => {
             const weeks = Array.from({ length: 9 }, (_, i) => ({
                 start: new Date(monday.getTime() - (8 - i) * 7 * 86400000).toISOString().slice(0, 10),
                 partial: i === 8, sessions: 0, shown: 0, repeats: 0, measured: 0, estimated_tokens: 0,
-                useful: 0, unhelpful: 0, stale: 0, wrong: 0,
+                useful: 0, unhelpful: 0, stale: 0, wrong: 0, incomplete: 0, missed: 0, uncaptured: 0,
                 agent_rated: 0, agent_useful: 0, background_shown: 0, background_repeats: 0,
             }));
             if (!a.namespace || a.namespace === 'project:demo') {
@@ -122,10 +149,13 @@ mockIPC(async (command, a = {}) => {
                     agent_rated: 3, agent_useful: 3, background_shown: 5, background_repeats: 0,
                 });
             }
+            for (const gap of gaps.values()) {
+                if (!a.namespace || gap.namespace === a.namespace) weeks[8][gap.kind]++;
+            }
             const rated = verdict => recent.filter(item => item.verdict === verdict).length;
             Object.assign(weeks[8], {
                 sessions: Math.min(2, recent.length), shown: recent.length, measured: recent.length, estimated_tokens: recent.length * 170,
-                useful: rated('useful'), unhelpful: rated('unhelpful'), stale: rated('stale'), wrong: rated('wrong'),
+                incomplete: rated('incomplete'), useful: rated('useful'), unhelpful: rated('unhelpful'), stale: rated('stale'), wrong: rated('wrong'),
             });
             const total = key => weeks.slice(6).reduce((sum, row) => sum + row[key], 0);
             return {
@@ -133,10 +163,12 @@ mockIPC(async (command, a = {}) => {
                 sessions: total('sessions'), shown: total('shown'), repeats: total('repeats'), measured: total('measured'),
                 estimated_tokens: total('estimated_tokens'), weeks,
                 rated_deliveries: {
-                    useful: total('useful'), unhelpful: total('unhelpful'), wrong: total('wrong'), stale: total('stale'),
+                    incomplete: total('incomplete'), useful: total('useful'), unhelpful: total('unhelpful'), wrong: total('wrong'), stale: total('stale'),
                 },
                 useful: count('useful') + weeks[6].useful + weeks[7].useful,
-                unhelpful: count('unhelpful'),
+                unhelpful: count('unhelpful'), incomplete: count('incomplete'),
+                missed: total('missed'), uncaptured: total('uncaptured'),
+                learnt: recent.map(m => ({ ...m, importance: 3, kind: 'fact', created_at: now(), reason: 'Reusable finding' })),
                 wrong: count('wrong') + weeks[6].wrong, stale: count('stale') + weeks[7].stale,
                 overdue: 1, duplicates: 0, conflicts: 2, recent,
             };

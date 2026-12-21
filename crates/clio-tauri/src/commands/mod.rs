@@ -1,5 +1,6 @@
 pub mod attention;
 pub mod work;
+pub mod checks;
 pub mod clipboard;
 pub mod deduplication;
 pub mod housekeeping;

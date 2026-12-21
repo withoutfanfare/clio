@@ -83,6 +83,8 @@ recent commits and dated entries from `.support/Log.md` on this computer,
 even when the handover comes over SSH. Check test results and deployment
 separately.
 
+The JSON response lists up to 25 recent `fact_keys` for the project.
+Each reading can include the exact `value` and its `source`.
 Use `--fact-key` to trace [observations of one fact](#automatic-budgets-and-current-evidence).
 `facts.current` holds a memory ID for `supported` evidence, or null for
 `insufficient` or `conflicting` evidence. History can predate `--since`.
@@ -374,6 +376,23 @@ right project rather than wherever the model guesses. The model may still
 promote a genuinely cross-project fact to `global`. `--namespace` overrides both,
 forcing every extracted memory into the given namespace.
 
+### What automatic capture keeps
+
+Distillation asks for the reason behind a decision, the consequence of
+a finding and the evidence needed to close a commitment. It filters
+unaccepted proposals and routine deployment summaries before applying
+the item cap. Ordinary context normally has importance 3. Accepted choices
+and findings with consequences can carry more weight. Manual entries keep
+their supplied importance.
+
+A changing setting can carry `fact_key`, `value`, `observed_at` and
+`evidence`. A reading needs a stable dotted key, an exact value in the
+text and an RFC 3339 time. Use one key per device or environment. Distilled
+readings can report observations or session statements. They cannot claim
+the authority of a verified runtime check. Retrying the same reading costs
+no extra knowledge slot. A later reading, including a return to an earlier
+value, keeps its own source and time.
+
 ### Checkpoint (exact-once session capture)
 
 `checkpoint` distils a session delta like `distill`, but commits it **exactly
@@ -515,6 +534,16 @@ explicit useful flag bypasses that pause. Importance 5 remains eligible. Short c
 “yes please” skip background knowledge. Attention can still appear.
 
 Automatic task matches use the wording and type of work to rank candidates.
+For instance, a writing request can bring in a global style preference,
+a handover can favour outstanding work and a review can lead with the
+applicable rule. Unrelated conditional rules can stay quiet on a question
+about a limit. Mixed requests involving deletion retain their safeguards.
+
+A matching passage can replace a generic summary or opening paragraph.
+Clio selects up to 400 characters around the matching sentence, including
+nearby qualifications where space allows. The request budget can shorten
+it further. The source stays intact.
+
 Historical questions can retrieve older evidence. Automatic knowledge skips
 muted, disputed and stale records even for historical questions. Ordinary
 resume can show warnings on historical material. Current-state questions
@@ -535,8 +564,10 @@ the same staff does not match the passenger rule.
 
 Give each observation its own `source_ref` to keep separate records.
 Reuse a `fact_key` in `metadata` for one fact in one environment.
-Current-state queries can find a newer observation by key even when its
-wording has changed. A short update that identifies a build can omit the
+Automatic questions about a setting can find a newer observation by key
+even when its wording has changed. A request for history still reaches
+the earlier values. When a stronger dated source explicitly replaces a
+legacy rate, Clio can omit the earlier rate from current answers. A short update that identifies a build can omit the
 app or platform if current evidence identifies it unambiguously. If you
 ask for the Parcel app version and only iOS appears under that key,
 “Build 5 deployed” can update “Parcel iOS app version 4”. Even an older
@@ -552,7 +583,7 @@ Use separate keys for different products and platforms.
 ```
 
 For comparable current claims Clio favours dated `runtime` evidence, then
-`config` or `documentation`, `user`, `observation` and finally weaker records
+`config` or `documentation`, `user`, `observation` or `session` and finally weaker records
 or `inference`. With no `observed_at`, it uses the memory's update time.
 Only the leading candidate for a non-empty `fact_key` survives in that
 knowledge section. If equally strong observations at the same time disagree,

@@ -417,10 +417,28 @@ struct ReviewCommitmentParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct QualityFeedbackParams {
     memory_id: String,
-    /// Receipt from memory_quality. Required for unhelpful.
+    /// Receipt from memory_quality. Required for unhelpful and incomplete.
     delivery_id: Option<String>,
     updated_at: String,
     verdict: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RecallCheckParams {
+    namespace: String,
+    question: String,
+    expected: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RecallGapParams {
+    namespace: String,
+    check_id: String,
+    kind: String,
+    memory_id: Option<String>,
+    updated_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -433,6 +451,9 @@ struct SuggestionRatings {
     /// Numbers that were clearly irrelevant to this task. Skip uncertain items.
     #[serde(default)]
     unhelpful: Vec<u8>,
+    /// Shown source was relevant but the excerpt omitted the answer.
+    #[serde(default)]
+    incomplete: Vec<u8>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2675,10 +2696,18 @@ impl ClioServer {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
-            clio_core::quality::rate_suggestions(&conn, &params.receipt, &params.useful, &params.unhelpful)
-                .map(|count| serde_json::json!({"recorded":count}).to_string())
-                .map_err(|e| format_clio_error(&e))
-        }).await.map_err(|e| format!("Internal error: task failed: {e}"))?
+            clio_core::quality::rate_excerpts(
+                &conn,
+                &params.receipt,
+                &params.useful,
+                &params.unhelpful,
+                &params.incomplete,
+            )
+            .map(|count| serde_json::json!({"recorded":count}).to_string())
+            .map_err(|e| format_clio_error(&e))
+        })
+        .await
+        .map_err(|e| format!("Internal error: task failed: {e}"))?
     }
 
     /// Record whether a memory helped.
@@ -3219,6 +3248,65 @@ impl ClioServer {
     }
 
     #[tool(
+        description = "Preview a user-written recall check without recording or acknowledging it. Use a short non-sensitive question and an expected phrase. Never sends data to hosted embedding providers."
+    )]
+    async fn memory_recall_check(
+        &self,
+        Parameters(params): Parameters<RecallCheckParams>,
+    ) -> Result<String, String> {
+        let check = clio_core::quality::checks::Check {
+            namespace: params.namespace,
+            question: params.question,
+            expected: params.expected,
+        };
+        check.validate().map_err(|e| format_clio_error(&e))?;
+        let settings = self.settings()?;
+        let backend = self.embedding_backend.clone();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let embedding = if matches!(
+                settings.embeddings,
+                clio_core::embeddings::EmbeddingConfig::Local { .. }
+            ) {
+                fused_query_embedding(&settings.scoring, Some(&check.question), backend)
+            } else {
+                None
+            };
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            let result = clio_core::quality::checks::run(&conn, &check, &settings, embedding)
+                .map_err(|e| format_clio_error(&e))?;
+            serde_json::to_string(&result).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Record an explicitly confirmed missed or uncaptured example once per private check ID. A miss needs its source memory ID and revision. Never infer a gap from silence or a failed search."
+    )]
+    async fn memory_report_gap(
+        &self,
+        Parameters(params): Parameters<RecallGapParams>,
+    ) -> Result<String, String> {
+        let gap = clio_core::quality::checks::Gap {
+            namespace: params.namespace,
+            check_id: params.check_id,
+            kind: params.kind,
+            memory_id: params.memory_id,
+            updated_at: params.updated_at,
+        };
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            clio_core::quality::checks::report_gap(&conn, &gap)
+                .map(|ok| ok.to_string())
+                .map_err(|e| format_clio_error(&e))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
         description = "Read 30 days of delivery and feedback measures, weekly trends, live quality counts and recent suggestion titles as JSON. Optional namespace filter."
     )]
     async fn memory_quality(
@@ -3238,7 +3326,7 @@ impl ClioServer {
     }
 
     #[tool(
-        description = "Apply a requested quality control on the exact displayed revision. Verdict is useful, unhelpful (irrelevant), stale, wrong, mute or unmute. Mute affects automatic suggestions only."
+        description = "Apply a requested quality control on the exact displayed revision. Verdict is useful, unhelpful (irrelevant), incomplete (right source, answer omitted), stale, wrong, mute or unmute. Mute affects automatic suggestions only."
     )]
     async fn memory_quality_feedback(
         &self,
@@ -5510,7 +5598,9 @@ mod surface_tests {
 
         // The default is unchanged: every tool, every instruction line.
         let full = server_with(&[]);
-        assert_eq!(full.tool_router.list_all().len(), 34);
+        assert_eq!(full.tool_router.list_all().len(), 36);
+        assert!(full.tool_router.has_route("memory_recall_check"));
+        assert!(full.tool_router.has_route("memory_report_gap"));
         assert!(full.tool_router.has_route("memory_rate_suggestions"));
         assert!(full.tool_router.has_route("memory_quality"));
         assert!(full.tool_router.has_route("memory_quality_feedback"));

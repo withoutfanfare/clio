@@ -114,12 +114,13 @@ pub async fn cmd_quality_feedback(
 pub async fn cmd_continuity(
     app: AppHandle,
     namespace: String,
+    fact_key: Option<String>,
 ) -> Result<clio_core::continuity::Report, CommandError> {
     if let Some(remote) = app.state::<AppState>().remote() {
         return remote
             .call_json(
                 "memory_continuity",
-                serde_json::json!({ "namespace": namespace }),
+                serde_json::json!({ "namespace": namespace, "fact_key": fact_key }),
             )
             .await;
     }
@@ -131,7 +132,7 @@ pub async fn cmd_continuity(
             &namespace,
             None,
             None,
-            None,
+            fact_key.as_deref(),
         )?)
     })
     .await

@@ -157,3 +157,30 @@ test('an uncertain decision clears the stale report and cannot be retried by ref
   await state.confirm();
   assert.equal(calls.filter(([cmd]) => cmd === 'cmd_review_commitment').length, 1);
 });
+
+test('fact history requires selecting a known key and stays within the project', async t => {
+  const key = 'backups.frequency';
+  const { state, calls, store } = await mount(t, (cmd, args) => {
+    if (cmd !== 'cmd_continuity') return {};
+    return { ...report(args.namespace), fact_keys: [key],
+      facts: args.factKey ? { key, status: 'supported', current: 'new',
+        observations: [{ id: 'new', value: 'hourly' }, { id: 'old', value: 'daily' }] } : null };
+  });
+  await state.chooseFact('foreign');
+  assert.equal(state.factKey.value, '');
+  await state.chooseFact(key);
+  assert.deepEqual(calls.at(-1), ['cmd_continuity', { namespace: project, factKey: key }]);
+  assert.deepEqual(state.readings.value.map(i => i.value), ['hourly']);
+  state.history.value = true;
+  assert.deepEqual(state.readings.value.map(i => i.value), ['hourly', 'daily']);
+  let opened;
+  store.openDrawer = async (id, options) => { opened = { id, ...options }; };
+  await state.openReading('old');
+  assert.equal(opened.namespace, project);
+  state.workspace.value = 'project:other';
+  assert.equal(opened.isCurrent(), false);
+  assert.equal(state.factKey.value, '');
+  assert.equal(state.history.value, false);
+  await flush();
+  assert.deepEqual(state.readings.value, []);
+});

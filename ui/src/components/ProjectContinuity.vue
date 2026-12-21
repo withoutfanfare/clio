@@ -27,6 +27,12 @@ const validRemaining = computed(() => remainingLength.value > 0 && remainingLeng
 const sections = [["open", "Open commitments"], ["changes", "What changed"]] as const;
 const confirmations = { partial: "Save next step", resolve: "Confirm completion", keep: "Keep commitment open" };
 const showAll = ref(false);
+const factKey = ref("");
+const history = ref(false);
+const facts = computed(() => report.value?.facts);
+const readings = computed(() => facts.value?.observations.filter(item =>
+  history.value || !facts.value?.current || item.id === facts.value.current,
+) ?? []);
 let request = 0;
 
 const connection = computed(() => {
@@ -60,15 +66,35 @@ async function loadProject(notice = "") {
   loading.value = isProject(namespace);
   if (!loading.value) return;
   try {
-    const data = await continuity(namespace);
+    const data = await continuity(namespace, factKey.value || undefined);
     if (current !== request) return;
-    if (data.namespace !== namespace) throw new Error("Unexpected workspace");
-    report.value = data;
+    if (data.namespace !== namespace || (factKey.value && data.facts?.key !== factKey.value)) {
+      throw new Error("Unexpected project or fact");
+    }
+    report.value = { ...data, fact_keys: data.fact_keys ?? [] };
   } catch {
     if (current === request) error.value = "Could not load this project. Check the connection and refresh.";
   } finally {
     if (current === request) loading.value = false;
   }
+}
+
+function chooseFact(key: string | number) {
+  if (saving.value || pending.value || (key && !report.value?.fact_keys.includes(String(key)))) return;
+  factKey.value = String(key);
+  history.value = false;
+  return loadProject();
+}
+
+function openReading(id: string) {
+  if (pending.value || saving.value || !readings.value.some(r => r.id === id)) return;
+  const current = request;
+  return store.openDrawer(id, {
+    eligibleOnly: true,
+    namespace: workspace.value,
+    isCurrent: () => current === request && !pending.value,
+    onUnavailable: () => void loadProject("This reading is now historical or unavailable. Check the latest evidence."),
+  });
 }
 
 function choose(review: CommitmentReview, action: ReviewAction) {
@@ -116,7 +142,11 @@ function refresh(reloadProjects = false) {
   void loadProject();
 }
 
-watch(workspace, () => void loadProject(), { flush: "sync" });
+watch(workspace, () => {
+  factKey.value = "";
+  history.value = false;
+  void loadProject();
+}, { flush: "sync" });
 watch(() => store.selectedNamespace, ns => { workspace.value = ns && isProject(ns) ? ns : ""; });
 onMounted(() => {
   refresh();
@@ -186,6 +216,34 @@ onUnmounted(() => {
         :disabled="!!pending || saving" @click="showAll = !showAll">
         {{ showAll ? "Show first commitment" : `Show all ${report.reviews.length} commitments to review` }}
       </SButton>
+      <section class="facts" aria-label="Changing facts">
+        <h3>Changing facts</h3>
+        <p v-if="!report.fact_keys.length && !facts" class="note">No dated facts recorded yet for this project.</p>
+        <div v-else class="actions">
+          <SSelect :model-value="factKey" size="sm" aria-label="Fact to inspect" :disabled="saving || !!pending"
+            @update:model-value="chooseFact">
+            <option value="">Choose a recent fact</option>
+            <option v-for="key in report.fact_keys" :key="key" :value="key">{{ key }}</option>
+          </SSelect>
+          <template v-if="facts">
+            <SButton size="sm" variant="secondary" :aria-pressed="!history" @click="history = false">Current</SButton>
+            <SButton size="sm" variant="secondary" :aria-pressed="history" @click="history = true">History</SButton>
+          </template>
+        </div>
+        <template v-if="facts">
+          <p v-if="facts.status === 'conflicting'" role="alert">The evidence disagrees. Review the sources before using a value.</p>
+          <p v-else-if="!facts.current" class="note">There is no reliable current value.</p>
+          <article v-for="item in readings" :key="item.id">
+            <strong>{{ item.value || item.title }}</strong>
+            <span v-if="facts.current === item.id" class="current"> · Current</span>
+            <p>{{ item.detail }}</p>
+            <p class="note">{{ item.kind }}<template v-if="item.source"> · {{ item.source }}</template>
+              · <time :datetime="item.at">{{ memoryTimestamp(item.at) }}</time>
+              <button class="source" :disabled="!!pending || saving" @click="openReading(item.id)">Open source</button>
+            </p>
+          </article>
+        </template>
+      </section>
       <div class="overview">
         <div v-for="[key, title] in sections" :key="key">
           <h3>{{ title }}<template v-if="key === 'changes' && report.since"> since <time :datetime="report.since" :title="memoryTimestamp(report.since)">{{ memoryDate(report.since) }}</time></template></h3>
@@ -203,6 +261,11 @@ onUnmounted(() => {
 
 <style scoped>
 .continuity { margin-block: var(--space-4); }
+.facts { margin-block: var(--space-3); overflow-wrap: anywhere; }
+.facts .actions { margin-bottom: var(--space-2); }
+.facts [aria-pressed="true"] { box-shadow: inset 0 -2px var(--color-accent); }
+.current { color: var(--color-accent); font-weight: 600; }
+.facts .source { margin-inline-start: var(--space-1); }
 header, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 header > :first-child { margin-right: auto; }
 select { max-width: min(100%, 280px); min-width: 0; }

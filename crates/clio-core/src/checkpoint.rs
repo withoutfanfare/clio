@@ -872,6 +872,8 @@ mod tests {
             attention: None,
             resolves: None,
             lifetime: crate::capture::Lifetime::Durable,
+            observation: None,
+            basis: None,
         }
     }
 

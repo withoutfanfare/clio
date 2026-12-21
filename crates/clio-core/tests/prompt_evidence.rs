@@ -731,3 +731,207 @@ fn deployment_tense_products_and_conditional_instructions() {
     repository::remember(&db, &other, &Default::default()).unwrap();
     assert!(automatic(&db, "Which Parcel iOS app version is deployed now?").is_empty());
 }
+
+#[test]
+fn relevant_passages_are_bounded_preserve_exceptions_and_respect_privacy() {
+    let prefix = "The ferry serves the east coast. ".repeat(22);
+    let query = "What is the ferry luggage allowance at weekends?";
+    let answer = "Luggage allowance at weekends is 28.5 kg. Except on public holidays.";
+    for (text, summary, tags, found) in [
+        (format!("{prefix}{answer}"), "", vec![], true),
+        (
+            format!("{prefix}{answer}"),
+            "General ferry timetable",
+            vec![],
+            true,
+        ),
+        (
+            format!("{prefix}{answer}"),
+            "General ferry timetable",
+            vec!["private"],
+            false,
+        ),
+        (
+            format!("{prefix}{answer}"),
+            "General ferry timetable",
+            vec!["sensitive"],
+            false,
+        ),
+        (
+            format!("{prefix}Luggage allowance at weekends is 28.5 kg with password example."),
+            "General ferry timetable",
+            vec![],
+            false,
+        ),
+    ] {
+        let db = db::open_in_memory().unwrap();
+        let input = serde_json::from_value(json!({
+            "namespace": NS, "kind":"fact", "title":"Ferry luggage", "content": text,
+            "summary":summary, "tags":tags
+        }))
+        .unwrap();
+        let id = repository::remember(&db, &input, &Default::default())
+            .unwrap()
+            .id;
+        let items = automatic(&db, query);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].memory_id, id);
+        assert_eq!(items[0].content.contains(answer), found);
+        assert!(!items[0].content.contains("password"));
+        assert!(items[0].content.chars().count() <= 400);
+        assert_eq!(repository::get(&db, &id).unwrap().content, text);
+    }
+}
+
+#[test]
+fn a_unicode_paragraph_can_contain_an_answer_past_the_first_window() {
+    let db = db::open_in_memory().unwrap();
+    put(
+        &db,
+        "fact",
+        &format!(
+            "{}ferry luggage allowance 24 kg {}",
+            "café 🎫 ".repeat(120),
+            "réservé ".repeat(90)
+        ),
+        "documentation",
+        NOW,
+        "baggage",
+    );
+    let items = automatic(&db, "What is the ferry luggage allowance?");
+    assert!(items[0].content.contains("ferry luggage allowance 24 kg"));
+    assert!(items[0].content.chars().count() <= 400);
+}
+
+#[test]
+fn rates_are_distinct_from_test_counts_and_storage_allowances() {
+    let db = db::open_in_memory().unwrap();
+    let text = format!(
+        "{}Ferry quotas allow 47 crossings per day on weekdays. Except on bank holidays. \
+        Crews ran 73 ferry checks. {}Each ferry keeps up to 35 ordinary tickets per vessel.",
+        "General guidance on the timetable. ".repeat(14),
+        "A separate rule covers storage. ".repeat(14),
+    );
+    let input = serde_json::from_value(json!({
+        "namespace":NS,"kind":"fact","title":"Ferry handbook","content":text
+    }))
+    .unwrap();
+    repository::remember(&db, &input, &Default::default()).unwrap();
+    let rate = automatic(&db, "What is the daily ferry quota for crossings?");
+    assert!(rate[0].content.contains("47 crossings per day"));
+    assert!(rate[0].content.contains("Except on bank holidays"));
+    let stock = automatic(
+        &db,
+        "What is the ferry limit for ordinary tickets per vessel?",
+    );
+    assert!(stock[0].content.contains("35 ordinary tickets"));
+}
+
+#[test]
+fn conditional_rules_are_quiet_for_unrelated_questions_but_active_for_the_action() {
+    let db = db::open_in_memory().unwrap();
+    let mut ids = Vec::new();
+    for (title, text, importance) in [
+        (
+            "Deletion of ticket records",
+            "Deleting a ticket requires a verified backup.",
+            5,
+        ),
+        (
+            "Payment safety",
+            "Never send customers real payment requests in tests.",
+            5,
+        ),
+        (
+            "Code review",
+            "For diff reviews only cite the supplied patch.",
+            4,
+        ),
+    ] {
+        let input = serde_json::from_value(json!({
+            "namespace":NS,"kind":"constraint","title":title,"content":text,"importance":importance
+        }))
+        .unwrap();
+        ids.push(
+            repository::remember(&db, &input, &Default::default())
+                .unwrap()
+                .id,
+        );
+    }
+    let seen = |query: &str, i: usize| automatic(&db, query).iter().any(|v| v.memory_id == ids[i]);
+    assert!(!seen("How many boarding passes are allowed per day?", 0));
+    assert!(seen("How many boarding passes are allowed per day?", 1));
+    assert!(seen("How many ticket records can I delete?", 0));
+    assert!(seen(
+        "How many ticket records can I keep before purging the rest?",
+        0
+    ));
+    assert!(!seen("Draft a letter about the timetable", 2));
+    assert!(seen("Review this diff", 2));
+}
+
+#[test]
+fn general_safeguards_and_passages_in_matching_rules_survive_quantity_questions() {
+    let db = db::open_in_memory().unwrap();
+    let text = format!(
+        "Life jackets are compulsory for all passengers. {} The boarding allowance is 24 passengers per day.",
+        "Read the handbook. ".repeat(28)
+    );
+    let input = serde_json::from_value(json!({
+        "namespace":NS,"kind":"constraint","title":"Passenger safety","content":text,"importance":5
+    }))
+    .unwrap();
+    let rule = repository::remember(&db, &input, &Default::default()).unwrap();
+    assert!(
+        automatic(&db, "How many cabins are there?")
+            .iter()
+            .any(|m| m.memory_id == rule.id)
+    );
+    let passengers = automatic(&db, "What is the daily boarding allowance for passengers?");
+    assert_eq!(passengers.len(), 1);
+    assert!(passengers[0].content.contains("24 passengers per day"));
+    assert!(
+        passengers[0]
+            .content
+            .contains("Life jackets are compulsory")
+    );
+}
+
+#[test]
+fn global_writing_preferences_never_import_private_context_or_unrelated_safety_preferences() {
+    let db = db::open_in_memory().unwrap();
+    for (text, tags) in [
+        (
+            "Use the private greeting for correspondence.",
+            vec!["private"],
+        ),
+        ("Prefer a separate browser for testing.", vec![]),
+    ] {
+        let input = serde_json::from_value(json!({
+            "namespace":"global","kind":"preference","content":text,"tags":tags
+        }))
+        .unwrap();
+        repository::remember(&db, &input, &Default::default()).unwrap();
+    }
+    for query in ["Draft a letter", "Draft a safety briefing"] {
+        assert!(automatic(&db, query).is_empty(), "{query}");
+    }
+}
+
+#[test]
+fn requested_unit_beats_an_earlier_count_of_related_checks() {
+    let db = db::open_in_memory().unwrap();
+    let input = serde_json::from_value(json!({
+        "namespace":NS,"kind":"fact","title":"Ferry reservations",
+        "content":format!(
+            "Ferry reservations passed 22 boarding tests. {} Each ferry allows 47 reservations per day.",
+            "Read the harbour guide for the timetable. ".repeat(12)
+        )
+    })).unwrap();
+    repository::remember(&db, &input, &Default::default()).unwrap();
+    let items = automatic(
+        &db,
+        "How many reservations can I make before boarding each ferry?",
+    );
+    assert!(items[0].content.contains("47 reservations per day"));
+}

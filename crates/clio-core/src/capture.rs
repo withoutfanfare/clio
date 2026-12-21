@@ -3,6 +3,11 @@
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 
+mod observation;
+mod selection;
+pub use observation::Observation;
+pub use selection::Basis;
+
 use crate::error::{ClioError, Result};
 use crate::models::{Memory, RememberInput};
 use crate::review::{ReviewInput, ReviewItem};
@@ -155,6 +160,12 @@ pub struct DistilledMemory {
     /// Expiry policy. Decisions, preferences, constraints, receipts and open loops stay durable.
     #[serde(default)]
     pub lifetime: Lifetime,
+    /// A dated reading with an explicit scope. Unstructured memories stay valid.
+    #[serde(default, flatten)]
+    pub observation: Option<Observation>,
+    /// What justified keeping this memory. Absent on older captures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<Basis>,
 }
 
 impl DistilledMemory {
@@ -171,6 +182,14 @@ impl DistilledMemory {
     ) -> Result<()> {
         if let Some(attention) = &self.attention {
             metadata.insert("attention".into(), serde_json::to_value(attention)?);
+        }
+        if let Some(basis) = self.basis {
+            metadata.insert("capture_basis".into(), serde_json::to_value(basis)?);
+        }
+        if let Some(reading) = &self.observation
+            && let Some(fields) = serde_json::to_value(reading)?.as_object()
+        {
+            metadata.extend(fields.clone());
         }
         let days = match self.lifetime {
             Lifetime::Status => STATUS_LIFETIME_DAYS,
@@ -265,15 +284,17 @@ const DISTILLATION_SYSTEM_PROMPT: &str = r#"KNOWLEDGE
 Emit at most 3 knowledge items, including suggested follow-ups. Most sessions yield zero. Keep three if all three are genuinely distinct and valuable. Explicit commitments have priority and may extend the total to 5 items. Do not combine weak items.
 
 Each memory has these fields:
-- "content": self-contained evidence, understandable without the session
+- "basis": "accepted" for a user-approved decision with its rationale, "preference" for an explicit lasting preference, "constraint" for a binding rule, "finding" for reproducible knowledge, "commitment" for an obligation or "completion" for evidence resolving one. An assistant's proposal or a report of work done is not a decision. Omit proposals and routine activity.
+- "content": self-contained evidence, understandable without the session. For findings explain the condition, consequence and any exception. State who accepted a choice and why. Avoid reporting the actions taken to discover it.
 - "kind": "note", "fact", "decision", "task", "observation", "constraint" or "preference"
 - "title": stable, specific topic label (max 240 characters)
 - "summary": one sentence (max 1000 characters)
 - "tags": 1 to 5 lowercase tags with hyphens instead of spaces
 - "namespace": "project:<slug>" or "topic:<slug>". Use "global" for explicitly cross-project information. A user preference for every project always belongs to "global" regardless of the project header.
-- "importance": integer 1 to 5. Use 3 for normal knowledge, 4 for important decisions or hard-won facts, 5 for critical invariants and risks, 1 or 2 for minor details
+- "importance": normally 3. Use 4 for an accepted choice or a demonstrated consequence that would change future work. Reserve 5 for a critical invariant or concrete risk of harm. Use 1 or 2 for minor details. Confidence in a statement does not make it important.
 - "confidence": float 0 to 1 for how certain you are this is worth keeping
 - "lifetime": "durable" by default. Use "debug" for reproducible temporary diagnostic evidence that will help the next investigation (14 days). Keep lasting fixes and decisions durable. Reserve "status" for completion evidence below.
+- For a changing setting or limit, use kind "fact" and include "fact_key" (stable lowercase subject.scope.property, e.g. ferry.east-quay.baggage), "value" (exact text including units), "evidence": "observation", and "observed_at" (RFC3339 with offset) only if the observation time is explicit. For a current setting reported in this session without an explicit timestamp, use "evidence": "session" and omit observed_at. Keep each environment or device separate. Reuse the key when the value changes, never include the value or date in the key. Include the scope, value and reason for the change in the content. Never guess a timestamp or report an assumption as a reading. Omit these fields for ordinary knowledge.
 - "attention": required on every "task". Put the follow-up fields below inside this nested JSON object.
 
 OPEN LOOPS AND FOLLOW-UPS
@@ -282,7 +303,7 @@ Keep an outstanding obligation as its own "task" memory with an "attention" obje
 - "owner": who owes it, defaulting to "user" unless someone else is named
 - "due_at" / "remind_at": ISO-8601 UTC timestamps only for a stated time
 - "trigger": "project-session" when requested for the next working session in this project
-- "waiting_on" and "completion_condition": what blocks it and what proves it done, if stated
+- "waiting_on" and "completion_condition": what blocks it and the concrete evidence that will prove it done, if stated. Keep any acceptance criteria, exact target and check together. Never invent a deadline or completion condition.
 If the digest explicitly confirms a known open loop was completed AND gives its stable Clio memory ID or external reference, return a "note" with "resolves": "<identifier>", "lifetime": "status" and the completion evidence. Never guess an identifier or open a new task for completed work.
 
 FINAL CHECK
@@ -859,7 +880,7 @@ fn parse_numbered(raw: &str) -> Result<Vec<(usize, DistilledMemory)>> {
             if content.is_empty() {
                 return None;
             }
-            let c = classification_from_value(item, true);
+            let mut c = classification_from_value(item, true);
             // Still accept older provider responses and saved fixtures.
             if c.kind == "receipt" {
                 if seen_receipt {
@@ -867,7 +888,7 @@ fn parse_numbered(raw: &str) -> Result<Vec<(usize, DistilledMemory)>> {
                 }
                 seen_receipt = true;
             }
-            let attention = item.get("attention").and_then(|value| {
+            let mut attention = item.get("attention").and_then(|value| {
                 if !value.is_object() {
                     return None;
                 }
@@ -914,6 +935,20 @@ fn parse_numbered(raw: &str) -> Result<Vec<(usize, DistilledMemory)>> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
+            let basis = item
+                .get("basis")
+                .and_then(|b| serde_json::from_value(b.clone()).ok());
+            let reading = Observation::read(item, &content);
+            if !selection::keep(
+                &mut c,
+                &content,
+                basis,
+                &mut attention,
+                resolves.is_some(),
+                reading.is_some(),
+            ) {
+                return None;
+            }
             // A generic activity title is weak evidence of noise. Never let
             // it discard an obligation or evidence of completion.
             if attention.is_none()
@@ -931,9 +966,20 @@ fn parse_numbered(raw: &str) -> Result<Vec<(usize, DistilledMemory)>> {
                     _ => Lifetime::Durable,
                 }
             };
+            let observation = if matches!(c.kind.as_str(), "fact" | "observation")
+                && attention.is_none()
+                && resolves.is_none()
+                && lifetime == Lifetime::Durable
+            {
+                reading
+            } else {
+                None
+            };
             Some((
                 index,
                 DistilledMemory {
+                    basis,
+                    observation,
                     content,
                     kind: c.kind,
                     title: c.title,
@@ -1622,6 +1668,9 @@ pub(crate) fn free_sighting(
     namespace: &str,
     memory: &DistilledMemory,
 ) -> Result<bool> {
+    if let Some(reading) = &memory.observation {
+        return Ok(observation::same_reading(conn, namespace, reading)?.is_some());
+    }
     let content = &memory.content;
     if crate::repository::find_content_duplicate(conn, namespace, content)?.is_some() {
         return Ok(memory.attention.is_none());
@@ -2124,7 +2173,13 @@ fn match_or_queue(
         .metadata
         .get("attention")
         .is_some_and(|a| a["explicitness"] != "explicit");
-    if let Some(id) = crate::repository::find_content_duplicate(conn, namespace, content)? {
+    let reading = Observation::read(&input.metadata, content);
+    let twin = if let Some(reading) = &reading {
+        observation::same_reading(conn, namespace, reading)?
+    } else {
+        crate::repository::find_content_duplicate(conn, namespace, content)?
+    };
+    if let Some(id) = twin {
         if suggested {
             input.metadata["canonical_memory_id"] = id.into();
             return queue(input);
@@ -2139,6 +2194,18 @@ fn match_or_queue(
             ArchivedTwin::Proposed(item) => CaptureResult::Queued(item),
             ArchivedTwin::Rejected(memory) => CaptureResult::Stored(memory),
         }));
+    }
+    let low_confidence = review_threshold
+        .zip(input.suggested_confidence)
+        .is_some_and(|(min, value)| value < min);
+    // Dated readings are a time series. A new value is expected to have
+    // the same title. Retain the archive and supersession checks above.
+    if let Some(reading) = reading {
+        return if low_confidence || reading.evidence == "inference" {
+            queue(input)
+        } else {
+            Ok(None)
+        };
     }
     // Only a confirmed variant may silently count as a sighting. A new
     // commitment or completion still needs its own decision, even if the
@@ -2179,10 +2246,7 @@ fn match_or_queue(
             return queue(input);
         }
     }
-    if review_threshold
-        .zip(input.suggested_confidence)
-        .is_some_and(|(min, value)| value < min)
-    {
+    if low_confidence {
         return queue(input);
     }
     Ok(None)

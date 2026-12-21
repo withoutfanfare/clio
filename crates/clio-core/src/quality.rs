@@ -5,6 +5,8 @@ use crate::{db, events, repository};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
+pub mod checks;
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Report {
     pub namespace: Option<String>,
@@ -22,15 +24,87 @@ pub struct Report {
     pub unhelpful: usize,
     pub stale: usize,
     pub wrong: usize,
+    #[serde(default)]
+    pub incomplete: usize,
+    #[serde(default)]
+    pub missed: usize,
+    #[serde(default)]
+    pub uncaptured: usize,
     pub overdue: usize,
     pub conflicts: usize,
     pub duplicates: usize,
     pub recent: Vec<Suggestion>,
     #[serde(default)]
+    pub learnt: Vec<Capture>,
+    #[serde(default)]
     pub rated_deliveries: Option<RatedDeliveries>,
     // Older servers can still supply the original 30-day report.
     #[serde(default)]
     pub weeks: Vec<Week>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Capture {
+    pub id: String,
+    pub namespace: String,
+    pub title: String,
+    pub kind: String,
+    pub importance: i32,
+    pub source: String,
+    pub created_at: String,
+    pub reason: String,
+}
+
+fn learnt(conn: &Connection, namespace: Option<&str>, now: &str) -> Result<Vec<Capture>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id FROM memories m WHERE archived_at IS NULL
+         AND (?1 IS NULL OR namespace=?1) AND kind!='receipt'
+         AND (source LIKE '%-session' OR CASE WHEN json_valid(metadata_json)
+              THEN json_type(metadata_json,'$.capture_basis') END = 'text')
+         AND julianday(created_at) BETWEEN julianday(?2)-30 AND julianday(?2)
+         AND (valid_from IS NULL OR julianday(valid_from)<=julianday(?2))
+         AND (valid_until IS NULL OR julianday(valid_until)>julianday(?2)) {}
+         ORDER BY created_at DESC,id LIMIT 60",
+        crate::knowledge::CURRENT_SQL
+    ))?;
+    let ids = stmt
+        .query_map(params![namespace, now], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let mut rows = repository::get_many_eligible(conn, &ids, false, true)?;
+    rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+    Ok(rows
+        .into_iter()
+        .filter(crate::continuity::safe)
+        .take(12)
+        .map(|m| {
+            let reason = if m.metadata["attention"]["explicitness"] == "explicit" {
+                "Explicit follow-up"
+            } else if m.metadata.get("resolves").is_some() {
+                "Evidence of completion"
+            } else if crate::continuity::fact_key(&m).is_some() {
+                "Dated reading of a changing fact"
+            } else {
+                match m.metadata["capture_basis"].as_str() {
+                    Some("accepted") => "Accepted decision",
+                    Some("preference") => "Stated preference",
+                    Some("constraint") => "Standing rule",
+                    Some("finding") => "Reusable finding",
+                    Some("commitment") => "Follow-up to review",
+                    _ => "Session capture without a recorded reason",
+                }
+            };
+            Capture {
+                id: m.id,
+                namespace: m.namespace,
+                title: crate::housekeeping::snippet(m.title.as_deref().unwrap_or("Untitled"), 120),
+                kind: m.kind,
+                importance: m.importance,
+                source: crate::housekeeping::snippet(m.source.as_deref().unwrap_or("Session"), 60),
+                created_at: m.created_at,
+                reason: reason.into(),
+            }
+        })
+        .collect())
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -106,9 +180,9 @@ pub fn feedback_for_delivery(
                     "This suggestion changed. Refresh before rating it.".into(),
                 ));
             }
-        } else if verdict == "unhelpful" {
+        } else if matches!(verdict, "unhelpful" | "incomplete") {
             return Err(ClioError::Validation(
-                "Not helpful requires a delivery_id.".into(),
+                "Relevance and excerpt ratings require a delivery_id.".into(),
             ));
         }
         if matches!(verdict, "mute" | "unmute") {
@@ -125,7 +199,7 @@ pub fn feedback_for_delivery(
                     },
                 )?;
             }
-        } else if verdict == "unhelpful" {
+        } else if matches!(verdict, "unhelpful" | "incomplete") {
             // Relevance is independent of factual accuracy. In particular,
             // never clear a warning just because a suggestion was irrelevant.
             events::record_event(
@@ -162,6 +236,16 @@ pub fn rate_suggestions(
     useful: &[u8],
     unhelpful: &[u8],
 ) -> Result<usize> {
+    rate_excerpts(conn, receipt, useful, unhelpful, &[])
+}
+
+pub fn rate_excerpts(
+    conn: &Connection,
+    receipt: &str,
+    useful: &[u8],
+    unhelpful: &[u8],
+    incomplete: &[u8],
+) -> Result<usize> {
     let mut requested = std::collections::BTreeMap::new();
     let invalid = || {
         ClioError::Validation(
@@ -171,7 +255,11 @@ pub fn rate_suggestions(
     if receipt.len() != 24 || !receipt.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid());
     }
-    for (positions, verdict) in [(useful, "useful"), (unhelpful, "unhelpful")] {
+    for (positions, verdict) in [
+        (useful, "useful"),
+        (unhelpful, "unhelpful"),
+        (incomplete, "incomplete"),
+    ] {
         for &position in positions {
             if !(1..=5).contains(&position) || requested.insert(position, verdict).is_some() {
                 return Err(invalid());
@@ -249,6 +337,8 @@ pub struct RatedDeliveries {
     pub unhelpful: usize,
     pub wrong: usize,
     pub stale: usize,
+    #[serde(default)]
+    pub incomplete: usize,
 }
 
 /// Ratings are attributed to the week of delivery. No prompts, session
@@ -258,6 +348,9 @@ pub struct Week {
     pub start: String,
     pub partial: bool,
     pub missed: Option<usize>,
+    pub uncaptured: Option<usize>,
+    #[serde(default)]
+    pub incomplete: usize,
     pub agent_rated: Option<usize>,
     pub agent_useful: Option<usize>,
     pub background_shown: Option<usize>,
@@ -307,7 +400,7 @@ fn weekly(
                 json_extract(metadata_json,'$.delivery_id') receipt
             FROM memory_events
             WHERE event_type IN ('feedback','suggestion_rating')
-              AND reason IN ('useful','unhelpful','wrong','stale')
+              AND reason IN ('useful','unhelpful','incomplete','wrong','stale')
               AND (?1 IS NULL OR namespace=?1)
               AND julianday(created_at) BETWEEN julianday((SELECT min(start) FROM weeks)) AND julianday(?2)
          ), matched AS (
@@ -338,8 +431,10 @@ fn weekly(
                 row_number() OVER (PARTITION BY delivery ORDER BY rating DESC) agent_last
             FROM matched WHERE nearest=1 AND actor='agent'
          ), misses AS MATERIALIZED (
-            SELECT date(created_at,'weekday 0','-6 days') start, count(*) n
-            FROM memory_events WHERE event_type='recall_missed'
+            SELECT date(created_at,'weekday 0','-6 days') start,
+                count(*) FILTER (WHERE event_type='recall_missed') n,
+                count(*) FILTER (WHERE event_type='capture_missed') uncaptured
+            FROM memory_events WHERE event_type IN ('recall_missed','capture_missed')
               AND (?1 IS NULL OR namespace=?1)
               AND julianday(created_at) BETWEEN julianday((SELECT min(start) FROM weeks)) AND julianday(?2)
             GROUP BY start
@@ -359,7 +454,10 @@ fn weekly(
             count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='unhelpful'),
             count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='wrong'),
             count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='stale'),
-            coalesce((SELECT n FROM misses WHERE misses.start=w.start),0)
+            coalesce((SELECT n FROM misses WHERE misses.start=w.start),0),
+            count(*) FILTER (WHERE reason='incomplete'),
+            count(*) FILTER (WHERE shown_at>=julianday(?2)-30 AND reason='incomplete'),
+            coalesce((SELECT uncaptured FROM misses WHERE misses.start=w.start),0)
          FROM weeks w LEFT JOIN counted d ON d.start=w.start
          LEFT JOIN latest l ON l.delivery=d.delivery AND l.last=1
          LEFT JOIN agent a ON a.agent_delivery=d.delivery AND a.agent_last=1
@@ -371,7 +469,10 @@ fn weekly(
         totals.unhelpful += r.get::<_, usize>(16)?;
         totals.wrong += r.get::<_, usize>(17)?;
         totals.stale += r.get::<_, usize>(18)?;
+        totals.incomplete += r.get::<_, usize>(21)?;
         Ok(Week {
+            incomplete: r.get(20)?,
+            uncaptured: r.get(22)?,
             missed: r.get(19)?,
             agent_rated: r.get(11)?,
             agent_useful: r.get(12)?,
@@ -413,12 +514,22 @@ pub fn report(conn: &Connection, namespace: Option<&str>, working_memory: bool) 
                 count(revision)-(SELECT count(*) FROM (SELECT DISTINCT memory_id, revision, attention_revision FROM deliveries WHERE revision IS NOT NULL)),
                 count(cost), coalesce(sum(cost),0) FROM deliveries",
             args, |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-        let (useful, stale, wrong, unhelpful) = conn.query_row(
+        let (useful, stale, wrong, unhelpful, incomplete) = conn.query_row(
             "SELECT count(*) FILTER(WHERE reason='useful'), count(*) FILTER(WHERE reason='stale'),
-              count(*) FILTER(WHERE reason='wrong'), count(*) FILTER(WHERE reason='unhelpful')
+              count(*) FILTER(WHERE reason='wrong'), count(*) FILTER(WHERE reason='unhelpful'),
+              count(*) FILTER(WHERE reason='incomplete')
               FROM memory_events WHERE event_type IN ('feedback','suggestion_rating')
               AND (?1 IS NULL OR namespace=?1) AND julianday(created_at) BETWEEN julianday(?2)-30 AND julianday(?2)",
-            args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        let (missed, uncaptured) = conn.query_row(
+            "SELECT count(*) FILTER(WHERE event_type='recall_missed'),
+                count(*) FILTER(WHERE event_type='capture_missed')
+             FROM memory_events WHERE event_type IN ('recall_missed','capture_missed')
+                AND (?1 IS NULL OR namespace=?1)
+                AND julianday(created_at) BETWEEN julianday(?2)-30 AND julianday(?2)",
+            args,
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         // SQLite keeps CROSS JOIN order. Start with actual links so a large
         // workspace never generates every possible pair of live memories.
         let (duplicates, conflicts, overdue) = conn.query_row(&format!(
@@ -506,6 +617,7 @@ pub fn report(conn: &Connection, namespace: Option<&str>, working_memory: bool) 
             .collect::<rusqlite::Result<_>>()?;
         let (weeks, rated) = weekly(conn, namespace.as_deref(), &generated_at)?;
         Ok(Report {
+            learnt: learnt(conn, namespace.as_deref(), &generated_at)?,
             weeks,
             rated_deliveries: Some(rated),
             namespace,
@@ -522,6 +634,9 @@ pub fn report(conn: &Connection, namespace: Option<&str>, working_memory: bool) 
             unhelpful,
             stale,
             wrong,
+            incomplete,
+            missed,
+            uncaptured,
             overdue,
             conflicts,
             duplicates,

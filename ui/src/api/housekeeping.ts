@@ -31,7 +31,7 @@ export function memoryHealth(): Promise<HealthReport | null> {
   return invoke("cmd_memory_health");
 }
 
-export type Rating = "useful" | "unhelpful" | "wrong" | "stale";
+export type Rating = "useful" | "unhelpful" | "wrong" | "stale" | "incomplete";
 export type Feedback = Rating | "mute" | "unmute";
 
 export interface QualityItem {
@@ -56,13 +56,15 @@ interface QualityCounts {
   useful: number;
   wrong: number;
   stale: number;
+  incomplete?: number;
+  missed?: number | null;
+  uncaptured?: number | null;
 }
 
 export interface QualityWeek extends QualityCounts {
   start: string;
   partial: boolean;
   unhelpful: number;
-  missed?: number | null;
   agent_rated?: number | null;
   agent_useful?: number | null;
   background_shown?: number | null;
@@ -82,6 +84,16 @@ export interface QualityReport extends QualityCounts {
   conflicts: number;
   duplicates: number;
   recent: QualityItem[];
+  learnt: {
+    id: string;
+    namespace: string;
+    title: string;
+    kind: string;
+    importance: number;
+    source: string;
+    created_at: string;
+    reason: string;
+  }[];
 }
 
 export function memoryQuality(namespace: string | null): Promise<QualityReport> {

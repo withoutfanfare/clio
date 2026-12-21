@@ -395,6 +395,7 @@ fn is_mutating_tool(tool: &str, action: Option<&str>) -> bool {
         "memory_inbox" => !matches!(action, Some("list" | "groups")),
         "memory_stats"
         | "memory_quality"
+        | "memory_recall_check"
         | "memory_continuity"
         | "memory_activity"
         | "memory_namespaces"
@@ -448,6 +449,8 @@ mod tests {
         assert!(!is_mutating_tool("memory_recall", None));
         assert!(!is_mutating_tool("memory_stats", None));
         assert!(is_mutating_tool("memory_quality_feedback", None));
+        assert!(is_mutating_tool("memory_report_gap", None));
+        assert!(!is_mutating_tool("memory_recall_check", None));
         assert!(is_mutating_tool("memory_feedback", None));
         assert!(is_mutating_tool("memory_action", Some("complete")));
         assert!(!is_mutating_tool("memory_action", Some("overview")));

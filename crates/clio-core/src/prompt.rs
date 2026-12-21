@@ -1,7 +1,11 @@
 //! Selection for prompts and current-state briefs. Explicit recall remains available
 //! for investigating older evidence and competing claims.
+mod relevance;
+mod replacements;
+
 use crate::continuity::fact_key;
 use crate::models::Memory;
+pub(crate) use relevance::{measured_unit, rate_positions};
 use std::collections::{HashMap, HashSet};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -307,6 +311,8 @@ enum Task {
     Review,
     Planning,
     Research,
+    Writing,
+    Resuming,
     Development,
     General,
 }
@@ -315,16 +321,49 @@ impl Task {
     fn classify(tokens: &HashSet<String>, history: bool, runtime: bool) -> Self {
         if history {
             Self::History
+        } else if any(
+            tokens,
+            &[
+                "draft",
+                "rewrite",
+                "reword",
+                "proofread",
+                "compose",
+                "wording",
+            ],
+        ) || (any(tokens, &["write", "writing", "reply", "respond"])
+            && any(
+                tokens,
+                &[
+                    "email", "letter", "message", "response", "post", "note", "copy", "slack",
+                    "update", "report",
+                ],
+            ))
+        {
+            Self::Writing
+        } else if any(tokens, &["resume", "resuming", "continue", "handover"])
+            || (tokens.contains("left") && tokens.contains("off"))
+            || (tokens.contains("pick") && tokens.contains("up"))
+        {
+            Self::Resuming
         } else if runtime || any(tokens, &["deploy", "rollout", "release", "publish"]) {
             Self::Deployment
         } else if any(tokens, DEBUGGING) {
             Self::Debugging
-        } else if any(tokens, &["review", "reviews", "audit", "security"]) {
+        } else if any(tokens, &["review", "reviews", "audit", "security", "diff"]) {
             Self::Review
         } else if any(
             tokens,
             &[
-                "plan", "promised", "promise", "pending", "due", "remind", "roadmap",
+                "plan",
+                "planning",
+                "prioritise",
+                "promised",
+                "promise",
+                "pending",
+                "due",
+                "remind",
+                "roadmap",
             ],
         ) {
             Self::Planning
@@ -345,7 +384,8 @@ impl Task {
             Self::Debugging | Self::Development => matches!(kind, "snippet" | "process" | "fact"),
             Self::Deployment => matches!(kind, "fact" | "process"),
             Self::Review => matches!(kind, "preference" | "constraint"),
-            Self::Planning => matches!(kind, "task" | "decision"),
+            Self::Planning | Self::Resuming => matches!(kind, "task" | "decision"),
+            Self::Writing => kind == "preference",
             Self::Research => kind == "decision",
             Self::General | Self::History => false,
         }
@@ -359,16 +399,23 @@ pub(crate) struct Intent {
     pub(crate) current: bool,
     pub(crate) comparing: bool,
     safety: bool,
+    quantity: bool,
+    read_only: bool,
+    expansion: Vec<&'static str>,
     disclosure: Option<Disclosure>,
     redaction_retry: bool,
     runtime: bool,
     activation: bool,
     app_targets: HashSet<String>,
     platforms: HashSet<String>,
-    now: OffsetDateTime,
+    pub(crate) now: OffsetDateTime,
 }
 
 impl Intent {
+    pub(crate) fn resolves_facts(&self) -> bool {
+        !matches!(self.task, Task::History)
+    }
+
     pub(crate) fn new(query: &str, now: &str) -> Self {
         let tokens = words(query);
         let present = any(
@@ -470,7 +517,14 @@ impl Intent {
                     "currently",
                 ],
             );
-        let task = Task::classify(&tokens, history, runtime);
+        let mut task = Task::classify(&tokens, history, runtime);
+        if matches!(task, Task::Planning)
+            && lower.contains("remind me ")
+            && any(&tokens, &["how", "what", "which", "whether"])
+            && !any(&tokens, &["due", "promised", "pending", "tomorrow"])
+        {
+            task = Task::General;
+        }
         let activation = !history
             && any(&tokens, &["is", "has", "have", "are", "did", "does", "was"])
             && (any(
@@ -493,7 +547,82 @@ impl Intent {
                 || (tokens.contains("where") && any(&tokens, &["can", "see", "find", "check"])));
         let comparing = history && comparison;
         let safety = any(&tokens, &["safe", "safely", "safety", "dangerous", "risk"]);
-        let terms: HashSet<_> = tokens
+        let quantity = !history
+            && (["how many", "how long", "how much", "how often", "how far"]
+                .iter()
+                .any(|s| lower.contains(s))
+                || any(
+                    &tokens,
+                    &[
+                        "allowance",
+                        "quota",
+                        "cap",
+                        "budget",
+                        "budgets",
+                        "limit",
+                        "limits",
+                        "limited",
+                        "ceiling",
+                        "headroom",
+                        "numbers",
+                    ],
+                ));
+        let read_only = (lower.contains('?')
+            || any(
+                &tokens,
+                &["how", "what", "which", "where", "when", "does", "why"],
+            ))
+            && !safety
+            && !any(&tokens, relevance::MUTATIONS);
+        let mut expansion = Vec::new();
+        if quantity
+            && any(
+                &tokens,
+                &[
+                    "allowed",
+                    "allowance",
+                    "quota",
+                    "budget",
+                    "budgets",
+                    "ceiling",
+                    "headroom",
+                    "limited",
+                    "wait",
+                    "waits",
+                ],
+            )
+        {
+            expansion.push("limit");
+        }
+        if quantity && any(&tokens, &["calls", "requests", "runs", "tries"]) {
+            expansion.push("attempts");
+        }
+        if quantity
+            && (any(&tokens, &["extractions", "extraction"])
+                || (any(&tokens, &["saving", "recording", "save", "record", "hooks"])
+                    && any(
+                        &tokens,
+                        &["memory", "memories", "sessions", "session", "conversations"],
+                    )))
+        {
+            expansion.push("capture");
+        }
+        if quantity
+            && any(
+                &tokens,
+                &[
+                    "laptop",
+                    "desktop",
+                    "computers",
+                    "computer",
+                    "machines",
+                    "devices",
+                ],
+            )
+        {
+            expansion.push("machine");
+        }
+        let mut terms: HashSet<_> = tokens
             .into_iter()
             .filter(|s| {
                 !crate::repository::FTS_STOPWORDS.contains(&s.as_str())
@@ -523,6 +652,7 @@ impl Intent {
                     )
             })
             .collect();
+        terms.extend(expansion.iter().map(|s| s.to_string()));
         // An app qualifier is more specific than a shared product or site.
         let mut app_targets = HashSet::new();
         let mut platforms = HashSet::new();
@@ -557,6 +687,9 @@ impl Intent {
         }
         Self {
             terms,
+            quantity,
+            expansion,
+            read_only,
             app_targets,
             platforms,
             comparing,
@@ -574,6 +707,10 @@ impl Intent {
     // The lexical leg may otherwise miss a deployment record phrased as a
     // runtime observation. Keep the original prompt for the semantic leg.
     pub(crate) fn expand(&self, text: &mut String) {
+        for term in &self.expansion {
+            text.push(' ');
+            text.push_str(term);
+        }
         if self.runtime {
             text.push_str(" deployed runtime installed");
         }
@@ -685,6 +822,15 @@ impl Intent {
                     && (!(self.activation || self.runtime)
                         || m.kind != "task"
                         || named.contains(&m.id))
+            });
+        }
+        if self.resolves_facts() && !self.current {
+            // A durable explanation (for example an old build failure) may also
+            // have a key. Age explicit measurements, not general knowledge.
+            found.retain(|(m, _)| {
+                fact_key(m).is_none()
+                    || m.metadata.get("value").is_none()
+                    || current_evidence(m, self.now, false)
             });
         }
         if let Some(query) = &self.disclosure {
@@ -806,7 +952,7 @@ impl Intent {
             }
             // Questions often use the singular or an adjective while the
             // evidence uses a plural or a noun ("useful" and "usefulness").
-            if self.current {
+            if self.current || self.quantity {
                 for term in &self.terms {
                     let plural = term
                         .strip_suffix('y')
@@ -820,6 +966,19 @@ impl Intent {
                 }
             }
             let mut hits = self.terms.intersection(&text).count();
+            if self.quantity && hits >= 2 {
+                // A measure of the requested unit beats a date or a ticket
+                // number that happens to occur in a matching note.
+                let measure = measured_unit(&m.content, &self.terms);
+                let rate = self.supports_rate(m);
+                if measure || text.iter().any(|s| s.parse::<u32>().is_ok()) {
+                    hits += 1;
+                }
+                if (measure || rate) && authority(m).0 >= 2 && current_evidence(m, self.now, false)
+                {
+                    hits += 2;
+                }
+            }
             // Activation questions often name a numeric threshold and a
             // subject, while the observation states the resulting limit.
             if self.activation
@@ -860,19 +1019,27 @@ impl Intent {
                         }))
             });
         }
-        if self.current {
+        if self.resolves_facts() && found.iter().any(|(m, _)| fact_key(m).is_some()) {
             // A revision can omit the subject named in earlier evidence.
             // Transfer only the matching score within a declared fact, never
             // the old content or its authority.
-            found.sort_by_cached_key(|(m, _)| std::cmp::Reverse((authority(m).0, observed_at(m))));
             let mut winners = HashMap::new();
+            for (m, _) in found.iter() {
+                if let Some(key) = fact_key(m) {
+                    let score = (authority(m).0, observed_at(m));
+                    let best = winners
+                        .entry(key.to_owned())
+                        .or_insert((m.id.clone(), score));
+                    if score > best.1 {
+                        *best = (m.id.clone(), score);
+                    }
+                }
+            }
             found.retain(|(m, _)| {
                 let Some(key) = fact_key(m) else {
                     return true;
                 };
-                let winner = winners
-                    .entry(key.to_owned())
-                    .or_insert_with(|| m.id.clone());
+                let winner = &winners[key].0;
                 if *winner == m.id {
                     return true;
                 }
@@ -928,13 +1095,23 @@ impl Intent {
                     && best < threshold && !self.runtime)
                 || (covered >= threshold && covered + 1 >= best)
                 || (covered >= 2 && covered == best && supported.contains(&m.id))
+                || (covered >= 2 && covered + 2 >= best && supported.contains(&m.id)
+                    && self.task.favours(&m.kind) && !self.runtime && !self.current)
                 || (self.runtime && runtime_claim(m) && covered >= 1)
                 || (matches!(self.task, Task::Planning) && m.kind == "task" && covered >= 1)
         });
+        if self.resolves_facts() && !self.safety {
+            replacements::suppress_old_rates(found, named, &self.terms, self.now);
+        }
         if !self.current {
-            found.sort_by_key(|(m, _)| {
+            found.sort_by_cached_key(|(m, _)| {
                 std::cmp::Reverse((
                     named.contains(&m.id),
+                    self.quantity
+                        && scores[&m.id] >= 3
+                        && authority(m).0 >= 2
+                        && self.supports_rate(m),
+                    scores[&m.id] >= 2 && self.task.favours(&m.kind) && supported.contains(&m.id),
                     scores[&m.id],
                     self.task.favours(&m.kind),
                 ))
@@ -971,6 +1148,8 @@ impl Intent {
                         Task::Development => "development",
                         Task::Review => "review",
                         Task::Planning => "planning",
+                        Task::Resuming => "handover",
+                        Task::Writing => "writing",
                         Task::Research => "research",
                         _ => return None,
                     }
@@ -979,7 +1158,9 @@ impl Intent {
             return None;
         }
         let (rank, label) = authority(m);
-        let basis = if m.metadata.get("observed_at").is_some() {
+        let basis = if m.metadata["evidence"] == "session" {
+            "reported"
+        } else if m.metadata.get("observed_at").is_some() {
             "observed"
         } else {
             "updated"
@@ -1038,6 +1219,7 @@ pub(crate) fn authority(m: &Memory) -> (u8, &'static str) {
             Some("config" | "documentation") => return (4, "documented source"),
             Some("user") => return (3, "user decision"),
             Some("observation") => return (2, "observation"),
+            Some("session") => return (2, "session report"),
             Some("inference") => return (0, "inference"),
             _ => return (1, "source record"),
         }
@@ -1082,19 +1264,19 @@ fn numbered_build(m: &Memory) -> bool {
 }
 
 fn revision(m: &Memory) -> bool {
-    m.summary
-        .as_deref()
-        .unwrap_or(&m.content)
-        .split_whitespace()
-        .any(|s| {
-            let token = s.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            commit_id(token)
-                || (token.contains('.')
-                    && token
-                        .trim_start_matches('v')
-                        .split('.')
-                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
-        })
+    has_revision(m.summary.as_deref().unwrap_or(&m.content))
+}
+
+pub(crate) fn has_revision(text: &str) -> bool {
+    text.split_whitespace().any(|s| {
+        let token = s.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        commit_id(token)
+            || (token.contains('.')
+                && token
+                    .trim_start_matches('v')
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+    })
 }
 
 fn runtime_claim(m: &Memory) -> bool {

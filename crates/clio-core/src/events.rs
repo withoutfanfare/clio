@@ -37,11 +37,13 @@ pub(crate) const EVENT_SUGGESTION_RATING: &str = "suggestion_rating";
 pub(crate) const EVENT_SUGGESTION_REFERENCE: &str = "suggestion_reference";
 
 pub(crate) const EVENT_MISSED: &str = "recall_missed";
+pub(crate) const EVENT_UNCAPTURED: &str = "capture_missed";
 pub(crate) const EVENT_REVIEW: &str = "commitment_review";
 pub(crate) const EVENT_LESSON: &str = "lesson_approved";
 
 const KNOWN_EVENT_TYPES: &[&str] = &[
     EVENT_MISSED,
+    EVENT_UNCAPTURED,
     EVENT_REVIEW,
     EVENT_LESSON,
     EVENT_SUGGESTION_REFERENCE,

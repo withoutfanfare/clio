@@ -222,6 +222,11 @@ def checkpoint(root, provider, args):
             items = saved["items"]
         else:
             items = extract(root, provider, prompt)
+            # A report time is supplied by the original queue job. Never use
+            # a model guess or the time of a subsequent drain or retry.
+            for item in items:
+                if item.get("evidence") == "session":
+                    item["observed_at"] = os.environ.get("CLIO_SESSION_REPORTED_AT")
             write_private(pending, {"namespace": namespace, "items": items})
         if not any(arg == "--namespace" or arg.startswith("--namespace=") for arg in args[1:]):
             args += ["--namespace", namespace]

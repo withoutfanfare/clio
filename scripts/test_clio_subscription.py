@@ -172,6 +172,15 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(len(self.calls("clio")), 2)
         self.assertFalse(self.calls("claude"))
 
+    def test_session_report_uses_original_queue_time_and_preserves_explicit_observations(self):
+        self.env["CLIO_SESSION_REPORTED_AT"] = "2026-01-02T03:04:05Z"
+        response = [{"evidence": e, "observed_at": "2026-01-01T01:02:03Z"} for e in ("session", "observation")]
+        self.assertEqual(self.invoke(response=json.dumps(response)).returncode, 0)
+        stored = json.loads(self.calls()[-1]["data"])
+        self.assertEqual(stored[0]["observed_at"], self.env["CLIO_SESSION_REPORTED_AT"])
+        self.assertEqual(stored[1], response[1])
+        self.assertNotIn("CLIO_SESSION_REPORTED_AT", self.calls()[-2]["env"])
+
     def test_model_failure_uses_shared_budget_and_login_check_never_runs_a_model(self):
         self.env["CLIO_CAPTURE_DAILY_LIMIT"] = "1"
         self.assert_paused(self.invoke(model_fail=True))

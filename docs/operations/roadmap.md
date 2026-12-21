@@ -20,6 +20,21 @@ operate the current system; this file records what still needs to change.
 Priority 1 is the next resilience or usability work. Priority 2 becomes useful
 as releases, hosts or operational reliance increase.
 
+## Capture and recall verification — 21 December 2026
+
+The [five-stage comparison](../../scripts/bench/resume-eval.md#capture-and-recall-checks-on-21-december-2026)
+used a frozen copy of Atlas before changing retrieval. The answer to the
+two-device allowance question appeared first in 12 of 12 phrasings, up
+from zero. A separate rehearsal with one more number in the release
+note exposed a tie. Clio now prefers a count of the requested unit.
+The existing 250 retrieval and 28 handover cases still pass.
+
+The new examples cover task-specific rules, changing values, source
+passages and selective capture. Automated checks now distinguish a poor
+excerpt, an omitted memory and a confirmed capture gap. Live usefulness
+still needs comparable complete weeks of ratings. The replay does not
+justify changing the subscription allowances or the ranking weights.
+
 ## Latest release — 21 December 2026
 
 Atlas, the MacBook Pro and the Mac mini run

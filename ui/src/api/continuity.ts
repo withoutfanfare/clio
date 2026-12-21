@@ -25,6 +25,13 @@ export interface ContinuityReport {
   changes: ProjectItem[];
   reviews: CommitmentReview[];
   open: ProjectItem[];
+  fact_keys: string[];
+  facts: {
+    key: string;
+    status: "supported" | "conflicting" | "insufficient";
+    current: string | null;
+    observations: (ProjectItem & { value?: string | null; source?: string | null })[];
+  } | null;
 }
 
 export interface LocalReliability {
@@ -34,8 +41,8 @@ export interface LocalReliability {
 
 export type ReviewAction = "resolve" | "partial" | "keep";
 
-export function continuity(namespace: string): Promise<ContinuityReport> {
-  return invoke("cmd_continuity", { namespace });
+export function continuity(namespace: string, factKey?: string): Promise<ContinuityReport> {
+  return invoke("cmd_continuity", { namespace, ...(factKey ? { factKey } : {}) });
 }
 
 export function reviewCommitment(namespace: string, review: CommitmentReview, action: ReviewAction, remaining: string | null): Promise<boolean> {

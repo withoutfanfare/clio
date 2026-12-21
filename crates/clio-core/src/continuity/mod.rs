@@ -36,6 +36,9 @@ pub struct Report {
     pub reviews: Vec<Review>,
     pub open: Vec<Entry>,
     pub next_step: Option<String>,
+    /// Recent, visible keys for the project picker. No private titles or paths.
+    #[serde(default)]
+    pub fact_keys: Vec<String>,
     pub facts: Option<History>,
 }
 
@@ -44,7 +47,15 @@ pub struct History {
     pub key: String,
     pub status: String,
     pub current: Option<String>,
-    pub observations: Vec<Entry>,
+    pub observations: Vec<FactEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FactEntry {
+    #[serde(flatten)]
+    pub entry: Entry,
+    pub source: Option<String>,
+    pub value: Option<String>,
 }
 
 fn project(namespace: &str) -> Result<String> {
@@ -58,7 +69,7 @@ fn project(namespace: &str) -> Result<String> {
     Ok(scope)
 }
 
-fn safe(m: &Memory) -> bool {
+pub(crate) fn safe(m: &Memory) -> bool {
     !["private", "sensitive"]
         .iter()
         .any(|k| m.metadata.get(*k).is_some() || m.tags.iter().any(|t| t.eq_ignore_ascii_case(k)))
@@ -137,7 +148,11 @@ fn conflicting(items: &[&Memory], now: OffsetDateTime) -> bool {
             best = Some(m);
             conflict = false;
         } else if best.is_some_and(|other| {
-            evidence_score(m) == evidence_score(other) && m.content != other.content
+            evidence_score(m) == evidence_score(other)
+                && match (fact_value(m), fact_value(other)) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => m.content != other.content,
+                }
         }) {
             conflict = true;
         }
@@ -149,6 +164,7 @@ pub(crate) fn include_revisions(
     conn: &Connection,
     namespace: &str,
     found: &mut Vec<(Memory, &str)>,
+    now: OffsetDateTime,
 ) -> Result<()> {
     let keys: Vec<_> = found.iter().filter_map(|(m, _)| fact_key(m)).collect();
     if keys.is_empty() {
@@ -175,7 +191,6 @@ pub(crate) fn include_revisions(
             groups.entry(key).or_default().push(m);
         }
     }
-    let now = OffsetDateTime::now_utc();
     let conflicts: HashSet<String> = groups
         .into_iter()
         .filter(|(_, group)| conflicting(group, now))
@@ -183,6 +198,15 @@ pub(crate) fn include_revisions(
         .collect();
     found.retain(|(m, _)| fact_key(m).is_none_or(|key| !conflicts.contains(key)));
     Ok(())
+}
+
+pub(crate) fn fact_value(m: &Memory) -> Option<&str> {
+    m.metadata.get("value")?.as_str().filter(|s| {
+        !s.trim().is_empty()
+            && s.chars().count() <= 160
+            && !sensitive(s)
+            && crate::validate::contains_phrase(&m.content, s)
+    })
 }
 
 fn observation(m: &Memory) -> Entry {
@@ -205,6 +229,14 @@ fn observation(m: &Memory) -> Entry {
         at: at
             .and_then(|v| v.format(&Rfc3339).ok())
             .unwrap_or_else(|| m.updated_at.clone()),
+    }
+}
+
+fn fact_entry(m: &Memory) -> FactEntry {
+    FactEntry {
+        entry: observation(m),
+        source: m.source.as_deref().map(|s| snippet(s, 60)),
+        value: fact_value(m).map(str::to_string),
     }
 }
 
@@ -239,12 +271,45 @@ fn history(conn: &Connection, namespace: &str, key: &str, now: OffsetDateTime) -
         "insufficient"
     };
     items.sort_by_cached_key(|m| std::cmp::Reverse(prompt::observed_at(m)));
+    // The strongest source may predate 25 lower-authority readings.
+    if let Some(id) = current.as_ref()
+        && let Some(i) = items.iter().position(|m| m.id == *id)
+        && i >= 25
+    {
+        items.swap(24, i);
+    }
     Ok(History {
         key: key.into(),
         status: status.into(),
         current,
-        observations: items.iter().take(25).map(observation).collect(),
+        observations: items.iter().take(25).map(fact_entry).collect(),
     })
+}
+
+fn recent_keys(conn: &Connection, namespace: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM memories WHERE namespace=?1 AND archived_at IS NULL
+         AND kind NOT IN ('task','receipt')
+         AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now'))
+         AND CASE WHEN json_valid(metadata_json) THEN json_type(metadata_json,'$.fact_key') END = 'text'
+         ORDER BY updated_at DESC,id LIMIT 250"
+    )?;
+    let ids = stmt
+        .query_map([namespace], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let mut rows = repository::get_many_eligible(conn, &ids, true, false)?;
+    rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    let mut seen = HashSet::new();
+    Ok(rows
+        .iter()
+        .filter(|m| safe(m) && m.source.as_deref() != Some(crate::consolidate::CONSOLIDATED_SOURCE))
+        .filter_map(fact_key)
+        .filter(|k| {
+            k.len() <= 240 && !k.chars().any(char::is_control) && !sensitive(k) && seen.insert(*k)
+        })
+        .take(25)
+        .map(String::from)
+        .collect())
 }
 
 /// Default to the previous session's start, so work performed during that
@@ -418,6 +483,7 @@ pub fn report(
                 });
         }
         Ok(Report {
+            fact_keys: recent_keys(conn, &namespace)?,
             namespace,
             since,
             generated_at,

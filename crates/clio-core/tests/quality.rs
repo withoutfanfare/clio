@@ -464,3 +464,31 @@ fn routine_reminders_pause_until_edited_but_a_direct_match_still_works() {
     .unwrap();
     assert_eq!(start("three").total_items, 1);
 }
+
+#[test]
+fn incomplete_requires_delivery_and_does_not_dispute_the_source() {
+    let db = db::open_in_memory().unwrap();
+    let m = store(&db, A, "Bramley");
+    let pending = brief(&db, &m, "orchard-one");
+    let receipt = pending.feedback_ref.as_deref().unwrap();
+    assert!(quality::feedback(&db, &m.id, &m.updated_at, "incomplete").is_err());
+    let rate = |also: &[u8]| quality::rate_excerpts(&db, receipt, also, &[], &[1]);
+    assert!(rate(&[]).is_err());
+    assembly::acknowledge_resume(&db, &pending, std::slice::from_ref(&m.id)).unwrap();
+    assert!(rate(&[1]).is_err());
+    assert_eq!(rate(&[]).unwrap(), 1);
+    assert_eq!(rate(&[]).unwrap(), 0);
+    let report = || quality::report(&db, Some(A), true).unwrap();
+    let delivery = report().recent[0].delivery_id.clone().unwrap();
+    let respond =
+        |v| quality::feedback_for_delivery(&db, &m.id, &m.updated_at, v, Some(&delivery)).unwrap();
+    respond("incomplete");
+    let r = report();
+    assert_eq!(r.recent[0].verdict.as_deref(), Some("incomplete"));
+    assert_eq!(r.rated_deliveries.unwrap().incomplete, 1);
+    assert_eq!(r.weeks.last().unwrap().incomplete, 1);
+    assert_eq!(brief(&db, &m, "again").total_items, 1);
+    respond("useful");
+    let latest = report().rated_deliveries.unwrap();
+    assert_eq!((latest.useful, latest.incomplete), (1, 0));
+}

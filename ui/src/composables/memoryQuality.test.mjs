@@ -370,3 +370,42 @@ test('opening a newly archived memory explains its absence and refreshes the rep
   assert.equal(reads, 2);
   assert.deepEqual(state.report.value.recent, []);
 });
+
+test('incomplete needs a delivery and stays separate from a miss or no capture', async t => {
+  const data = { ...report(), weeks: weeks(), uncaptured: 2, missed: 3, incomplete: 0,
+    rated_deliveries: { useful: 0, unhelpful: 0, stale: 0, wrong: 0, incomplete: 0 } };
+  Object.assign(data.weeks.at(-1), { incomplete: 0, missed: 3, uncaptured: 2 });
+  const writes = [];
+  const { state } = await mount(t, (cmd, args) => {
+    if (cmd === 'cmd_memory_quality') return structuredClone(data);
+    writes.push(args);
+    data.incomplete = data.rated_deliveries.incomplete = data.weeks.at(-1).incomplete = 1;
+    return true;
+  });
+  assert.equal(state.deliveryCount.value, 0);
+  await state.respond(state.report.value.recent[0], 'incomplete');
+  assert.equal(writes.length, 0);
+  data.recent[0].delivery_id = 'receipt';
+  await state.refresh();
+  await state.respond(state.report.value.recent[0], 'incomplete');
+  assert.deepEqual(writes, [{ memoryId: item.id, updatedAt: item.updated_at, deliveryId: 'receipt', verdict: 'incomplete' }]);
+  assert.equal(state.ratingCount.value, 1);
+  assert.equal(state.deliveryCount.value, 1);
+  const week = state.visibleWeeks.value[0];
+  assert.deepEqual([week.incompleteCount, week.missedCount, week.uncapturedCount], ['1', '3', '2']);
+  assert.equal(week.coverage, '1 / 7');
+});
+
+test('learnt items refresh after a drawer edit and reject foreign captures', async t => {
+  let learnt = [{ ...item, importance: 3 }];
+  const { state, store } = await mount(t, () => ({ ...report(item.namespace), learnt }), item.namespace);
+  store.drawerOpen = true;
+  await flush();
+  learnt = [{ ...item, importance: 4 }];
+  store.drawerOpen = false;
+  await flush();
+  assert.equal(state.report.value.learnt[0].importance, 4);
+  learnt = [{ ...item, namespace: 'project:other' }];
+  await state.refresh();
+  assert.equal(state.report.value, null);
+});

@@ -54,6 +54,56 @@ the complete answer in the first item of a separate prompt before acknowledgemen
 It measures retrieval against the fixture, never a person's judgement.
 Timings include local CLI startup and exclude the remote bridge.
 
+### Capture and recall checks on 21 December 2026
+
+Save the original executable before editing. Run both executables against
+the same examples. The new suite tests the CLI locally with an empty
+temporary store, prepared captures and no provider. An older build can
+exit non-zero when an example fails.
+
+```sh
+python3 -B scripts/bench/efficacy-eval.py --clio "$work/before"
+python3 -B scripts/bench/efficacy-eval.py --clio target/debug/clio
+python3 -B scripts/verify-app-contracts.py
+```
+
+A second comparison used a frozen copy of the Atlas store with 36,732
+memories and matching embeddings. Twelve paraphrases asked for the two
+subscription allowances. A hit needed both values in the same excerpt.
+The old source column counts the separate superseded decision. A note
+which clearly explains a historical limit can still mention it.
+
+| Stage | Both values | First item | Old source | Unrelated deletion rule | Other questions | Original 13 examples |
+|---|---:|---:|---:|---:|---:|---:|
+| Before, `47a0016` | 0/12 | 0/12 | 4 | 12 | 5/6 | 3/13 |
+| Select a passage | 11/12 | 9/12 | 4 | 12 | 6/6 | 5/13 |
+| Resolve changing facts | 11/12 | 11/12 | 0 | 12 | 6/6 | 9/13 |
+| Filter automatic capture | 11/12 | 11/12 | 0 | 12 | 6/6 | 11/13 |
+| Rank by task | 12/12 | 12/12 | 0 | 0 | 6/6 | 13/13 |
+| Add recall checks and harden safeguards | 12/12 | 12/12 | 0 | 0 | 6/6 | 13/13 |
+
+The old build already found the source in 11 of 12 cases. The answer
+was often further down the page. Combined excerpt length fell from
+7,926 to 5,606 characters. The checks also covered the prior allowance,
+retries, deployed version, roadmap location, ordinary memory cap and
+earlier recommendations. A further twelve phrasings informed tuning.
+They are regression examples, not an independent estimate of accuracy.
+
+Nine task examples were added during development. With all 22, the saved
+binary passed 5 and the new one passed 22. Both passed 28 handover and
+250 retrieval cases, including 35 correct silences and no stale or
+wrong-workspace suggestions. Both rendered 77,602 characters with the
+updated hook instructions. Private questions stay outside this repository.
+
+Reclassifying the 842 captures from 14–20 December on the isolated copy
+retained 840, including all 133 explicitly marked commitments. Two
+unaccepted recommendations were excluded. Importance 4–5 fell from
+576/842 (68.4%) to 368/840 (43.8%). This tests the deterministic filter
+on previous outputs. It does not measure the revised extraction prompt or
+prove that different priorities improve live usefulness. No stored record
+was reclassified. Compare rated coverage, usefulness, incomplete excerpts
+and confirmed gaps across complete weeks in **Memory health**.
+
 ### Review regression checks on 21 December 2026
 
 Both `daa8fe0` and the revised code passed all 28 handover cases. After

@@ -10,6 +10,29 @@ const MAX_TAGS: usize = 50;
 /// Maximum serialised metadata size (64 KiB).
 const MAX_METADATA_BYTES: usize = 65_536;
 
+/// Exact wording with complete words and quantities. A smaller limit must
+/// not match part of a decimal, a thousands group or a longer number.
+pub(crate) fn contains_phrase(text: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    let digit = |c: char| c.is_ascii_digit();
+    text.match_indices(phrase).any(|(i, _)| {
+        let before = &text[..i];
+        let after = &text[i + phrase.len()..];
+        !before.ends_with(char::is_alphanumeric)
+            && !after.starts_with(char::is_alphanumeric)
+            && !(phrase.ends_with(digit)
+                && after
+                    .strip_prefix(['.', ','])
+                    .is_some_and(|s| s.starts_with(digit)))
+            && !(phrase.starts_with(digit)
+                && before
+                    .strip_suffix(['.', ','])
+                    .is_some_and(|s| s.ends_with(digit)))
+    })
+}
+
 /// Validate a remember input before persisting.
 pub fn remember_input(input: &RememberInput) -> Result<()> {
     if input.content.is_empty() {
