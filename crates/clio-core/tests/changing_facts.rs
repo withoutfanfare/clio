@@ -795,6 +795,33 @@ fn structured_capture_respects_archives_from_before_readings_existed() {
 }
 
 #[test]
+fn structured_capture_reviews_a_fact_superseded_before_readings_existed() {
+    let db = db::open_in_memory().unwrap();
+    let remember = |content: &str| {
+        let input =
+            serde_json::from_value(json!({"namespace": NS, "content": content, "kind":"fact"}))
+                .unwrap();
+        repository::remember(&db, &input, &Default::default())
+            .unwrap()
+            .id
+    };
+    let old = remember("Ferry luggage allowance is 13 kg.");
+    let new = remember("Ferry luggage allowance is now 16 kg.");
+    repository::link(
+        &db,
+        &serde_json::from_value(json!({
+            "from_memory_id": new, "to_memory_id": old, "relationship":"supersedes"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let seen = report_reading(&db, "after-upgrade", json!(date(2)));
+    assert!(seen.stored_memory_ids.is_empty());
+    let proposal = clio_core::review::get_review(&db, &seen.queued_review_ids[0]).unwrap();
+    assert_eq!(proposal.metadata["superseded_match"], old);
+}
+
+#[test]
 fn a_reversal_without_a_timestamp_keeps_its_reason_and_retries_only_once() {
     let db = db::open_in_memory().unwrap();
     let store = |session: &str, value: &str, reason: &str, evidence: &str| {

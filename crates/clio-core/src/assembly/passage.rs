@@ -196,7 +196,13 @@ pub(super) fn select(m: &Memory, query: &str, fallback: &str) -> Option<String> 
     }
     // Keep the contiguous qualifications around the best line. Prioritise
     // following exceptions and consequences over unrelated introductory text.
-    for part in lines[i + 1..].iter().take(3) {
+    // A rule's final sentence can still restrict it, so keep all that fit.
+    let following = if m.kind == "constraint" {
+        lines.len()
+    } else {
+        3
+    };
+    for part in lines[i + 1..].iter().take(following) {
         if excerpt.chars().count() + 1 + part.chars().count() > RESUME_EXCERPT_CHARS
             || sensitive(part)
         {

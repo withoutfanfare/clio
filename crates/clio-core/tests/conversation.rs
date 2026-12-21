@@ -441,6 +441,10 @@ fn disclosure_checks_all_fields_and_skips_prepositions_inside_purpose_clauses() 
             "Should I redact emails in a staff directory screenshot before sharing it with payroll?",
         ),
         (
+            "Redact full names from a directory screenshot before sharing it with volunteers.",
+            "Should I redact names in a contractor directory screenshot before sharing it with volunteers?",
+        ),
+        (
             "Redact names before sharing a register photo to comply with privacy rules.",
             "Should I redact names before sharing a register photo with volunteers?",
         ),

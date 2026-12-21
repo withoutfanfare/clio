@@ -1049,6 +1049,23 @@ fn a_matching_passage_must_keep_the_binding_rule() {
 }
 
 #[test]
+fn a_matching_rule_keeps_its_final_restriction() {
+    let db = db::open_in_memory().unwrap();
+    let input = serde_json::from_value(json!({
+        "namespace":NS,"kind":"constraint","title":"Record export","importance":5,"summary":"Exports.",
+        "content":"Staff may export customer records. Open the admin panel. Choose the export tab. \
+            Select the date range. Download the file. This applies only during a drill."
+    }))
+    .unwrap();
+    repository::remember(&db, &input, &Default::default()).unwrap();
+    let items = automatic(&db, "Can staff export customer records?");
+    assert!(
+        items[0].content.ends_with("only during a drill."),
+        "{items:?}"
+    );
+}
+
+#[test]
 fn asking_about_erasing_an_account_keeps_the_approval_rule() {
     for importance in [4, 5] {
         let db = db::open_in_memory().unwrap();
@@ -1061,6 +1078,8 @@ fn asking_about_erasing_an_account_keeps_the_approval_rule() {
         for query in [
             "How long must I wait before erasing an account?",
             "How long before an account can be erased?",
+            "How many accounts can be permanently destroyed?",
+            "How many accounts can be wiped?",
         ] {
             assert!(
                 automatic(&db, query).iter().any(|r| r.memory_id == rule.id),

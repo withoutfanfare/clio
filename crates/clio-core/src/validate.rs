@@ -35,9 +35,9 @@ pub(crate) fn contains_phrase(text: &str, phrase: &str) -> bool {
                         && before
                             .strip_suffix(spaces)
                             .is_some_and(|s| s.ends_with(digit)))
-                    || before
-                        .strip_suffix(['.', ','])
-                        .is_some_and(|s| s.ends_with(digit))))
+                    // ".5" is a decimal even without its leading zero.
+                    || before.ends_with('.')
+                    || before.strip_suffix(',').is_some_and(|s| s.ends_with(digit))))
     })
 }
 
@@ -165,4 +165,14 @@ pub fn remember_input(input: &RememberInput) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_quantity_does_not_match_the_fraction_of_a_decimal() {
+        assert!(!super::contains_phrase("Timeout: .5 seconds", "5 seconds"));
+        assert!(!super::contains_phrase("Timeout: 0.5 seconds", "5 seconds"));
+        assert!(super::contains_phrase("Timeout: 5 seconds.", "5 seconds"));
+    }
 }

@@ -149,7 +149,7 @@ impl Disclosure {
                 ..,
                 "|" | "a" | "an" | "the" | "our" | "my" | "your" | "this" | "that" | "any" | "each"
                 | "every" | "all" | "on" | "in" | "of" | "from" | "and" | "or" | "attached"
-                | "enclosed" | "uploaded",
+                | "enclosed" | "uploaded" | "full" | "first" | "last",
             ] => None,
             [.., word] if REDACTION.contains(word) || SHARING.contains(word) => None,
             [.., qualifier] => Some(*qualifier),
@@ -338,17 +338,20 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
             }
         }
         let mut before = &parts[..i];
+        let mut past_month = false;
         if let [prefix @ .., month] = before {
             if let Ok(start) = written_date("1", month) {
                 if start > today {
                     return None;
                 }
+                past_month = start.month() != today.month();
                 before = prefix;
             } else if matches!(*month, "early" | "mid" | "late") && year != current_year {
                 before = prefix;
             }
         }
-        if year == current_year && before.last() != Some(&"before") {
+        // A bare current year is ambiguous; an earlier month this year is not.
+        if year == current_year && !past_month && before.last() != Some(&"before") {
             return None;
         }
         let context = match before {
@@ -1384,4 +1387,19 @@ fn runtime_claim(m: &Memory) -> bool {
                     &["deployed", "installed", "runtime", "running"],
                 )
             })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_earlier_month_this_year_dates_the_deployment() {
+        let today = time::macros::date!(2026 - 12 - 21);
+        let dated = |query: &str| {
+            let parts: Vec<_> = query.split(' ').collect();
+            super::past_deployment(query, &parts, today).is_some()
+        };
+        assert!(dated("which build ran on atlas in march 2026"));
+        assert!(!dated("which build ran on atlas in december 2026"));
+        assert!(!dated("which build ran on atlas in 2026"));
+    }
 }

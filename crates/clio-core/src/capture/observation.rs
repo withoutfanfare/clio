@@ -145,17 +145,17 @@ pub(crate) fn duplicate(
             |row| row.get(0),
         )
         .optional()?;
-    if matched.is_some() || !matches!(state, State::Archived) {
+    if matched.is_some() || matches!(state, State::Current) {
         return Ok(matched);
     }
-    // An archive decision made before structured capture still applies.
+    // An archive or supersession made before structured capture still applies.
     // A different dated reading of the same value has its own identity.
     Ok(conn.query_row(
-        "SELECT id FROM memories
+        &format!("SELECT id FROM memories m
          WHERE namespace=?1 AND length(content)=length(?2) AND content=?2
-         AND archived_at IS NOT NULL
+         AND {filter}
          AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.fact_key') END IS NULL
-         ORDER BY created_at,id LIMIT 1",
+         ORDER BY created_at,id LIMIT 1"),
         params![namespace, content],
         |row| row.get(0),
     ).optional()?)
