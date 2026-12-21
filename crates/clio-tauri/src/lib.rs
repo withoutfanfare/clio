@@ -255,6 +255,7 @@ pub fn run() {
             commands::housekeeping::cmd_memory_health,
             commands::stats::cmd_stats,
             commands::stats::cmd_continuity,
+            commands::stats::cmd_prepare_reading,
             commands::stats::cmd_review_commitment,
             commands::stats::cmd_local_reliability,
             commands::stats::cmd_memory_quality,

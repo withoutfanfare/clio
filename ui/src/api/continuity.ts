@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { RememberInput } from "./types";
 
 interface ProjectItem {
   id: string;
@@ -43,6 +44,18 @@ export type ReviewAction = "resolve" | "partial" | "keep";
 
 export function continuity(namespace: string, factKey?: string): Promise<ContinuityReport> {
   return invoke("cmd_continuity", { namespace, ...(factKey ? { factKey } : {}) });
+}
+
+export interface ReadingPreview extends RememberInput {
+  namespace: string;
+  kind: "fact";
+  source_ref: string;
+  metadata: { fact_key: string; value: string; observed_at: string; evidence: "observation" };
+  upsert: false;
+}
+
+export function prepareReading(namespace: string, factKey: string, value: string, source: string, observedAt: string | null): Promise<ReadingPreview> {
+  return invoke("cmd_prepare_reading", { namespace, factKey, value, source, observedAt });
 }
 
 export function reviewCommitment(namespace: string, review: CommitmentReview, action: ReviewAction, remaining: string | null): Promise<boolean> {

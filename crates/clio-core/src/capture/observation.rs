@@ -16,28 +16,46 @@ pub struct Observation {
 
 impl Observation {
     pub(super) fn read(item: &Value, content: &str) -> Option<Self> {
-        let key = item["fact_key"].as_str()?.trim();
-        let value = item["value"].as_str()?.trim();
-        let at = OffsetDateTime::parse(item["observed_at"].as_str()?.trim(), &Rfc3339).ok()?;
-        if key.len() > 160
-            || !key.contains('.')
-            || !key.split('.').all(|part| {
+        Self::checked(
+            item["fact_key"].as_str()?.trim(),
+            item["value"].as_str()?.trim(),
+            item["evidence"].as_str()?,
+            item["observed_at"].as_str()?.trim(),
+            content,
+        )
+    }
+
+    pub(crate) fn valid_key(key: &str) -> bool {
+        key.len() <= 160
+            && key.contains('.')
+            && key.split('.').all(|part| {
                 part.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
                     && part.bytes().all(|c| {
                         c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')
                     })
             })
+            && !sensitive(key)
+    }
+
+    pub(crate) fn checked(
+        key: &str,
+        value: &str,
+        evidence: &str,
+        observed_at: &str,
+        content: &str,
+    ) -> Option<Self> {
+        let at = OffsetDateTime::parse(observed_at, &Rfc3339).ok()?;
+        if !Self::valid_key(key)
             || value.is_empty()
             || value.chars().count() > 160
             || value.chars().any(char::is_control)
             || !crate::validate::contains_phrase(content, value)
-            || sensitive(key)
             || sensitive(content)
             || at > OffsetDateTime::now_utc()
         {
             return None;
         }
-        let evidence = match item["evidence"].as_str()? {
+        let evidence = match evidence {
             "observation" => "observation",
             "session" => "session",
             "inference" => "inference",

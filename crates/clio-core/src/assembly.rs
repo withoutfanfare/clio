@@ -1678,6 +1678,9 @@ fn resume_eligible(
         ));
     }
     if let Some(intent) = intent {
+        if knowledge {
+            intent.scope_readings(&mut found, &named);
+        }
         if knowledge
             && intent.resolves_facts()
             && let Some(scope) = &recall_query.namespace

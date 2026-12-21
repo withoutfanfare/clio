@@ -429,6 +429,37 @@ def run(cli_binary, mcp_binary):
                   "A partial decision must preserve the record and only prompt for remaining work")
             passed_check("project handover, fact history and reviewed partial completion across CLI and MCP")
 
+            reading_scope = "project:readings"
+            reading_key = "mac-mini.capture-limit"
+            def record_reading(device, value):
+                title = device.replace("-", " ") + " · capture limit"
+                ref = "reading:" + uuid.uuid4().hex
+                result = mcp.tool("memory_remember", namespace=reading_scope, kind="fact",
+                                  source="desktop-check", source_ref=ref, upsert=False, importance=3,
+                                  title=title, content=f"{title} — {value}\nChecked in Settings",
+                                  tags=[], summary=None, confidence=None, valid_from=None, valid_until=None,
+                                  metadata={"fact_key": device + ".capture-limit", "value": value,
+                                            "evidence": "observation",
+                                            "observed_at": datetime.now(timezone.utc).isoformat()})
+                check(result["source_ref"] == ref and result["namespace"] == reading_scope,
+                      "The desktop needs the source reference and project to confirm a save")
+                return result["id"]
+
+            old = record_reading("mac-mini", "12 attempts per day")
+            new = record_reading("mac-mini", "30 attempts per day")
+            record_reading("macbook-pro", "110 attempts per day")
+            history = cli("continuity", "--namespace", reading_scope, "--fact-key", reading_key)["facts"]
+            check(history == mcp.tool("memory_continuity", namespace=reading_scope, fact_key=reading_key)["facts"]
+                  and history["current"] == new and [r["id"] for r in history["observations"]] == [new, old],
+                  "A desktop save must preserve previous readings within its device scope")
+            question = "Which capture limit applies to the mini?"
+            brief = cli("resume", "--namespace", reading_scope, "--session", "preview", "--no-record", "--query", question)
+            check([m["memory_id"] for s in brief["sections"] for m in s["items"]] == [new]
+                  and mcp.tool("memory_recall_check", namespace=reading_scope, question=question,
+                               expected="30 attempts per day")["outcome"] == "present",
+                  "The desktop reading must reach the next prompt and check without an unrelated value")
+            passed_check("desktop readings across MCP writes, CLI history, scoped prompts and recall checks")
+
             (directory / ".clio-namespace").write_text(project)
             (directory / ".support").mkdir()
             (directory / ".support/Log.md").write_text(

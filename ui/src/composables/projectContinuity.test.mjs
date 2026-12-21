@@ -184,3 +184,103 @@ test('fact history requires selecting a known key and stays within the project',
   await flush();
   assert.deepEqual(state.readings.value, []);
 });
+
+const { default: RecordReading } = await import('../components/RecordReading.vue');
+const factKey = 'mac-mini.capture-limit';
+const preview = {
+  namespace: project, source_ref: 'reading:123', kind: 'fact', source: 'desktop-check',
+  content: 'mac mini · capture limit — 30 attempts per day\nChecked in Settings', upsert: false,
+  metadata: { fact_key: factKey, evidence: 'observation', value: '30 attempts per day', observed_at: '2026-12-20T15:30:00Z' },
+};
+
+function form(t, handler, key = factKey) {
+  const events = [], calls = [];
+  mockIPC((cmd, args) => { calls.push([cmd, args]); return handler(cmd, args); });
+  const mounted = mountSetup(() => RecordReading.setup({ namespace: project, factKey: key },
+    { expose() {}, emit: (...args) => events.push(args) }));
+  t.after(() => { mounted.unmount(); clearMocks(); });
+  mounted.state.value.value = ' 30 attempts per day ';
+  mounted.state.source.value = ' Settings ';
+  return { ...mounted, calls, events };
+}
+
+test('a new reading previews the exact checked value and writes once after confirmation', async t => {
+  const { state, calls, events } = form(t, cmd => cmd === 'cmd_prepare_reading' ? preview : { ...preview, id: 'new' }, '');
+  await state.review();
+  await state.confirm();
+  assert.equal(calls.length, 0);
+  state.key.value = ' ' + factKey;
+  state.checked.value = '2026-12-20T15:30';
+  await Promise.all([state.review(), state.review()]);
+  assert.deepEqual(calls, [['cmd_prepare_reading', {
+    namespace: project, factKey, value: preview.metadata.value, source: 'Settings', observedAt: preview.metadata.observed_at,
+  }]]);
+  assert.deepEqual(state.preview.value, preview);
+  await Promise.all([state.confirm(), state.confirm()]);
+  await state.confirm();
+  assert.equal(calls.length, 2);
+  const [cmd, body] = calls[1];
+  assert.equal(cmd, 'cmd_remember');
+  assert.equal(body.upsert, false);
+  assert.equal(body.sourceRef, preview.source_ref);
+  assert.equal(body.content, preview.content);
+  assert.deepEqual(body.metadata, preview.metadata);
+  assert.deepEqual(events, [['recorded', project, factKey, 'new']]);
+});
+
+test('an invalid or mismatched preview cannot save and does not reveal the backend error', async t => {
+  let response;
+  const { state, calls, events } = form(t, () => {
+    if (!response) throw Error('private diagnostic');
+    return response;
+  });
+  for (response of [null, { ...preview, namespace: 'project:other' }, { ...preview, upsert: true },
+    { ...preview, metadata: { ...preview.metadata, value: '12' } }]) {
+    await state.review();
+    await state.confirm();
+    assert.match(state.error.value, /Check/);
+    assert.doesNotMatch(state.error.value, /diagnostic/);
+    assert.equal(state.preview.value, null);
+  }
+  assert.ok(calls.every(([cmd, args]) => cmd === 'cmd_prepare_reading' && args.observedAt === null));
+  assert.deepEqual(events, []);
+});
+
+test('an uncertain reply opens history and never retries the write automatically', async t => {
+  const { state, calls, events } = form(t, cmd => {
+    if (cmd === 'cmd_prepare_reading') return preview;
+    throw Error('network timeout');
+  });
+  await state.review();
+  await state.confirm();
+  await state.confirm();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(events, [['recorded', project, factKey, null]]);
+});
+
+test('a new reading locks project actions and reopens history for older or unconfirmed readings only', async t => {
+  const { state, calls } = await mount(t, (cmd, args) => cmd === 'cmd_continuity'
+    ? { ...report(args.namespace), fact_keys: args.factKey ? [factKey] : [], facts: args.factKey
+      ? { key: factKey, current: 'new', observations: [{ id: 'new' }, { id: 'old' }] } : null } : {});
+  for (const id of ['old', null, 'new']) {
+    state.startReading();
+    state.choose(review, 'resolve');
+    state.refresh();
+    await state.chooseFact('');
+    assert.equal(state.pending.value, null);
+    assert.equal(state.recording.value, true);
+    await state.recorded(project, factKey, id);
+    assert.equal(state.recording.value, false);
+    assert.equal(state.history.value, id !== 'new');
+    assert.match(state.message.value, id ? /saved/ : /unconfirmed/);
+    assert.deepEqual(calls.at(-1), ['cmd_continuity', { namespace: project, factKey }]);
+  }
+  state.startReading();
+  state.workspace.value = 'project:other';
+  await flush();
+  await state.recorded(project, factKey, 'new');
+  assert.equal(state.recording.value, false);
+  assert.equal(state.factKey.value, '');
+  assert.equal(state.message.value, '');
+  assert.equal(state.report.value.namespace, 'project:other');
+});

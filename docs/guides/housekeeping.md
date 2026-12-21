@@ -23,8 +23,22 @@ that Clio found a recent file. A recovery drill checks whether it works.
 
 ### Changing facts
 
-Choose a dated fact in **Project review**. **Current** shows the best
-supported reading and its source. **History** includes up to 25 readings.
+In **Project review**, choose **Track a fact** to record a value you have
+checked. Use a separate key for each device or place and setting, such as
+`mac-mini.capture-limit` and `macbook-pro.capture-limit`. Enter the value
+with its units and a short description of where you checked it. Leave out
+private details and links.
+
+For an earlier check, enter its date and time in UTC. Otherwise Clio uses
+the time you choose **Review reading**. Check the project, key, value,
+source and time before choosing **Save reading**. The preview saves nothing.
+
+Select a recent fact and choose **Record new value** to add another reading
+under the same key. **Current** shows the best supported reading and its
+source. **History** includes up to 25 readings. An earlier check entered
+later keeps its original date. If a save is unconfirmed, check the history
+before trying again.
+
 When the strongest observations disagree, the panel shows the competing
 sources and leaves the current value blank. **Open source** checks that
 the memory is still available in this project.

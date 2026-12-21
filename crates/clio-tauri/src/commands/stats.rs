@@ -139,6 +139,24 @@ pub async fn cmd_continuity(
     .map_err(|e| CommandError::Core(format!("Project handover failed: {e}")))?
 }
 
+/// Pure preview. Confirmation uses the same local or remote store as New memory.
+#[tauri::command]
+pub fn cmd_prepare_reading(
+    namespace: String,
+    fact_key: String,
+    value: String,
+    source: String,
+    observed_at: Option<String>,
+) -> Result<clio_core::models::RememberInput, CommandError> {
+    Ok(clio_core::continuity::prepare_reading(
+        &namespace,
+        &fact_key,
+        &value,
+        &source,
+        observed_at.as_deref(),
+    )?)
+}
+
 #[tauri::command]
 pub async fn cmd_review_commitment(
     app: AppHandle,

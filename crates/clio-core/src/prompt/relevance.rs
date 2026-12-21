@@ -2,6 +2,7 @@
 //! safeguards, mixed action requests and session-start briefs stay intact.
 use super::{Intent, Task, any, words};
 use crate::models::Memory;
+use std::collections::{HashMap, HashSet};
 
 pub(super) const MUTATIONS: &[&str] = &[
     "delete",
@@ -103,7 +104,124 @@ pub(crate) fn rate_positions(lower: &str) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+// Short, direct questions often name a device we have never seen. Treat
+// "the East Pier loading limit" and "the loading limit on East Pier"
+// alike. Leave comparisons and questions with further clauses to ranking.
+pub(super) fn reading_target(parts: &[&str]) -> Vec<String> {
+    let terms = match parts {
+        ["what" | "which", "is" | "was" | "s", rest @ ..] | ["which", rest @ ..] => rest,
+        _ => return vec![],
+    };
+    if terms.len() > 11
+        || terms.iter().any(|w| {
+            [
+                "and", "or", "both", "each", "all", "per", "when", "before", "after", "that", "if",
+                "who", "where", "why", "how", "would", "could", "should", "can", "does", "did",
+                "have", "has",
+            ]
+            .contains(w)
+        })
+    {
+        return vec![];
+    }
+    terms
+        .iter()
+        .copied()
+        .filter(|w| {
+            !crate::repository::FTS_STOPWORDS.contains(w)
+                && ![
+                    "current",
+                    "currently",
+                    "latest",
+                    "known",
+                    "s",
+                    "previous",
+                    "original",
+                    "old",
+                    "right",
+                    "today",
+                    "applies",
+                    "daily",
+                    "weekly",
+                    "monthly",
+                    "yearly",
+                ]
+                .contains(w)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Intent {
+    /// Narrow structured observations before conflicts, expiry or muting
+    /// remove the requested reading. Another setting must never stand in
+    /// for it. Independent matches survive a comparison.
+    pub(crate) fn scope_readings(&self, found: &mut Vec<(Memory, &str)>, named: &HashSet<String>) {
+        let mut matches = HashMap::new();
+        let mut excluded = HashSet::new();
+        for (m, _) in found.iter() {
+            let Some(key) = super::fact_key(m) else {
+                continue;
+            };
+            if !matches!(m.kind.as_str(), "fact" | "note" | "observation")
+                || matches.contains_key(key)
+                || !crate::capture::Observation::valid_key(key)
+                || crate::continuity::fact_value(m).is_none()
+                || !crate::continuity::safe(m)
+            {
+                continue;
+            }
+            let Some((owner, property)) = key.rsplit_once('.') else {
+                continue;
+            };
+            let mut covered = words(owner);
+            covered.retain(|w| self.terms.contains(w));
+            // Plural settings often apply to several devices. A plural
+            // device family should not favour one model over another.
+            covered.extend(
+                words(property)
+                    .into_iter()
+                    .filter(|w| self.terms.contains(w) || self.terms.contains(&format!("{w}s"))),
+            );
+            // A named property alone cannot establish a missing scope.
+            // In particular, never substitute "west" for an unknown "north".
+            if let Some(label) = property.rsplit(['-', '_']).next()
+                && self.reading_target.iter().any(|w| w == label)
+            {
+                let explicit: HashSet<_> = key.split(['.', '-', '_']).collect();
+                // A source can qualify a fully named setting, but a
+                // device mentioned only in the source cannot own it.
+                let statement = (m.source.as_deref() != Some(crate::continuity::DESKTOP_SOURCE)
+                    || explicit.iter().all(|w| covered.contains(*w)))
+                .then(|| words(&m.content));
+                if self.reading_target.iter().any(|w| {
+                    !explicit.contains(w.as_str())
+                        && statement.as_ref().is_none_or(|s| !s.contains(w))
+                }) {
+                    excluded.insert(key.to_owned());
+                }
+            }
+            matches.insert(key, covered);
+        }
+        for (key, matched) in &matches {
+            // The same device can have a capture limit and a backup limit.
+            // Prefer a strict superset of the requested words, never just
+            // the key with the largest number of matches.
+            if matches.values().any(|other| {
+                other.len() >= 2 && matched.len() < other.len() && matched.is_subset(other)
+            }) {
+                excluded.insert((*key).to_owned());
+            }
+        }
+        if !excluded.is_empty() {
+            found.retain(|(m, _)| {
+                named.contains(&m.id)
+                    || !matches!(m.kind.as_str(), "fact" | "note" | "observation")
+                    || super::fact_key(m).is_none_or(|k| !excluded.contains(k))
+            });
+        }
+    }
+
     // A bare date or a test count is weak evidence for a limit. Require a
     // time unit, a numeric rate and agreement with the subject in its vicinity.
     pub(super) fn supports_rate(&self, m: &Memory) -> bool {

@@ -1392,6 +1392,14 @@ Supply a non-blank `fact_key` of up to 240 bytes. The `facts` object contains
 Only `supported` includes a current memory ID. For
 `insufficient` or `conflicting` evidence, `current` is null.
 
+The [Changing facts](../guides/housekeeping.md#changing-facts) panel saves
+each confirmed reading through the ordinary memory write. Its metadata
+contains `fact_key`, `value`, `evidence: "observation"` and `observed_at`.
+The source is `desktop-check`. Reusing the key with a fresh observation
+time preserves the previous entry. Automatic prompts use a dotted key’s
+scope and property to distinguish related readings. A comparison can
+still include several devices.
+
 ## `memory_review_commitment`
 
 Full profile only. Obtain explicit human approval for the exact decision.

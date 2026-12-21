@@ -430,6 +430,7 @@ pub(crate) struct Intent {
     pub(crate) comparing: bool,
     safety: bool,
     quantity: bool,
+    reading_target: Vec<String>,
     read_only: bool,
     expansion: Vec<&'static str>,
     disclosure: Option<Disclosure>,
@@ -512,6 +513,12 @@ impl Intent {
                     "formerly",
                 ],
             ) || past
+                || (tokens.contains("old")
+                    && any(&tokens, &["what", "which"])
+                    && any(
+                        &tokens,
+                        &["limit", "limits", "reading", "readings", "values"],
+                    ))
                 || (comparison && years >= 2)
                 || (years > 0 && any(&tokens, &["back", "did", "between"]))
                 || (years > 0
@@ -718,6 +725,7 @@ impl Intent {
         Self {
             terms,
             quantity,
+            reading_target: relevance::reading_target(&parts),
             expansion,
             read_only,
             app_targets,
@@ -989,7 +997,10 @@ impl Intent {
                         .map(|s| format!("{s}ies"))
                         .unwrap_or_else(|| format!("{term}s"));
                     if term.len() > 2
-                        && (text.contains(&plural) || text.contains(&format!("{term}ness")))
+                        && (text.contains(&plural)
+                            || text.contains(&format!("{term}ness"))
+                            || (fact_key(m).is_some()
+                                && term.strip_suffix('s').is_some_and(|s| text.contains(s))))
                     {
                         text.insert(term.clone());
                     }

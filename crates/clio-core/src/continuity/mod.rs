@@ -11,10 +11,13 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 mod lessons;
 mod local;
+mod reading;
 mod review;
 pub(crate) use lessons::matching_lesson;
 pub use lessons::publish_lesson;
 pub use local::{local_evidence, reliability};
+pub(crate) use reading::DESKTOP_SOURCE;
+pub use reading::prepare_reading;
 pub(crate) use review::remaining;
 pub use review::{Decision, Review, decide};
 

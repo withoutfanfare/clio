@@ -22,20 +22,40 @@ mockIPC(async (command, a = {}) => {
     switch (command) {
         case 'cmd_connection_status': return { backend: 'local', label: 'Disposable fixture', connected: true, detail: 'Synthetic data only' };
         case 'cmd_local_reliability': return { backup: 'Present · newest encrypted file 4 h old · integrity unverified', capture: '4 pending · 0 processing · 2 failed' };
+        case 'cmd_prepare_reading': {
+            const title = a.factKey.replace(/[-_]/g, ' ').replaceAll('.', ' · ');
+            return {
+                namespace: a.namespace, kind: 'fact', title, content: `${title} — ${a.value}\nChecked in ${a.source}`,
+                source: 'desktop-check', source_ref: crypto.randomUUID(), upsert: false, tags: [], importance: 3,
+                metadata: { fact_key: a.factKey, value: a.value, evidence: 'observation', observed_at: a.observedAt || now() },
+            };
+        }
         case 'cmd_continuity': {
             const active = action && action.namespace === a.namespace;
             const current = memories.find(m => m.namespace === a.namespace);
             if (!current) throw Error('Unknown project');
             const evidence = memories[2];
+            const readings = memories.filter(m => m.namespace === a.namespace && m.metadata?.fact_key && !m.archived_at);
+            const keys = new Set(readings.map(m => m.metadata.fact_key));
+            const observations = readings.filter(m => m.metadata.fact_key === a.factKey).map(m => ({
+                id: m.id, title: m.title, detail: m.content, at: m.metadata.observed_at,
+                kind: 'observation', source: m.source, value: m.metadata.value,
+            }));
+            if (active) keys.add('backup.cadence');
+            if (active && a.factKey === 'backup.cadence') {
+                observations.push(...[current, evidence].map((m, i) => ({
+                    id: m.id, title: m.title, detail: m.content, at: i ? m.created_at : m.updated_at, kind: m.kind, source: 'fixture',
+                    value: i ? 'Weekly backup' : 'Nightly backup',
+                })));
+            }
+            observations.sort((x, y) => Date.parse(y.at) - Date.parse(x.at));
+            const conflict = observations.some(m => m.at === observations[0].at && m.value !== observations[0].value);
             return {
                 namespace: a.namespace, generated_at: now(), since: current.created_at,
-                fact_keys: active ? ['backup.cadence'] : [],
-                facts: active && a.factKey === 'backup.cadence' ? {
-                    key: a.factKey, current: current.id, status: 'supported',
-                    observations: [current, evidence].map((m, i) => ({
-                        id: m.id, title: m.title, detail: m.content, at: m.updated_at, kind: m.kind, source: 'fixture',
-                        value: i ? 'Weekly backup' : 'Nightly backup',
-                    })),
+                fact_keys: [...keys],
+                facts: a.factKey ? {
+                    key: a.factKey, current: conflict ? null : observations[0]?.id ?? null,
+                    status: conflict ? 'conflicting' : observations.length ? 'supported' : 'insufficient', observations,
                 } : null,
                 next_step: active ? 'Check the handover notes' : null,
                 changes: [{ id: current.id, title: current.title, detail: current.content, kind: current.kind, at: current.updated_at }],
@@ -73,7 +93,7 @@ mockIPC(async (command, a = {}) => {
             return structuredClone(m);
         }
         case 'cmd_remember': {
-            const m = { ...memories[0], ...a, id: crypto.randomUUID(), namespace: a.namespace || 'global', archived_at: null, updated_at: now(), created_at: now() };
+            const m = { ...memories[0], ...a, id: crypto.randomUUID(), namespace: a.namespace || 'global', source_ref: a.sourceRef ?? null, archived_at: null, updated_at: now(), created_at: now() };
             memories.push(m);
             return structuredClone(m);
         }

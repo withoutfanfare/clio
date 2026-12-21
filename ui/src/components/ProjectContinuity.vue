@@ -7,6 +7,7 @@ import {
 } from "@/api/continuity";
 import { useMemoryStore } from "@/stores/memories";
 import { memoryDate, memoryTimestamp } from "@/utils/memoryPresentation";
+import RecordReading from "./RecordReading.vue";
 
 const store = useMemoryStore();
 const isProject = (name: string) => /^project:\S/.test(name);
@@ -29,6 +30,8 @@ const confirmations = { partial: "Save next step", resolve: "Confirm completion"
 const showAll = ref(false);
 const factKey = ref("");
 const history = ref(false);
+const recording = ref(false);
+const locked = computed(() => saving.value || !!pending.value || recording.value);
 const facts = computed(() => report.value?.facts);
 const readings = computed(() => facts.value?.observations.filter(item =>
   history.value || !facts.value?.current || item.id === facts.value.current,
@@ -80,35 +83,50 @@ async function loadProject(notice = "") {
 }
 
 function chooseFact(key: string | number) {
-  if (saving.value || pending.value || (key && !report.value?.fact_keys.includes(String(key)))) return;
+  if (locked.value || (key && !report.value?.fact_keys.includes(String(key)))) return;
   factKey.value = String(key);
   history.value = false;
   return loadProject();
 }
 
+function startReading() {
+  if (locked.value || report.value?.namespace !== workspace.value) return;
+  message.value = "";
+  recording.value = true;
+}
+
+async function recorded(namespace: string, key: string, id: string | null) {
+  if (!recording.value || namespace !== workspace.value || report.value?.namespace !== namespace) return;
+  recording.value = false;
+  factKey.value = key;
+  history.value = true;
+  await loadProject(id ? "Reading saved." : "Save unconfirmed. Check the history before recording this value again.");
+  if (id && workspace.value === namespace && facts.value?.current === id) history.value = false;
+}
+
 function openReading(id: string) {
-  if (pending.value || saving.value || !readings.value.some(r => r.id === id)) return;
+  if (locked.value || !readings.value.some(r => r.id === id)) return;
   const current = request;
   return store.openDrawer(id, {
     eligibleOnly: true,
     namespace: workspace.value,
-    isCurrent: () => current === request && !pending.value,
+    isCurrent: () => current === request && !locked.value,
     onUnavailable: () => void loadProject("This reading is now historical or unavailable. Check the latest evidence."),
   });
 }
 
 function choose(review: CommitmentReview, action: ReviewAction) {
-  if (saving.value || pending.value || !report.value?.reviews.includes(review)) return;
+  if (locked.value || !report.value?.reviews.includes(review)) return;
   pending.value = { review, action };
 }
 
 function openSource(review: CommitmentReview, source: "memory_id" | "evidence_id") {
-  if (saving.value || pending.value || !report.value?.reviews.includes(review)) return;
+  if (locked.value || !report.value?.reviews.includes(review)) return;
   const current = request;
   return store.openDrawer(review[source], {
     eligibleOnly: true,
     namespace: workspace.value,
-    isCurrent: () => current === request && !pending.value,
+    isCurrent: () => current === request && !locked.value,
     onUnavailable: () => void loadProject("This source is no longer available here. Check the latest evidence."),
   });
 }
@@ -137,12 +155,14 @@ async function confirm() {
 }
 
 function refresh(reloadProjects = false) {
+  if (locked.value) return;
   if (reloadProjects && !projects.value.length) void store.fetchNamespaces();
   void checkLocal();
   void loadProject();
 }
 
 watch(workspace, () => {
+  recording.value = false;
   factKey.value = "";
   history.value = false;
   void loadProject();
@@ -162,11 +182,11 @@ onUnmounted(() => {
   <section class="continuity" aria-label="Project review" :aria-busy="loading || saving">
     <header>
       <SHeading :level="2">Project review</SHeading>
-      <SSelect v-model="workspace" size="sm" aria-label="Project to review" :disabled="saving || !!pending">
+      <SSelect v-model="workspace" size="sm" aria-label="Project to review" :disabled="locked">
         <option value="">Choose a project</option>
         <option v-for="name in projects" :key="name" :value="name">{{ name }}</option>
       </SSelect>
-      <SButton variant="secondary" size="sm" :disabled="checking || loading || saving || !!pending" @click="refresh(true)">
+      <SButton variant="secondary" size="sm" :disabled="checking || loading || locked" @click="refresh(true)">
         {{ checking || loading ? "Checking…" : "Refresh" }}
       </SButton>
     </header>
@@ -188,8 +208,8 @@ onUnmounted(() => {
       <h3 v-if="report.reviews.length">Commitments to review ({{ report.reviews.length }})</h3>
       <p v-else>No commitments need review.</p>
       <article v-for="review in showAll ? report.reviews : report.reviews.slice(0, 1)" :key="review.memory_id">
-        <p><strong>{{ review.title }}</strong> <button class="source" :disabled="!!pending || saving" @click="openSource(review, 'memory_id')">Open commitment</button></p>
-        <p>Evidence · {{ review.evidence }} <button class="source" :disabled="!!pending || saving" @click="openSource(review, 'evidence_id')">Open evidence</button></p>
+        <p><strong>{{ review.title }}</strong> <button class="source" :disabled="locked" @click="openSource(review, 'memory_id')">Open commitment</button></p>
+        <p>Evidence · {{ review.evidence }} <button class="source" :disabled="locked" @click="openSource(review, 'evidence_id')">Open evidence</button></p>
         <p v-if="review.remaining">Possible remaining step · {{ review.remaining }}</p>
         <template v-if="pending?.review === review">
           <label v-if="pending.action === 'partial'">
@@ -207,29 +227,36 @@ onUnmounted(() => {
           </div>
         </template>
         <div v-else class="actions" role="group" :aria-label="`Review ${review.title}`">
-          <SButton size="sm" variant="secondary" :disabled="!!pending || saving" @click="choose(review, 'keep')">Keep open</SButton>
-          <SButton size="sm" variant="secondary" :disabled="!!pending || saving" @click="choose(review, 'partial')">Partly done</SButton>
-          <SButton size="sm" variant="secondary" :disabled="!!pending || saving" @click="choose(review, 'resolve')">Mark complete</SButton>
+          <SButton size="sm" variant="secondary" :disabled="locked" @click="choose(review, 'keep')">Keep open</SButton>
+          <SButton size="sm" variant="secondary" :disabled="locked" @click="choose(review, 'partial')">Partly done</SButton>
+          <SButton size="sm" variant="secondary" :disabled="locked" @click="choose(review, 'resolve')">Mark complete</SButton>
         </div>
       </article>
       <SButton v-if="report.reviews.length > 1" size="sm" variant="ghost" :aria-expanded="showAll"
-        :disabled="!!pending || saving" @click="showAll = !showAll">
+        :disabled="locked" @click="showAll = !showAll">
         {{ showAll ? "Show first commitment" : `Show all ${report.reviews.length} commitments to review` }}
       </SButton>
       <section class="facts" aria-label="Changing facts">
-        <h3>Changing facts</h3>
+        <header>
+          <h3>Changing facts</h3>
+          <SButton v-if="!recording" size="sm" variant="secondary" :disabled="locked" @click="startReading">
+            {{ factKey ? "Record new value" : "Track a fact" }}
+          </SButton>
+        </header>
         <p v-if="!report.fact_keys.length && !facts" class="note">No dated facts recorded yet for this project.</p>
         <div v-else class="actions">
-          <SSelect :model-value="factKey" size="sm" aria-label="Fact to inspect" :disabled="saving || !!pending"
+          <SSelect :model-value="factKey" size="sm" aria-label="Fact to inspect" :disabled="locked"
             @update:model-value="chooseFact">
             <option value="">Choose a recent fact</option>
             <option v-for="key in report.fact_keys" :key="key" :value="key">{{ key }}</option>
           </SSelect>
           <template v-if="facts">
-            <SButton size="sm" variant="secondary" :aria-pressed="!history" @click="history = false">Current</SButton>
-            <SButton size="sm" variant="secondary" :aria-pressed="history" @click="history = true">History</SButton>
+            <SButton size="sm" variant="secondary" :disabled="locked" :aria-pressed="!history" @click="history = false">Current</SButton>
+            <SButton size="sm" variant="secondary" :disabled="locked" :aria-pressed="history" @click="history = true">History</SButton>
           </template>
         </div>
+        <RecordReading v-if="recording" :key="workspace" :namespace="workspace" :fact-key="factKey"
+          @cancel="recording = false" @recorded="recorded" />
         <template v-if="facts">
           <p v-if="facts.status === 'conflicting'" role="alert">The evidence disagrees. Review the sources before using a value.</p>
           <p v-else-if="!facts.current" class="note">There is no reliable current value.</p>
@@ -239,7 +266,7 @@ onUnmounted(() => {
             <p>{{ item.detail }}</p>
             <p class="note">{{ item.kind }}<template v-if="item.source"> · {{ item.source }}</template>
               · <time :datetime="item.at">{{ memoryTimestamp(item.at) }}</time>
-              <button class="source" :disabled="!!pending || saving" @click="openReading(item.id)">Open source</button>
+              <button class="source" :disabled="locked" @click="openReading(item.id)">Open source</button>
             </p>
           </article>
         </template>
