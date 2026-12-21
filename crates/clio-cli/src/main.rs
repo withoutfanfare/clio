@@ -90,7 +90,10 @@ enum HousekeepingCommand {
         /// Continue a partially completed review using its resume_review value.
         #[arg(long, requires_all = ["approve_review", "resume_from"])]
         resume_review: Option<String>,
-        /// Saved partial JSON containing the completed verdicts for this continuation.
+        /// Directory for a new private progress file. Defaults to the snapshot directory.
+        #[arg(long, requires = "approve_review")]
+        progress_dir: Option<PathBuf>,
+        /// Compact progress JSON containing the completed verdicts for this continuation.
         #[arg(long, requires = "resume_review")]
         resume_from: Option<PathBuf>,
         /// Limit paid review to these project namespaces. Repeat for each project.
@@ -1764,6 +1767,23 @@ fn cmd_work(db_path: Option<&str>, command: WorkCommand) -> Result<(), Box<dyn s
     Ok(())
 }
 
+fn save_review_progress(directory: &Path, path: &mut Option<PathBuf>, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = tempfile::Builder::new().prefix("review-").suffix(".tmp").tempfile_in(directory)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    if let Some(target) = path {
+        tmp.persist(target)?;
+    } else {
+        let target = tmp.path().with_extension("json");
+        tmp.persist_noclobber(&target)?;
+        eprintln!("Private review progress saved to {}", target.display());
+        *path = Some(target);
+    }
+    #[cfg(unix)]
+    std::fs::File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
 fn cmd_housekeeping(
     db_path: Option<&str>,
     json: bool,
@@ -1826,6 +1846,7 @@ fn cmd_housekeeping(
         approve_review,
         resume_review,
         resume_from,
+        progress_dir,
         review_namespace,
         terra,
     } = command else { unreachable!() };
@@ -1836,21 +1857,28 @@ fn cmd_housekeeping(
         if !json {
             return Err("Use --json to keep the selected excerpts and any partial results.".into());
         }
-        let partial = resume_from.as_deref().map(|path| -> Result<housekeeping::Report, Box<dyn std::error::Error>> {
-            const MAX_BYTES: u64 = 16 * 1024 * 1024;
+        let partial = resume_from.as_deref().map(|path| -> Result<housekeeping::ReviewProgress, Box<dyn std::error::Error>> {
+            const MAX_BYTES: u64 = 64 * 1024;
             if !path.symlink_metadata()?.is_file() {
-                return Err("Choose a regular partial report file.".into());
+                return Err("Choose a regular review progress file.".into());
             }
             let mut bytes = Vec::new();
             std::fs::File::open(path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
             if bytes.len() as u64 > MAX_BYTES {
-                return Err("Partial report exceeds 16 MiB.".into());
+                return Err("Review progress exceeds 64 KiB.".into());
             }
             Ok(serde_json::from_slice(&bytes)?)
         }).transpose()?;
         let config = settings::load(&resolve_db_path(None)?)?.capture;
+        let directory = progress_dir.as_deref()
+            .or_else(|| Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()))
+            .unwrap_or(Path::new("."));
+        let mut progress_path = None;
         housekeeping::advise(&mut report, &config, &review_namespace, limit, terra,
-            approve_review.as_deref(), resume_review.as_deref().zip(partial.as_ref()))?;
+            approve_review.as_deref(), resume_review.as_deref().zip(partial.as_ref()), |progress| {
+                save_review_progress(directory, &mut progress_path, &serde_json::to_vec(progress)?)
+                    .map_err(|e| clio_core::error::ClioError::Storage(format!("Cannot save review progress: {e}")))
+            })?;
     }
     if json {
         serde_json::to_writer(io::stdout().lock(), &report)?;
@@ -1879,7 +1907,7 @@ fn cmd_housekeeping(
         }
     }
     if report.resume_review.is_some() {
-        return Err("Model review incomplete. Keep the partial report and use its --resume-review continuation.".into());
+        return Err("Model review incomplete. Use --resume-from with the private progress file and its --resume-review value.".into());
     }
     Ok(())
 }

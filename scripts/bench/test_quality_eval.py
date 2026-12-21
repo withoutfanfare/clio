@@ -33,6 +33,14 @@ class QualityTest(unittest.TestCase):
         ids = [row["id"] for case in self.cases for row in case["rows"]]
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_both_splits_exercise_each_question_form(self):
+        for category, templates in quality.TEMPLATES.items():
+            for split in ("development", "holdout"):
+                queries = [c["query"] for c in self.cases if c["category"] == category and c["split"] == split]
+                for template, _, _ in templates:
+                    forms = {template.format(f"{p} {s}") for p in quality.PROJECTS for s in quality.SERVICES}
+                    self.assertTrue(forms.intersection(queries), (category, split, template))
+
     def test_empty_context_is_silent_and_scores_no_answers(self):
         totals = quality.control(self.cases)
         self.assertEqual(totals["silent_correct"], 35)

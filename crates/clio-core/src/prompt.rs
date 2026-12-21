@@ -41,6 +41,7 @@ const PURPOSES: &[&str] = &[
 struct Disclosure {
     group: Option<usize>,
     fields: HashSet<usize>,
+    open_fields: bool,
     // (qualifier, noun): "external auditors" and "external volunteers" differ.
     recipient: Option<(Option<String>, String)>,
 }
@@ -107,20 +108,27 @@ impl Disclosure {
                 None
             });
         let group = class(&[
-            &[
-                "passenger",
-                "passengers",
-                "travellers",
-                "travelers",
-                "manifest",
-            ],
+            &["passenger", "passengers", "travellers", "travelers"],
             &["employees", "staff", "employee"],
             &["attendees", "attendance", "guests", "participants"],
             &["customers", "clients"],
             &["members"],
-        ]);
+        ])
+        .or_else(|| tokens.contains("manifest").then_some(0));
+        // An empty set of recognised fields is not a wildcard. Only a
+        // question asking what to hide can use a field-specific rule.
+        let open_fields = parts.iter().enumerate().any(|(i, word)| {
+            REDACTION.contains(word)
+                && parts[..i].iter().any(|w| matches!(*w, "what" | "which"))
+                && matches!(
+                    parts.get(i + 1).copied(),
+                    None | Some("|" | "in" | "on" | "from" | "before" | "when" | "for")
+                )
+                && (!parts[..i].contains(&"which")
+                    || any(tokens, &["fields", "details", "information"]))
+        });
         let fields: HashSet<_> = [
-            &["names", "surnames", "surname"][..],
+            &["name", "names", "surnames", "surname"][..],
             &["email", "emails"],
             &["phone", "telephone"],
         ]
@@ -132,13 +140,15 @@ impl Disclosure {
             .then_some(Self {
                 group,
                 fields,
+                open_fields,
                 recipient,
             })
     }
 
     fn compatible(&self, rule: &Self) -> bool {
         self.group.zip(rule.group).is_none_or(|(a, b)| a == b)
-            && (rule.fields.is_empty() || self.fields.is_subset(&rule.fields))
+            && (self.open_fields || !self.fields.is_empty())
+            && self.fields.is_subset(&rule.fields)
             && self
                 .recipient
                 .as_ref()
@@ -251,6 +261,7 @@ pub(crate) struct Intent {
     runtime: bool,
     activation: bool,
     app_targets: HashSet<String>,
+    platforms: HashSet<String>,
     now: OffsetDateTime,
 }
 
@@ -270,6 +281,7 @@ impl Intent {
             ],
         );
         let disclosure = Disclosure::parse(query, &tokens);
+        let now = date(now).unwrap_or_else(OffsetDateTime::now_utc);
         let years = tokens
             .iter()
             .filter(|s| {
@@ -321,12 +333,21 @@ impl Intent {
                 ],
             ) || past
                 || (comparison && years >= 2)
+                || (any(&tokens, &["ran", "deployed", "installed", "shipped"])
+                    && tokens.iter().any(|s| {
+                        s.len() == 4
+                            && s.parse::<i32>()
+                                .is_ok_and(|year| (1900..now.year()).contains(&year))
+                    }))
                 || (years > 0 && any(&tokens, &["back", "did", "between", "before"])));
         // A fix can qualify the build being requested. A question about
         // the cause of a build error still needs debugging evidence.
-        let asking_deployment = deployment.is_some()
+        let asking_deployment = (deployment.is_some()
+            || (tokens.contains("production") && any(&tokens, &["build", "version", "release"])))
             && clause.iter().any(|word| matches!(*word, "what" | "which"))
-            && clause.iter().any(|word| matches!(*word, "is" | "are"))
+            && clause
+                .iter()
+                .any(|word| matches!(*word, "is" | "are" | "has" | "have"))
             && !any(&tokens, &["cause", "causes", "causing"]);
         let runtime = !history
             && (asking_deployment || !any(&tokens, DEBUGGING))
@@ -401,7 +422,13 @@ impl Intent {
             .collect();
         // An app qualifier is more specific than a shared product or site.
         let mut app_targets = HashSet::new();
+        let mut platforms = HashSet::new();
         if runtime && any(&terms, &["app", "application"]) {
+            for platform in ["ios", "android", "windows", "macos", "linux", "ipados"] {
+                if terms.contains(platform) {
+                    platforms.insert(platform.to_owned());
+                }
+            }
             for (i, word) in parts.iter().enumerate() {
                 if !matches!(*word, "app" | "application") {
                     continue;
@@ -409,6 +436,9 @@ impl Intent {
                 // Both "iOS and Android app" and "iOS app and Android app".
                 let mut names = parts[..i].iter().rev().copied();
                 while let Some(name) = names.next() {
+                    if platforms.contains(name) || matches!(name, "and" | "or") {
+                        continue;
+                    }
                     if !terms.contains(name)
                         || RUNTIME.contains(&name)
                         || matches!(name, "desktop" | "mobile" | "app" | "application")
@@ -425,6 +455,7 @@ impl Intent {
         Self {
             terms,
             app_targets,
+            platforms,
             comparing,
             safety,
             disclosure,
@@ -433,7 +464,7 @@ impl Intent {
             current,
             runtime,
             activation,
-            now: date(now).unwrap_or_else(OffsetDateTime::now_utc),
+            now,
         }
     }
 
@@ -496,15 +527,33 @@ impl Intent {
         m.title
             .as_deref()
             .is_some_and(|t| t.to_lowercase().starts_with("retired "))
-            || (last.starts_with("this ")
-                && [
-                    "has been superseded",
-                    "has expired",
-                    "is obsolete",
-                    "is no longer valid",
-                ]
-                .iter()
-                .any(|phrase| last.ends_with(phrase)))
+            || [
+                "has been superseded",
+                "has expired",
+                "is obsolete",
+                "is no longer valid",
+            ]
+            .iter()
+            .any(|phrase| {
+                matches!(
+                    last.strip_suffix(phrase).map(str::trim_end),
+                    Some(
+                        "this"
+                            | "this rule"
+                            | "this record"
+                            | "this instruction"
+                            | "this policy"
+                            | "this decision"
+                            | "this period"
+                            | "this guidance"
+                            | "this checklist"
+                            | "this note"
+                            | "this information"
+                            | "this fact"
+                            | "this version"
+                    )
+                )
+            })
     }
 
     pub(crate) fn prioritise(&self, found: &mut Vec<(Memory, &str)>, named: &HashSet<String>) {
@@ -597,10 +646,13 @@ impl Intent {
                 text.extend(words(tag));
             }
             if self.runtime {
-                let hits = if self.app_targets.is_empty() {
+                let hits = if self.app_targets.is_empty() && self.platforms.is_empty() {
                     subject.intersection(&text).count()
                 } else {
-                    usize::from(!self.app_targets.is_disjoint(&text))
+                    usize::from(
+                        (self.app_targets.is_empty() || !self.app_targets.is_disjoint(&text))
+                            && (self.platforms.is_empty() || !self.platforms.is_disjoint(&text)),
+                    )
                 };
                 targets.insert(m.id.clone(), hits);
             }
@@ -644,6 +696,10 @@ impl Intent {
                 hits = hits.max(3);
             }
             scores.insert(m.id.clone(), hits);
+        }
+        // A shared fact key cannot lend a different app its product or platform.
+        if !self.app_targets.is_empty() || !self.platforms.is_empty() {
+            found.retain(|(m, _)| targets[&m.id] > 0);
         }
         if self.current {
             // A revision can omit the subject named in earlier evidence.

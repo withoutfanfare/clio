@@ -236,6 +236,7 @@ export const useMemoryStore = defineStore("memories", () => {
           const removed = previous - items.value.length;
           total.value = Math.max(items.value.length, total.value - removed);
           pageEnd = Math.max(0, pageEnd - removed);
+          if (removed && !listInFlight) void loadRecent(true, superseded);
         }
         pendingPinWrite = true;
       }
@@ -572,7 +573,7 @@ export const useMemoryStore = defineStore("memories", () => {
     await loadRecent();
   }
 
-  async function loadRecent(silent = false): Promise<void> {
+  async function loadRecent(silent = false, replaced?: Set<string>): Promise<void> {
     const scope = browsingScope();
     if (scope !== listScope) resetBrowsing();
     if (silent && listInFlight) return;
@@ -618,6 +619,13 @@ export const useMemoryStore = defineStore("memories", () => {
         offset += result.items.length;
       } while (offset < depth && offset < resultTotal);
       if (!current()) return;
+      // A stale refresh must not put a confirmed replacement back on Home.
+      for (const id of replaced ?? []) {
+        if (loaded.delete(id)) {
+          resultTotal--;
+          offset--;
+        }
+      }
       const nextItems = [...loaded.values()];
       if (collection.value === "active") checkForNewMemories(nextItems.slice(0, pageSize));
       // A pin that left the list may have been replaced on another client.

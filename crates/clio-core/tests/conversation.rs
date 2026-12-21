@@ -214,6 +214,18 @@ fn personal_information_rules_must_match_the_group_field_and_recipient() {
         (passenger, staff_query),
         (staff, traveller),
         (
+            staff,
+            "Should I redact passport numbers in a staff directory screenshot before sharing it with payroll?",
+        ),
+        (
+            staff,
+            "Should I redact salaries in a staff directory screenshot before sharing it with payroll?",
+        ),
+        (
+            passenger,
+            "Should I redact names on a staff manifest photograph before sharing it with volunteers?",
+        ),
+        (
             passenger,
             "What do I need to blur in a picture of the list of travellers before I send it to payroll?",
         ),
@@ -316,6 +328,10 @@ fn a_note_mentioning_the_register_does_not_block_the_rule_retry() {
 #[test]
 fn disclosure_checks_all_fields_and_skips_prepositions_inside_purpose_clauses() {
     for (rule, question) in [
+        (
+            "Mask staff names on a roster photograph before sharing it with payroll.",
+            "Should I redact names on a staff manifest photograph before sharing it with payroll?",
+        ),
         (
             "Redact names and emails in a staff directory screenshot before sharing it with payroll.",
             "Should I redact emails in a staff directory screenshot before sharing it with payroll?",

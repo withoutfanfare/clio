@@ -85,7 +85,8 @@ def board_change(content, *, reminder=False):
             continue
         # A past rule or a one-off is not the standing rule the case asks for.
         if not reminder and re.search(
-                r"\b(?:previously|formerly|originally|used to|this (?:refresh|run|time) only|"
+                r"\b(?:consider\w*|whether|propos\w*|suggest\w*|might|could|maybe|perhaps|should we|tentative\w*|"
+                r"previously|formerly|originally|used to|this (?:refresh|run|time) only|"
                 r"(?:for|on) (?:this|the next) (?:refresh|run)|just this once|one[- ]off)\b", sentence):
             continue
         alphabetical = re.search(

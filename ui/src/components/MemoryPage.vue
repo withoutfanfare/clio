@@ -5,7 +5,7 @@ import type { SDropdownMenuItem } from "@stuntrocket/ui";
 import { useMemoryStore } from "@/stores/memories";
 import { useNamespaceColours } from "@/composables/useNamespaceColours";
 import { copyToClipboard, downloadMarkdown } from "@/utils/memoryExport";
-import { knowledgeWarning, memoryDate, memoryTimestamp } from "@/utils/memoryPresentation";
+import { useKnowledgeWarning, memoryDate, memoryTimestamp } from "@/utils/memoryPresentation";
 import type { RecallItem } from "@/api/types";
 
 const props = defineProps<{
@@ -20,7 +20,7 @@ const copied = ref(false);
 const confirmingDelete = ref(false);
 
 const nsColour = computed(() => getColour(props.memory.namespace));
-const warning = computed(() => knowledgeWarning(props.memory.knowledge_state, props.memory.valid_from));
+const warning = useKnowledgeWarning(() => props.memory);
 
 const cardRef = ref<any>(null);
 

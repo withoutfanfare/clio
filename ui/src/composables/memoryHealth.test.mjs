@@ -120,3 +120,14 @@ test('refresh drops stale results and distinguishes a missing preview from failu
   assert.equal(view.report.value, null);
   assert.equal(view.error.value, '');
 });
+
+test('a workspace stays selected after its last finding clears', async t => {
+  let data = report;
+  const view = await preview(t, () => data);
+  view.workspace.value = 'project:test';
+  data = { ...report, findings: [report.findings[1]] };
+  await view.refresh();
+  assert.deepEqual(view.workspaces.value, ['project:test', 'project:test-old']);
+  assert.equal(view.workspace.value, 'project:test');
+  assert.equal(view.filtered.value.length, 0);
+});

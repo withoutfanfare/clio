@@ -51,11 +51,24 @@ def initial_destination(folder):
 
 def destination_id(folder):
     # A missing mount can expose a writable directory on the parent device.
-    require(folder.is_absolute() and folder.is_dir() and not folder.is_symlink(),
-            "Expected the mounted recovery folder")
-    directory = folder.stat()
-    marker = folder / ".clio-recovery-volume"
-    fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with destination_handle(folder) as handle:
+        return mounted_id(handle)
+
+
+@contextmanager
+def destination_handle(folder):
+    require(folder.is_absolute(), "Expected the mounted recovery folder")
+    handle = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield handle
+    finally:
+        os.close(handle)
+
+
+def mounted_id(handle):
+    directory = os.fstat(handle)
+    fd = os.open(".clio-recovery-volume", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                 dir_fd=handle)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
@@ -218,6 +231,18 @@ def encrypt_locked(recipient):
     os.execlp("age", "age", "--encrypt", "-r", recipient)
 
 
+def acquire_snapshot_lock(lock, timeout=300):
+    # Leave time for the online copy and encryption inside the 30-minute SSH timeout.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            require(time.monotonic() < deadline, "Snapshot lock timed out")
+            time.sleep(0.25)
+
+
 def stream_backup(recipient, expected, memory="/dev/shm"):
     require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
     data = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
@@ -232,7 +257,7 @@ def stream_backup(recipient, expected, memory="/dev/shm"):
             and not directory.stat().st_mode & 0o077, "Private snapshot directory required")
     require(directory.resolve() != live.resolve().parent, "The source cannot be in backup scratch")
     with (directory / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquire_snapshot_lock(lock)
         snapshot = directory / "snapshot.db"
         for suffix in ("", "-journal", "-shm", "-wal"):
             (directory / (snapshot.name + suffix)).unlink(missing_ok=True)
@@ -331,9 +356,10 @@ def backup(remote, work):
                     print(f"Verified encrypted upload from {SNAPSHOT.fullmatch(name)[1]}")
                     age = time.time() - created_at(name).timestamp()
                     require(age >= -300, "Backup clock incorrect")
-                    if age <= 36 * 3600:
+                    # A retry verifies the earlier run, never today's scheduled copy.
+                    if not copies:
+                        require(age <= 36 * 3600, "New backup outside freshness window")
                         return
-                    require(copies and not attempt, "New backup outside freshness window")
                 copies = []
 
 
@@ -390,8 +416,19 @@ def drill(remote, names, work, rotate):
             check_copy(encrypted, snapshot)
             print(f"Drill passed for {SNAPSHOT.fullmatch(name)[1]}")
     if rotate:
-        for name in names[keep:]:
-            run("rclone", "deletefile", remote + name)
+        if os.getenv("CLIO_PULL_ATLAS") == "1":
+            folder = Path(remote.split(":", 1)[1])
+            expected = initial_destination(folder)
+            with destination_handle(folder) as handle:
+                for name in names[keep:]:
+                    require(SNAPSHOT.fullmatch(name), "Invalid recovery generation")
+                    require(mounted_id(handle) == expected == destination_id(folder),
+                            "Recovery destination changed")
+                    os.unlink(name, dir_fd=handle)
+                require(destination_id(folder) == expected, "Recovery destination changed")
+        else:
+            for name in names[keep:]:
+                run("rclone", "deletefile", remote + name)
         print(f"Expired {len(names[keep:])} old generation(s)")
 
 

@@ -135,6 +135,45 @@ class TestRecovery(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.root.iterdir() if p.suffix in (".quarantined", ".age")),
                          ["copy-2.quarantined", "copy-3.quarantined", "pending.age"])
 
+    def test_rotation_cannot_unlink_a_replacement_volumes_generation(self):
+        recovery = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))
+        original = self.root / "original"
+        names = [f"clio-v1-2026120{day}T000000Z-{'a' * 64}.db.age" for day in (3, 2, 1)]
+
+        def populate():
+            self.remote.mkdir()
+            marker = self.remote / ".clio-recovery-volume"
+            marker.write_bytes(b"clio-recovery-v1\n")
+            marker.chmod(0o600)
+            (self.remote / names[-1]).touch()
+
+        populate()
+        unlink = os.unlink
+
+        def swap(name, *, dir_fd):
+            self.remote.rename(original)
+            populate()
+            unlink(name, dir_fd=dir_fd)
+
+        drill = recovery["drill"]
+        with patch.dict(os.environ, {**self.env, "CLIO_PULL_ATLAS": "1"}), \
+                patch.dict(drill.__globals__, download=lambda *_: None, check_copy=lambda *_: None), \
+                patch("os.unlink", swap), patch("builtins.print"), \
+                self.assertRaisesRegex(SystemExit, "destination changed"):
+            drill(f"fixture:{self.remote}/", names, self.root, True)
+        self.assertTrue((self.remote / names[-1]).exists())
+        self.assertFalse((original / names[-1]).exists())
+
+    def test_snapshot_lock_waits_but_has_a_deadline(self):
+        acquire = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))["acquire_snapshot_lock"]
+        with (self.root / "lock").open("a") as first, (self.root / "lock").open("a") as second:
+            fcntl.flock(first, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(SystemExit, "lock timed out"):
+                acquire(second, timeout=0)
+            with patch("time.sleep", side_effect=lambda _: fcntl.flock(first, fcntl.LOCK_UN)) as wait:
+                acquire(second)
+            wait.assert_called_once()
+
     def test_duplicate_names_block_rotation_before_any_transfer(self):
         drill = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))["drill"]
         with patch.dict(os.environ, self.env, clear=True), patch("subprocess.run") as run:
@@ -347,11 +386,12 @@ module['main']('--backup')
         self.assertIn(b"TimeoutError", failed.stderr)
         [pending] = self.remote.iterdir()
         self.invoke("--backup")
-        self.assertEqual(list(self.remote.iterdir()), [pending])
+        self.assertEqual(len(list(self.remote.iterdir())), 2)
         self.invoke("--check-backup", False, CLIO_SCRATCH_DEVICE="-1")
         self.invoke("--check-backup")
         self.invoke("--drill")
         self.invoke("--drill", True, pending.name)
+        pending.unlink()  # isolate the fresh generation for the staleness check
         [uploaded] = self.remote.iterdir()
         self.assertTrue(uploaded.read_bytes().startswith(b"age-encryption.org/"))
         self.assertNotIn(b"private fixture", uploaded.read_bytes())
@@ -439,6 +479,8 @@ assert sys.argv[-2]=="--stream-configured"
 stream = runpy.run_path(sys.argv[1])["stream_backup"]
 stream.__globals__["lock_snapshot_memory"] = lambda: 128 * 1024 ** 2
 stream.__globals__["swap_active"] = lambda: False
+acquire = stream.__globals__["acquire_snapshot_lock"]
+stream.__globals__["acquire_snapshot_lock"] = lambda lock: acquire(lock, timeout=0)
 stream(sys.argv[-1], pathlib.Path(sys.stdin.read()), "{self.root}")' "{CHECK.with_name("clio-recovery.py")}" "$@"
 """)
         self.source.touch()

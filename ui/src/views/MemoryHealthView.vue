@@ -31,7 +31,11 @@ const limit = ref(pageSize);
 
 const findings = computed(() => (report.value?.findings ?? []).slice()
   .sort((a, b) => priority.indexOf(a.category) - priority.indexOf(b.category)));
-const workspaces = computed(() => [...new Set(findings.value.map(f => f.namespace))].sort());
+const workspaces = computed(() => {
+  const names = new Set(findings.value.map(f => f.namespace));
+  if (workspace.value) names.add(workspace.value);
+  return [...names].sort();
+});
 const categories = computed(() => priority
   .filter(key => report.value?.cadence !== "weekly" || !["repository", "workflow", "revalidation"].includes(key)));
 
@@ -76,7 +80,6 @@ async function refresh() {
   error.value = "";
   try {
     report.value = await memoryHealth();
-    if (!workspaces.value.includes(workspace.value)) workspace.value = "";
     if (category.value && !categories.value.includes(category.value)) category.value = "";
   } catch {
     report.value = null;

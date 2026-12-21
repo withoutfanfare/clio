@@ -159,13 +159,13 @@ def stage_resume(path, cursor, work):
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_mode & 0o077 or info.st_nlink != 1):
-            raise ValueError("Use the original private partial report")
-        data = source.read(MAX_REPORT + 1)
-    if len(data) > MAX_REPORT:
-        raise ValueError("Partial report too large")
+            raise ValueError("Use the private review progress file")
+        data = source.read(64 * 1024 + 1)
+    if len(data) > 64 * 1024:
+        raise ValueError("Review progress too large")
     report = json.loads(data)
-    validate_report(report)
-    if report["cadence"] != "historical" or report.get("resume_review") != cursor:
+    if (not isinstance(report, dict) or not isinstance(report.get("pairs"), list)
+            or not 1 <= len(report["pairs"]) <= 100 or report.get("resume_review") != cursor):
         raise ValueError("Resume cursor does not match partial report")
     target = work / "resume.json"
     fd = scratch_output(work, target.name, int(os.environ["CLIO_SCRATCH_DEVICE"]))
@@ -205,7 +205,7 @@ def preview(cadence, binary, review_limit=None, terra=False, scopes=None, approv
         if terra:
             command += ["--terra"]
         if approval:
-            command += ["--approve-review", approval]
+            command += ["--approve-review", approval, "--progress-dir", REPORTS]
         if resume:
             command += ["--resume-review", resume, "--resume-from", resume_from]
     if work.stat().st_dev != expected:
@@ -255,9 +255,9 @@ def main():
     if (args.resume_review is None) != (args.resume_from is None):
         parser.error("Provide --resume-review and --resume-from together")
     if args.resume_from is not None and not args.resume_from.strip():
-        parser.error("--resume-from needs the original partial report")
+        parser.error("--resume-from needs the review progress file")
     if args.resume_review is not None and not args.resume_review.strip():
-        parser.error("--resume-review needs the value from the partial report")
+        parser.error("--resume-review needs the value from the review progress file")
     if args.resume_review is not None and not (args.approve_review or "").strip():
         parser.error("--resume-review requires --approve-review")
     os.umask(0o077)
@@ -315,7 +315,7 @@ def run_preview(args, work):
             raise ValueError("Unexpected incomplete review")
         partial = now.strftime("historical-%Y%m%dT%H%M%S%fZ-partial.json")
         publish(partial, data)
-        sys.exit(f"Paid review incomplete. Keep {partial} and retry with --resume-from and its --resume-review value.")
+        sys.exit(f"Paid review incomplete. Full report in {partial}. Retry using the newest matching review-*.json and its resume_review value.")
     publish(name + ".json", data)
     publish("latest.json", data)
     print(f"{name} preview only. {report['scanned']} memories, "

@@ -532,3 +532,18 @@ test('a warm Home refresh starts a single pin lookup before the list returns', a
   await store.refreshPins();
   assert.equal(reads, 2);
 });
+
+test('a late superseded pin reloads the active page and its replacement total', async t => {
+  localStorage.setItem('clio-pinned-ids', '["old"]');
+  let finish;
+  let pages = 0;
+  const store = setup(t, (_, args) => args.memoryId
+    ? new Promise(resolve => { finish = resolve; })
+    : page([row(++pages === 1 ? 'old' : 'new')]));
+  await store.loadRecent();
+  finish(row('old', { knowledge_state: 'superseded' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(store.items.map(item => item.id), ['new']);
+  assert.equal(store.total, 1);
+  assert.equal(pages, 2);
+});

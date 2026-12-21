@@ -54,7 +54,7 @@ class PreviewScheduleTest(unittest.TestCase):
                                binary=Path("clio"), review_limit=5, terra=True,
                                review_namespace=["project:example"], approve_review="fixture",
                                resume_review="2", resume_from=self.home / "initial.json")
-        prior = dict(self.report, cadence="historical", resume_review="2")
+        prior = dict(pairs=[["first", "label"], ["second", None]], resume_review="2")
         args.resume_from.write_text(json.dumps(prior))
         args.resume_from.chmod(0o600)
         self.latest.write_text("unchanged")
@@ -65,6 +65,7 @@ class PreviewScheduleTest(unittest.TestCase):
             read.side_effect = subprocess.CalledProcessError(1, [], output=json.dumps(result).encode())
             with self.assertRaisesRegex(SystemExit, "incomplete"):
                 scheduler.run_preview(args, self.home)
+            self.assertEqual(read.call_args.args[0][-6:-4], ["--progress-dir", self.home])
             self.assertEqual(read.call_args.args[0][-4:], [
                 "--resume-review", "2", "--resume-from", self.home / "resume.json",
             ])
@@ -313,7 +314,7 @@ class PreviewScheduleTest(unittest.TestCase):
                     self.run_job()
                 self.assertEqual(self.latest.read_text(), prior)
                 self.assertFalse((self.home / "quarterly.json").exists())
-                self.assertFalse(list(self.home.glob("clio-health-*")))
+                self.assertFalse(list(self.home.glob(".clio-health-scratch/clio-health-*")))
 
     def test_failed_publication_keeps_last_good_file(self):
         self.latest.write_bytes(b"previous")

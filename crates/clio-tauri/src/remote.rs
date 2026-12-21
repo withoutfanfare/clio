@@ -67,6 +67,7 @@ pub struct RemoteState {
     // None means the application is shutting down. Never reopen this route.
     bridge: Mutex<Option<Arc<Bridge>>>,
     reconnect: tokio::sync::Mutex<()>,
+    stopped: tokio::sync::watch::Sender<bool>,
 }
 
 struct Bridge {
@@ -166,6 +167,7 @@ impl RemoteState {
             config: Some(Box::new(config)),
             bridge: Mutex::new(Some(bridge)),
             reconnect: tokio::sync::Mutex::new(()),
+            stopped: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -176,6 +178,7 @@ impl RemoteState {
             config: None,
             bridge: Mutex::new(Some(Bridge::failed(error))),
             reconnect: tokio::sync::Mutex::new(()),
+            stopped: tokio::sync::watch::channel(false).0,
         }
     }
 
@@ -204,7 +207,14 @@ impl RemoteState {
             })?;
         let mut bridge = self.current()?;
         if Arc::ptr_eq(&bridge, &old) {
-            bridge = Bridge::open(config).await;
+            let mut stopped = self.stopped.subscribe();
+            bridge = tokio::select! {
+                biased;
+                _ = stopped.wait_for(|shutdown| *shutdown) => {
+                    return Err(CommandError::Config("Atlas bridge is shut down".into()));
+                }
+                opened = Bridge::open(config) => opened,
+            };
             let mut current = self
                 .bridge
                 .lock()
@@ -341,6 +351,7 @@ impl RemoteState {
     }
 
     pub fn shutdown(&self) {
+        self.stopped.send_replace(true);
         if let Ok(mut bridge) = self.bridge.lock() {
             if let Some(bridge) = bridge.take() {
                 bridge.stop("Atlas bridge is shut down".into());
@@ -587,6 +598,39 @@ with open(sys.argv[2], 'a', buffering=1) as log:
             assert_eq!(calls.matches("start").count(), 2);
             assert_eq!(calls.matches("memory_quality_feedback").count(), 1);
             assert!(!calls.contains("memory_remember"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_interrupts_a_stalled_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("bridge");
+        let started = dir.path().join("started");
+        tauri::async_runtime::block_on(async {
+            let state = std::sync::Arc::new(
+                RemoteState::connect(RemoteConfig {
+                    host: "fixture".into(),
+                    db_path: started.to_string_lossy().into_owned(),
+                    remote_binary: "unused".into(),
+                    command: script.to_string_lossy().into_owned(),
+                    settings_command: None,
+                })
+                .await,
+            );
+            fs::write(&script, "#!/bin/sh\necho $$ > \"$2\"\nexec sleep 30\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let reader = state.clone();
+            let task = tokio::spawn(async move { reader.ready(false).await.is_err() });
+            tokio::time::timeout(Duration::from_millis(750), async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                state.shutdown();
+                assert!(task.await.unwrap());
+            })
+            .await
+            .unwrap();
         });
     }
 

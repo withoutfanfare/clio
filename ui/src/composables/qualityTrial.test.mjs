@@ -30,3 +30,22 @@ test('the local trial balances questions, scores each answer once and clears res
   state.clear();
   assert.equal(state.results.value.length + state.tasks.value.length, 0);
 });
+
+test('advancing moves focus to the answers and finally the results', async t => {
+  const { state, unmount } = mountSetup(() => Trial.setup({}, { expose() {} }));
+  t.after(unmount);
+  const focused = [];
+  state.answers.value = { querySelector: () => ({ focus: () => focused.push('answer') }) };
+  state.start();
+  await Promise.resolve();
+  for (let i = 0; i < 9; i++) {
+    state.choose(null);
+    state.advance();
+    if (i === 8) {
+      state.answers.value = null;
+      state.resultsHeading.value = { focus: () => focused.push('results') };
+    }
+    await Promise.resolve();
+  }
+  assert.deepEqual(focused, [...Array(9).fill('answer'), 'results']);
+});

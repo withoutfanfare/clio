@@ -91,7 +91,10 @@ def scenarios():
             project = PROJECTS[i % 5]
             service = SERVICES[i // 5]
             subject = f"{project} {service}"
-            query, title, content = TEMPLATES[category][i % len(TEMPLATES[category])]
+            templates = TEMPLATES[category]
+            # Rotate once per service so each project sees every question form.
+            index = i // 5 + i % 5 if len(templates) == 5 else i
+            query, title, content = templates[index % len(templates)]
             query = query.format(subject)
             namespace = f"project:{key}"
             rows = []

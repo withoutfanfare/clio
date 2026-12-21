@@ -11,7 +11,7 @@ mod review;
 mod similarity;
 mod supersession;
 #[cfg(feature = "capture")]
-pub use review::advise;
+pub use review::{ReviewProgress, advise};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -637,6 +637,10 @@ fn signals<'a>(group: &[&'a Record], markers: &[&str]) -> Signals<'a> {
             " weren t ",
             " isn t ",
             " wasn t ",
+            " if ",
+            " when ",
+            " once ",
+            " unless ",
             " still needs ",
             " should be ",
             " will be ",
@@ -679,6 +683,8 @@ fn disputed_evidence_cannot_corroborate_completion() {
         ..Default::default()
     };
     assert_eq!(signals(&[&r], &["verified"]).records.len(), 1);
+    r.content = "When copper invoice reconciliation is completed, notify finance".into();
+    assert!(signals(&[&r], &["completed"]).records.is_empty());
     r.content = "Has copper invoice reconciliation shipped?".into();
     assert!(signals(&[&r], &["shipped"]).records.is_empty());
     r.content = "We haven't deployed copper invoice reconciliation".into();

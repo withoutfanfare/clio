@@ -5,16 +5,20 @@ import base64
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+MAX_WORKING_SET = 512 * 1024 * 1024
+
 
 def review_data(report):
     """Include only the fields displayed on the page. Never embed the raw report."""
     if (report["preview_only"] is not True or type(report["cap"]) is not int or report["cap"] < 1
-            or type(report["excluded_non_project"]) is not int or not isinstance(report["projects"], list)):
+            or type(report["excluded_non_project"]) is not int or report["excluded_non_project"] < 0
+            or not isinstance(report["projects"], list)):
         raise ValueError("Expected a read-only preview")
     generated = datetime.fromisoformat(report["generated_at"].replace("Z", "+00:00"))
     if generated.tzinfo is None:
@@ -310,7 +314,15 @@ Protected records sit outside this limit. Long-term memories stay searchable and
 
 
 def publish(source, destination):
-    html = page(json.loads(source.read_bytes()))
+    fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_WORKING_SET:
+            raise ValueError("Expected a bounded regular preview file")
+        data = stream.read(MAX_WORKING_SET + 1)
+        if len(data) > MAX_WORKING_SET:
+            raise ValueError("Oversized preview")
+    html = page(json.loads(data))
     # Link only the finished private file, without overwriting any earlier review.
     with tempfile.NamedTemporaryFile(dir=destination.parent) as output:
         output.write(html.encode())

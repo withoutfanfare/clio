@@ -54,6 +54,21 @@ the complete answer in the first item of a separate prompt before acknowledgemen
 It measures retrieval against the fixture, never a person's judgement.
 Timings include local CLI startup and exclude the remote bridge.
 
+### Review regression checks on 21 December 2026
+
+Both `daa8fe0` and the revised code passed all 28 handover cases. After
+rotating the five fact and silence templates across projects, both builds
+passed the same 250 retrieval cases, including all 50 held out. Both
+returned 215 complete answers, 210 first, and stayed quiet 35 times.
+Neither returned stale or wrong-workspace results. Both rendered 77,822
+characters. The revised fixture digest is
+`81dbb13f6f973837c82e536e675e43b8370bf6940824c2d5ecbca7dcd85bfa39`.
+
+The 250 questions do not cover all the examples from the review.
+Additional Rust tests exercise privacy fields, staff manifests, dated
+and current deployments, product and platform matches, and a checklist
+that still applies when a schema becomes obsolete.
+
 ### Project continuity comparison on 20 December 2026
 
 Run the two suites against the same binaries. The smaller one uses only

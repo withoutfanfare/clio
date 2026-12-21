@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 import { SButton } from "@stuntrocket/ui";
 import samples from "@/utils/qualityTrial";
 
@@ -46,11 +46,20 @@ const totals = computed(() => variants.map(variant => {
     seconds: group.reduce((sum, r) => sum + r.seconds, 0).toFixed(1),
   };
 }));
+const answers = ref<HTMLElement | null>(null);
+const resultsHeading = ref<HTMLElement | null>(null);
+function focusStep() {
+  void nextTick(() => {
+    const target = answers.value?.querySelector<HTMLButtonElement>("button:enabled") ?? resultsHeading.value;
+    target?.focus();
+  });
+}
 let started = 0;
 function start() {
   index.value = 0;
   results.value = [];
   tasks.value = round();
+  focusStep();
   started = performance.now();
 }
 function choose(answer: string | null) {
@@ -62,6 +71,7 @@ function choose(answer: string | null) {
 function advance() {
   if (!answered.value) return;
   index.value++;
+  focusStep();
   started = performance.now();
 }
 function clear() {
@@ -86,7 +96,7 @@ function clear() {
         <ul v-if="current.notes.length"><li v-for="line in current.notes" :key="line">{{ line }}</li></ul>
         <p v-else>No notes available for this question.</p>
       </div>
-      <div class="answers">
+      <div ref="answers" class="answers">
         <SButton v-for="option in current.options" :key="option" size="sm" variant="secondary" :disabled="answered" @click="choose(option)">{{ option }}</SButton>
         <SButton size="sm" variant="secondary" :disabled="answered" @click="choose(null)">I’m unsure</SButton>
       </div>
@@ -94,7 +104,7 @@ function clear() {
       <button class="clear" @click="clear">End and discard</button>
     </template>
     <template v-else>
-      <p role="status">Your results for this exercise</p>
+      <h3 ref="resultsHeading" tabindex="-1">Your results for this exercise</h3>
       <table>
         <thead><tr><th>Context</th><th>Correct</th><th>Unsure</th><th>Time</th></tr></thead>
         <tbody><tr v-for="row in totals" :key="row.label">

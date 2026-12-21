@@ -336,6 +336,7 @@ fn deployment_targets_outrank_generic_app_terms_and_source_authority() {
     );
     assert!(automatic(&db, "Which iOS app version is deployed now?").is_empty());
     assert!(automatic(&db, "Which Parcel iOS app version is deployed now?").is_empty());
+    assert!(automatic(&db, "Which version of the Parcel app is deployed on iOS?").is_empty());
     let ios = put(
         &db,
         "fact",
@@ -347,6 +348,7 @@ fn deployment_targets_outrank_generic_app_terms_and_source_authority() {
     for q in [
         "Which iOS app version is deployed now?",
         "Which Parcel iOS app version is deployed now?",
+        "Which version of the Parcel app is deployed on iOS?",
     ] {
         let got = automatic(&db, q);
         assert_eq!(got.len(), 1, "{q}");
@@ -467,4 +469,57 @@ fn coordinated_platforms_keep_evidence_for_each_requested_app() {
             assert!(got.iter().any(|item| item.memory_id == *expected));
         }
     }
+}
+
+#[test]
+fn deployment_tense_products_and_conditional_instructions() {
+    let db = db::open_in_memory().unwrap();
+    let old = put(
+        &db,
+        "fact",
+        "build 24 in 2025",
+        "runtime",
+        "2025-10-01T00:00:00Z",
+        "history",
+    );
+    assert!(
+        automatic(&db, "Which Parcel build ran in 2025?")
+            .iter()
+            .any(|m| m.memory_id == old)
+    );
+    put(
+        &db,
+        "fact",
+        "build with invoice fix in production",
+        "user",
+        "2026-12-10T12:00:00Z",
+        "build",
+    );
+    assert!(
+        automatic(
+            &db,
+            "Which Parcel build has the invoice fix in production now?"
+        )
+        .is_empty()
+    );
+    let rule = put(
+        &db,
+        "fact",
+        "Use the migration checklist. This checklist applies when the source schema is obsolete.",
+        "user",
+        NOW,
+        "migration",
+    );
+    assert!(
+        automatic(&db, "migration checklist")
+            .iter()
+            .any(|m| m.memory_id == rule)
+    );
+    let other = serde_json::from_value(json!({
+        "namespace": NS, "kind": "fact", "content":"Courier deployed iOS app version 8",
+        "metadata":{"evidence":"runtime", "observed_at":NOW}
+    }))
+    .unwrap();
+    repository::remember(&db, &other, &Default::default()).unwrap();
+    assert!(automatic(&db, "Which Parcel iOS app version is deployed now?").is_empty());
 }

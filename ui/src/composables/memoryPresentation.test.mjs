@@ -44,6 +44,11 @@ test('a future memory shows its effective date beside the warning in cards and t
   assert.equal(drawer.state.warning.value, card.state.warning.value);
   store.drawerMemory = memory({ knowledge_state: 'current', valid_from: '2020-06-03T10:15:00Z' });
   assert.equal(drawer.state.warning.value, '');
+  store.drawerMemory = memory({ knowledge_state: 'disputed', valid_from: new Date(Date.now() + 100).toISOString() });
+  assert.match(drawer.state.warning.value, /Effective from/);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.match(drawer.state.warning.value, /^Disputed/);
+  assert.doesNotMatch(drawer.state.warning.value, /Effective from/);
 });
 
 test('search excerpt reveals matching text beyond the opening sentence', t => {

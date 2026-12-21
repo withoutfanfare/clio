@@ -644,6 +644,7 @@ size plus 128 MiB. The helper checks the limit before copying and during
 growth. It refuses a database above 1 GiB or a failed memory lock. Check
 `ulimit -l` in a non-interactive SSH session before deploying. The helper
 keeps its lock in `/dev/shm` and removes old interrupted snapshots there.
+It waits up to five minutes if another snapshot is in progress.
 
 If Atlas uses swap, its SSH account also needs a running user systemd
 manager with the cgroup v2 memory controller delegated. The helper runs
@@ -676,8 +677,8 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   it, uploads just the ciphertext and checks the downloaded bytes against
   the original ciphertext digest. A transient readback failure keeps the
   ciphertext in a private `.clio-upload-*` directory for that route under
-  scratch. A retry verifies the same generation. If the recovered copy is
-  stale, the same job takes a fresh snapshot. A damaged pending file or
+  scratch. A retry verifies the same generation, then takes a fresh
+  snapshot even if the earlier copy is still recent. A damaged pending file or
   a completed readback with mismatched bytes quarantines the local
   ciphertext for inspection and triggers one fresh attempt. Each route
   keeps at most two quarantined files. Earlier remote copies remain untouched.
@@ -707,7 +708,9 @@ file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
   newest generations as in the drill before
   expiring older matching `clio-v1-<UTC>-<digest>.db.age` objects beyond
   `CLIO_BACKUP_KEEP`. Other names and subdirectories are ignored. Run only
-  on a dedicated prefix with a confirmed retention policy.
+  on a dedicated prefix with a confirmed retention policy. Mac rotation
+  checks the volume marker and removes old generations through the same
+  open directory handle.
 
 Example schedules for the two machines. Add only the lines for each role
 to its existing crontab. Retain local job output for diagnostics.

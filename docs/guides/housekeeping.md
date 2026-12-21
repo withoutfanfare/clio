@@ -279,15 +279,25 @@ in the report warning. Write the result to a different private file.
 The approval covers the selected pairs, provider, model and escalation
 choice. If these change, review a fresh local preview first.
 
-A partial paid review exits with an error and includes a `resume_review`
-value in the JSON. Keep that output. Repeat the approved command against
-the same snapshot with `--resume-review` and the exact value, plus
-`--resume-from` and the private partial JSON file. Write to a new file. For example, `2@<digest>` resumes at the second pair and
-`2:terra@<digest>` retries only its second opinion before continuing. The
-value names its approved batch, so it cannot be reused with another one. A changed selection fails the
-approval check. The resumed result includes previously completed labels. A provider may
-charge for a failed request. The preview wrapper saves partial results as
-`historical-<UTC>-partial.json` and leaves the latest completed preview intact.
+Clio writes a private `review-*.json` progress file beside the snapshot
+or in `--progress-dir`. The preview wrapper keeps it in the Housekeeping
+folder, outside temporary scratch. Clio saves each verdict before the next
+call, including a first opinion awaiting Terra. The file holds only pair
+fingerprints, labels and the next position. Unrelated findings can move
+without invalidating approval. Changes to either record ID, revision,
+excerpt, destination or model require a fresh preview. Approvals and
+partial reports from earlier versions require a new preview too.
+
+After an interruption, find the most recent progress file matching the
+approved digest. Repeat the approved command with `--resume-from` pointing
+to that file and `--resume-review` set to its exact `resume_review` value.
+Use a new output file. For example, `2@<digest>` resumes at the second
+pair, `2:terra@<digest>` retries its second opinion and `done@<digest>`
+rebuilds the report without another call. A request interrupted before
+its response is saved may still incur a charge. The full report is
+separate and can exceed the progress file's 64 KiB limit. The desktop
+wrapper keeps its 16 MiB report limit and leaves the last completed
+preview intact on failure.
 
 Supply one `--review-namespace project:slug` flag per approved project.
 This restricts hosted review. The local scan still covers all workspaces.

@@ -43,13 +43,28 @@ class WorkingMemoryReportTest(unittest.TestCase):
 
     def test_rejects_applied_or_inconsistent_previews(self):
         self.assertEqual(report.review_data(dict(self.data, projects=[]))["projects"], {})
-        for data in [dict(self.data, preview_only=False), dict(self.data, cap=2), dict(self.data, projects={}),
+        for data in [dict(self.data, excluded_non_project=-1),
+                     dict(self.data, preview_only=False), dict(self.data, cap=2), dict(self.data, projects={}),
                      dict(self.data, projects=[dict(self.project, long_term=0)])]:
             with self.assertRaises(ValueError):
                 report.page(data)
         self.project["items"][1]["id"] = "item-1"
         with self.assertRaises(ValueError):
             report.page(self.data)
+
+    def test_refuse_pipe_and_oversized_input(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "preview"
+            target = source.with_suffix(".html")
+            os.mkfifo(source)
+            with self.assertRaisesRegex(ValueError, "regular"):
+                report.publish(source, target)
+            source.unlink()
+            with source.open("wb") as stream:
+                stream.truncate(report.MAX_WORKING_SET + 1)
+            with self.assertRaisesRegex(ValueError, "regular"):
+                report.publish(source, target)
+            self.assertFalse(target.exists())
 
     def test_output_is_private_and_does_not_overwrite_files_or_follow_a_link(self):
         with tempfile.TemporaryDirectory() as folder:
