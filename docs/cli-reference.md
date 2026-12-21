@@ -386,8 +386,11 @@ and findings with consequences can carry more weight. Manual entries keep
 their supplied importance.
 
 A changing setting can carry `fact_key`, `value`, `observed_at` and
-`evidence`. A reading needs a stable dotted key, an exact value in the
-text and an RFC 3339 time. Use one key per device or environment. Distilled
+`evidence`. A reading needs a stable dotted key and an exact value in
+the text. A direct observation also needs an RFC 3339 time. A session
+report without a known time keeps its key and value in history, with
+`observed_at` set to null. It cannot supply the current value.
+Use one key per device or environment. Distilled
 readings can report observations or session statements. They cannot claim
 the authority of a verified runtime check. Retrying the same reading costs
 no extra knowledge slot. A later reading, including a return to an earlier

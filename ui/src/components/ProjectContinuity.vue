@@ -265,7 +265,8 @@ onUnmounted(() => {
             <span v-if="facts.current === item.id" class="current"> · Current</span>
             <p>{{ item.detail }}</p>
             <p class="note">{{ item.kind }}<template v-if="item.source"> · {{ item.source }}</template>
-              · <time :datetime="item.at">{{ memoryTimestamp(item.at) }}</time>
+              · <span v-if="item.undated">Time unknown</span>
+              <time v-else :datetime="item.at">{{ memoryTimestamp(item.at) }}</time>
               <button class="source" :disabled="locked" @click="openReading(item.id)">Open source</button>
             </p>
           </article>

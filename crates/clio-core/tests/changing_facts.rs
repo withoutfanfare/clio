@@ -509,3 +509,99 @@ fn numeric_device_names_and_spaces_in_the_project_name_are_preserved() {
     );
     assert!(auto(&db, "What is the entry limit for gate 3?").is_empty());
 }
+
+fn report_reading(
+    db: &Connection,
+    session: &str,
+    at: serde_json::Value,
+) -> clio_core::checkpoint::CheckpointResult {
+    let req = serde_json::from_value(json!({
+        "default_namespace":NS, "namespace_override":NS,"source":"test-session","session_id":session,"cursor":1
+    })).unwrap();
+    let mut item = json!({"content":"Ferry luggage allowance is 13 kg.","kind":"fact","fact_key": EAST,
+                          "value":"13 kg","evidence":"session","confidence":0.98});
+    if session != "omitted" {
+        item["observed_at"] = at;
+    }
+    let items = parse_distillation(&json!([item]).to_string()).unwrap();
+    store_checkpoint(db, &req, &items, &Default::default()).unwrap()
+}
+
+#[test]
+fn undated_session_readings_keep_their_scope_without_borrowing_the_write_time() {
+    let db = db::open_in_memory().unwrap();
+    let id = report_reading(&db, "omitted", json!(null)).stored_memory_ids[0].clone();
+    let m = repository::get(&db, &id).unwrap();
+    assert_eq!(m.metadata["fact_key"], EAST);
+    assert_eq!(m.metadata["value"], "13 kg");
+    assert_eq!(m.metadata["evidence"], "session");
+    assert!(m.metadata["observed_at"].is_null());
+    let facts = || {
+        continuity::report(&db, NS, None, None, Some(EAST))
+            .unwrap()
+            .facts
+            .unwrap()
+    };
+    assert_eq!(facts().status, "insufficient");
+    assert!(facts().observations[0].undated);
+    assert!(auto(&db, "What is the current ferry luggage allowance?").is_empty());
+    assert!(auto(&db, "What was the previous ferry luggage allowance?").contains(&id));
+    assert_eq!(
+        report_reading(&db, "null", json!(null)).stored_memory_ids,
+        vec![id]
+    );
+    let known = report_reading(&db, "dated", json!(date(3))).stored_memory_ids[0].clone();
+    assert_eq!(facts().current, Some(known));
+    assert_eq!(facts().observations.len(), 2);
+}
+
+#[test]
+fn a_new_reading_does_not_revive_an_earlier_copy_with_identical_wording() {
+    for supersede in [false, true] {
+        let db = db::open_in_memory().unwrap();
+        let original = date(8);
+        let first = report_reading(&db, "first", json!(original)).stored_memory_ids[0].clone();
+        if supersede {
+            let other = reading(&db, EAST, 32, &date(6), "correction");
+            repository::link(
+                &db,
+                &serde_json::from_value(json!({
+                    "from_memory_id": other, "to_memory_id": first, "relationship":"supersedes"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        } else {
+            repository::archive(&db, &first).unwrap();
+        }
+        let repeated = report_reading(&db, "repeat", json!(original));
+        assert_eq!(repeated.queued_review_ids.len(), 1);
+        clio_core::review::reject_review(&db, &repeated.queued_review_ids[0]).unwrap();
+        let fresh = report_reading(&db, "fresh", json!(date(1)));
+        assert_eq!(fresh.stored_memory_ids.len(), 1, "superseded = {supersede}");
+        assert!(fresh.queued_review_ids.is_empty());
+        let facts = continuity::report(&db, NS, None, None, Some(EAST))
+            .unwrap()
+            .facts
+            .unwrap();
+        assert_eq!(facts.current.as_ref(), fresh.stored_memory_ids.first());
+        assert_ne!(facts.current, Some(first));
+    }
+}
+
+#[test]
+fn a_busy_fact_cannot_crowd_other_visible_keys_out_of_the_picker() {
+    let db = db::open_in_memory().unwrap();
+    reading(&db, WEST, 14, &date(4), "west");
+    for i in 0..251 {
+        let input =
+            continuity::prepare_reading(NS, EAST, &format!("{i} kg"), "Board", None).unwrap();
+        repository::remember(&db, &input, &Default::default()).unwrap();
+    }
+    assert_eq!(
+        continuity::report(&db, NS, None, None, None)
+            .unwrap()
+            .fact_keys,
+        vec![EAST, WEST]
+    );
+}

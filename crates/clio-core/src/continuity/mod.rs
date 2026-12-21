@@ -59,6 +59,8 @@ pub struct FactEntry {
     pub entry: Entry,
     pub source: Option<String>,
     pub value: Option<String>,
+    #[serde(default)]
+    pub undated: bool,
 }
 
 fn project(namespace: &str) -> Result<String> {
@@ -240,6 +242,7 @@ fn fact_entry(m: &Memory) -> FactEntry {
         entry: observation(m),
         source: m.source.as_deref().map(|s| snippet(s, 60)),
         value: fact_value(m).map(str::to_string),
+        undated: prompt::observed_at(m).is_none(),
     }
 }
 
@@ -295,24 +298,41 @@ fn recent_keys(conn: &Connection, namespace: &str) -> Result<Vec<String>> {
          AND kind NOT IN ('task','receipt')
          AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now'))
          AND CASE WHEN json_valid(metadata_json) THEN json_type(metadata_json,'$.fact_key') END = 'text'
-         ORDER BY updated_at DESC,id LIMIT 250"
+         ORDER BY updated_at DESC,id"
     )?;
-    let ids = stmt
-        .query_map([namespace], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    let mut rows = repository::get_many_eligible(conn, &ids, true, false)?;
-    rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    // Page in one snapshot. A busy device can have hundreds of revisions
+    // before the first visible reading of another property.
+    let mut ids = stmt.query_map([namespace], |r| r.get::<_, String>(0))?;
     let mut seen = HashSet::new();
-    Ok(rows
-        .iter()
-        .filter(|m| safe(m) && m.source.as_deref() != Some(crate::consolidate::CONSOLIDATED_SOURCE))
-        .filter_map(fact_key)
-        .filter(|k| {
-            k.len() <= 240 && !k.chars().any(char::is_control) && !sensitive(k) && seen.insert(*k)
-        })
-        .take(25)
-        .map(String::from)
-        .collect())
+    let mut keys = Vec::new();
+    while keys.len() < 25 {
+        let page = ids
+            .by_ref()
+            .take(128)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if page.is_empty() {
+            break;
+        }
+        let mut rows = repository::get_many_eligible(conn, &page, true, false)?;
+        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        for m in rows {
+            if let Some(k) = fact_key(&m)
+                && k.len() <= 240
+                && !k.chars().any(char::is_control)
+                && !seen.contains(k)
+                && !sensitive(k)
+                && safe(&m)
+                && m.source.as_deref() != Some(crate::consolidate::CONSOLIDATED_SOURCE)
+            {
+                seen.insert(k.to_owned());
+                keys.push(k.to_owned());
+                if keys.len() == 25 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(keys)
 }
 
 /// Default to the previous session's start, so work performed during that

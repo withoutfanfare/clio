@@ -799,10 +799,12 @@ fn approve(
         }
 
         if !upsert && !separate && comparison.is_none() {
-            if let Some(existing_id) = crate::repository::find_content_duplicate(
+            if let Some(existing_id) = crate::capture::observation::duplicate(
                 conn,
                 &item.suggested_namespace,
                 &item.content,
+                crate::capture::Observation::read(&item.metadata, &item.content).as_ref(),
+                crate::capture::observation::State::Current,
             )? {
                 crate::capture::revive_expired_twin(conn, &existing_id, &item.metadata)?;
                 let memory = crate::repository::get(conn, &existing_id)?;

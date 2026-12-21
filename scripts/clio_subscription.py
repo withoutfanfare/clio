@@ -17,6 +17,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 import pwd
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -129,9 +130,22 @@ def write_private(path, value):
 def daily_limit(root):
     limits = []
     try:
-        limits.append((root / "daily-limit").read_text(encoding="ascii").strip())
+        fd = os.open(root / "daily-limit", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except FileNotFoundError:
         pass
+    except OSError as exc:
+        raise Pause("invalid daily limit") from exc
+    else:
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 64:
+                raise Pause("invalid daily limit")
+            raw = os.read(fd, 65)
+            if not raw.isascii() or len(raw) > 64:
+                raise Pause("invalid daily limit")
+            limits.append(raw.decode("ascii").strip())
+        finally:
+            os.close(fd)
     if "CLIO_CAPTURE_DAILY_LIMIT" in os.environ:
         limits.append(os.environ["CLIO_CAPTURE_DAILY_LIMIT"])
     for value in limits:
@@ -215,19 +229,24 @@ def checkpoint(root, provider, args):
             raise Pause("project scope required")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
             raise Rejected
+        stamped = False
         if pending.exists():
             saved = json.loads(pending.read_bytes())
             if saved["namespace"] != namespace:
                 raise Pause("project changed while a checkpoint was pending")
+            if saved.get("version", 1) not in (1, 2):
+                raise Pause("unknown pending checkpoint format")
+            stamped = saved.get("version") == 2
             items = saved["items"]
         else:
             items = extract(root, provider, prompt)
+        if not stamped:
             # A report time is supplied by the original queue job. Never use
             # a model guess or the time of a subsequent drain or retry.
             for item in items:
                 if item.get("evidence") == "session":
                     item["observed_at"] = os.environ.get("CLIO_SESSION_REPORTED_AT")
-            write_private(pending, {"namespace": namespace, "items": items})
+            write_private(pending, {"version": 2, "namespace": namespace, "items": items})
         if not any(arg == "--namespace" or arg.startswith("--namespace=") for arg in args[1:]):
             args += ["--namespace", namespace]
         code, out, err = run([*args, "--prepared"], json.dumps(items).encode(), timeout=45, env=clio_env)

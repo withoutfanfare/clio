@@ -31,7 +31,7 @@ export interface ContinuityReport {
     key: string;
     status: "supported" | "conflicting" | "insufficient";
     current: string | null;
-    observations: (ProjectItem & { value?: string | null; source?: string | null })[];
+    observations: (ProjectItem & { value?: string | null; source?: string | null; undated?: boolean })[];
   } | null;
 }
 

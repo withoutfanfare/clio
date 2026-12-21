@@ -3,9 +3,10 @@
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 
-mod observation;
+pub(crate) mod observation;
 mod selection;
 pub use observation::Observation;
+use observation::{State, duplicate};
 pub use selection::Basis;
 
 use crate::error::{ClioError, Result};
@@ -1512,16 +1513,19 @@ fn store_distillation(
             let memory = &memories[i];
             let namespace =
                 resolve_namespace(namespace_override, &memory.namespace, default_namespace);
-            let id =
-                match crate::repository::find_content_duplicate(conn, &namespace, &memory.content)?
-                {
-                    Some(id) => Some(id),
-                    None => crate::repository::find_archived_duplicate(
-                        conn,
-                        &namespace,
-                        &memory.content,
-                    )?,
-                };
+            let find = |state| {
+                duplicate(
+                    conn,
+                    &namespace,
+                    &memory.content,
+                    memory.observation.as_ref(),
+                    state,
+                )
+            };
+            let id = match find(State::Current)? {
+                Some(id) => Some(id),
+                None => find(State::Archived)?,
+            };
             if let Some(id) = id {
                 let legacy = format!("{reference}-{compact}");
                 if conn.query_row(
@@ -1668,17 +1672,22 @@ pub(crate) fn free_sighting(
     namespace: &str,
     memory: &DistilledMemory,
 ) -> Result<bool> {
-    if let Some(reading) = &memory.observation {
-        return Ok(observation::same_reading(conn, namespace, reading)?.is_some());
-    }
-    let content = &memory.content;
-    if crate::repository::find_content_duplicate(conn, namespace, content)?.is_some() {
+    let find = |state| {
+        duplicate(
+            conn,
+            namespace,
+            &memory.content,
+            memory.observation.as_ref(),
+            state,
+        )
+    };
+    if find(State::Current)?.is_some() {
         return Ok(memory.attention.is_none());
     }
-    if crate::repository::find_superseded_duplicate(conn, namespace, content)?.is_some() {
+    if find(State::Superseded)?.is_some() {
         return Ok(false);
     }
-    let Some(id) = crate::repository::find_archived_duplicate(conn, namespace, content)? else {
+    let Some(id) = find(State::Archived)? else {
         return Ok(false);
     };
     Ok(prior_revival(conn, &id)?.is_some())
@@ -1702,9 +1711,16 @@ pub(crate) fn free_sighting(
 pub(crate) fn propose_revival(
     conn: &rusqlite::Connection,
     input: &ReviewInput,
+    reading: Option<&Observation>,
 ) -> Result<Option<ArchivedTwin>> {
     let archived_twin = || {
-        crate::repository::find_archived_duplicate(conn, &input.suggested_namespace, &input.content)
+        duplicate(
+            conn,
+            &input.suggested_namespace,
+            &input.content,
+            reading,
+            State::Archived,
+        )
     };
     // Most captures have no archived twin and need no write lock here.
     if archived_twin()?.is_none() {
@@ -2032,11 +2048,14 @@ fn mark_comparison(metadata: &mut serde_json::Value, existing: &Memory, content:
 pub(crate) fn review_superseded(
     conn: &rusqlite::Connection,
     input: &ReviewInput,
+    reading: Option<&Observation>,
 ) -> Result<Option<ReviewItem>> {
-    let Some(id) = crate::repository::find_superseded_duplicate(
+    let Some(id) = duplicate(
         conn,
         &input.suggested_namespace,
         &input.content,
+        reading,
+        State::Superseded,
     )?
     else {
         return Ok(None);
@@ -2174,11 +2193,7 @@ fn match_or_queue(
         .get("attention")
         .is_some_and(|a| a["explicitness"] != "explicit");
     let reading = Observation::read(&input.metadata, content);
-    let twin = if let Some(reading) = &reading {
-        observation::same_reading(conn, namespace, reading)?
-    } else {
-        crate::repository::find_content_duplicate(conn, namespace, content)?
-    };
+    let twin = duplicate(conn, namespace, content, reading.as_ref(), State::Current)?;
     if let Some(id) = twin {
         if suggested {
             input.metadata["canonical_memory_id"] = id.into();
@@ -2186,10 +2201,10 @@ fn match_or_queue(
         }
         return sighting(&id);
     }
-    if let Some(item) = review_superseded(conn, input)? {
+    if let Some(item) = review_superseded(conn, input, reading.as_ref())? {
         return Ok(Some(CaptureResult::Queued(item)));
     }
-    if let Some(twin) = propose_revival(conn, input)? {
+    if let Some(twin) = propose_revival(conn, input, reading.as_ref())? {
         return Ok(Some(match twin {
             ArchivedTwin::Proposed(item) => CaptureResult::Queued(item),
             ArchivedTwin::Rejected(memory) => CaptureResult::Stored(memory),

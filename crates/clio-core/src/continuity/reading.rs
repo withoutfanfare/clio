@@ -34,7 +34,7 @@ pub fn prepare_reading(
     let title = key.replace(['-', '_'], " ").replace('.', " · ");
     let content = format!("{title} — {value}\nChecked in {source}");
     let at = observed_at.map(str::to_owned).unwrap_or_else(now_utc);
-    let reading = Observation::checked(key, value, "observation", &at, &content)
+    let reading = Observation::checked(key, value, "observation", Some(&at), &content)
         .filter(|_| !sensitive(&title) && !sensitive(source) && !sensitive(value))
         .ok_or_else(|| {
             ClioError::Validation(

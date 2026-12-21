@@ -1386,7 +1386,9 @@ items have `id`, `kind`, `title`, `detail` and `at`. Clio returns up to
 suggested `remaining` step. Suggestions never close work.
 
 The response lists up to 25 recent `fact_keys` from visible project sources.
-Readings include optional `source` and `value` fields.
+Readings include optional `source` and `value` fields. When `undated` is
+true, the session supplied no reliable time. The entry's `at` is the record
+update time. Such a report can appear in history but cannot become current.
 Supply a non-blank `fact_key` of up to 240 bytes. The `facts` object contains
 `key`, up to 25 dated `observations`, `status` and `current`.
 Only `supported` includes a current memory ID. For

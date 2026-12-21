@@ -38,7 +38,7 @@ def evaluate(binary):
             body = dict(kind=kind, title=ref, content=text, confidence=0.98, importance=4, **fields)
             reply = call("checkpoint", "-", "--namespace", "project:ferry", "--source", "fixture",
                          "--session-id", ref, "--cursor", "1", "--prepared", payload=json.dumps([body]))
-            return [call("show", mid) for mid in reply["stored_memory_ids"]]
+            return [call("show", mid) for mid in reply["stored_memory_ids"]], reply["queued_review_ids"]
 
         filler = "The operator checks the ledger and the weather at the end of the day. " * 8
         for i, (query, answer) in enumerate([
@@ -55,10 +55,10 @@ def evaluate(binary):
         now = datetime.now(timezone.utc)
         for i, kg in enumerate([18, 26]):
             ref = "old" if i == 0 else "new"
-            row = capture(ref, f"East Quay baggage allowance is {kg} kg per passenger.",
-                          fact_key=key, value=f"{kg} kg", evidence="observation",
-                          observed_at=(now - timedelta(hours=2-i)).isoformat())
-            results[f"{ref} fact"] = bool(row and row[0]["metadata"].get("fact_key") == key)
+            row, queued = capture(ref, f"East Quay baggage allowance is {kg} kg per passenger.",
+                                  fact_key=key, value=f"{kg} kg", evidence="observation",
+                                  observed_at=(now - timedelta(hours=2-i)).isoformat())
+            results[f"{ref} fact"] = not queued and len(row) == 1 and row[0]["metadata"].get("fact_key") == key
         facts = call("continuity", "--namespace", "project:ferry", "--fact-key", key)["facts"]
         results["history"] = len(facts["observations"]) == 2
         results["current"] = bool(row and facts["current"] == row[0]["id"])
@@ -67,8 +67,8 @@ def evaluate(binary):
             ("Result", "The new booking page was deployed and passed all tests.", "activity", False),
             ("Policy", "The user agreed to keep paper tickets because the quay has no network.", "accepted", True),
         ]:
-            items = capture(ref, body, kind="decision", basis=basis)
-            results[ref] = bool(items and items[0]["kind"] == "decision") == expected
+            items, queued = capture(ref, body, kind="decision", basis=basis)
+            results[ref] = not queued and [m["kind"] for m in items] == (["decision"] if expected else [])
 
         ns = "project:wharf"
         rule = remember(ns, "constraint", "Diff review rules",

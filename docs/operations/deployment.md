@@ -777,6 +777,8 @@ Set one limit for all capture hooks on a Mac in
 `~/Library/Application Support/clio/subscription/daily-limit`. The file
 contains a single whole number from 0 to 120. With neither a file nor an
 environment setting, the default is 12. Invalid values pause capture.
+Use a regular file of at most 64 bytes. A link or named pipe pauses
+capture before a provider is contacted.
 Remove any old `CLIO_CAPTURE_DAILY_LIMIT=12` assignments from hook commands
 when moving to a higher shared limit.
 
@@ -804,8 +806,11 @@ first. A completed checkpoint can be replayed without a new model call.
 
 The queue passes the original job time to the subscription adapter in
 `CLIO_SESSION_REPORTED_AT`. Only the adapter dates a `session` reading.
-A delayed retry keeps that time. An explicitly dated observation retains
-its own timestamp. The provider never receives the queue environment.
+On the first retry of an older pending extraction, the adapter replaces
+any guessed session time with the queue time and saves that correction.
+Later retries keep it. Without a queue time the session report remains
+undated. An explicitly dated observation retains its own timestamp.
+The provider never receives the queue environment.
 Update the adapter and the queue on each Mac, then check a disposable
 checkpoint and its replay. No daily limit change is required.
 

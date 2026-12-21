@@ -111,7 +111,32 @@ pub(super) fn keep(
     reading: bool,
 ) -> bool {
     let text = content.to_lowercase();
-    let proposed = basis == Some(Basis::Proposal) || proposal(&text);
+    // An accepted decision may explain who approved an earlier suggestion.
+    // The label alone cannot turn an unaccepted proposal into a commitment.
+    let accepted = basis == Some(Basis::Accepted)
+        && c.kind == "decision"
+        && content
+            .split(['.', ';', '!', '\n'])
+            .skip(1)
+            .any(|sentence| {
+                let mut words = sentence.split_whitespace();
+                let Some(name) = words.next() else {
+                    return false;
+                };
+                if !name.starts_with(char::is_uppercase)
+                    || matches!(
+                        name,
+                        "If" | "Unless" | "When" | "Once" | "Nobody" | "Never" | "Not"
+                    )
+                {
+                    return false;
+                }
+                matches!(
+                    words.find(|w| !w.starts_with(char::is_uppercase)),
+                    Some("approved" | "accepted" | "agreed" | "chose" | "confirmed")
+                )
+            });
+    let proposed = basis == Some(Basis::Proposal) || (proposal(&text) && !accepted);
     if let Some(a) = attention {
         if proposed || basis == Some(Basis::Activity) {
             // Contradictory evidence cannot authorise an automatic reminder.

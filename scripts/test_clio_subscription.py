@@ -1,6 +1,7 @@
 """Exercise the Mac hook adapter with fake CLIs, an empty home and no network."""
 import fcntl
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 import runpy
@@ -180,6 +181,34 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(stored[0]["observed_at"], self.env["CLIO_SESSION_REPORTED_AT"])
         self.assertEqual(stored[1], response[1])
         self.assertNotIn("CLIO_SESSION_REPORTED_AT", self.calls()[-2]["env"])
+
+    def test_legacy_pending_gets_original_session_time_once_and_keeps_explicit_readings(self):
+        original = "2026-01-02T03:04:05Z"
+        items = [{"evidence": e, "observed_at": "2026-01-03T10:00:00Z"} for e in ("session", "observation")]
+        self.assert_paused(self.invoke(response=json.dumps(items), commit_fail="private failure"))
+        pending, = self.state.glob("*.pending")
+        pending.write_text(json.dumps({"namespace": "project:test", "items": items}))
+        self.env["CLIO_SESSION_REPORTED_AT"] = original
+        self.assert_paused(self.invoke(commit_fail="private failure"))
+        stored = json.loads(self.calls()[-1]["data"])
+        self.assertEqual(stored[0]["observed_at"], original)
+        self.assertEqual(stored[1], items[1])
+        self.env["CLIO_SESSION_REPORTED_AT"] = "2026-02-22T12:00:00Z"
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(json.loads(self.calls()[-1]["data"]), stored)
+        self.assertEqual(len(self.calls("claude")), 2)
+
+    def test_non_regular_or_oversized_limit_pauses_before_contacting_a_provider(self):
+        self.state.mkdir(mode=0o700, parents=True)
+        config = self.state / "daily-limit"
+        os.mkfifo(config)
+        try:
+            self.assert_paused(self.invoke())
+        finally:
+            config.unlink()
+        config.write_text(" " * 2048 + "30")
+        self.assert_paused(self.invoke())
+        self.assertFalse(self.calls("claude"))
 
     def test_model_failure_uses_shared_budget_and_login_check_never_runs_a_model(self):
         self.env["CLIO_CAPTURE_DAILY_LIMIT"] = "1"
