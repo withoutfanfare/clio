@@ -32,6 +32,11 @@ const IMAGES: &[&str] = &[
     "screenshot",
     "scan",
 ];
+const FIELDS: &[&[&str]] = &[
+    &["name", "names", "surnames", "surname"],
+    &["email", "emails"],
+    &["phone", "telephone"],
+];
 const SHARING: &[&str] = &[
     "send", "sending", "sent", "share", "sharing", "shared", "post", "posting", "publish",
     "forward", "upload",
@@ -135,27 +140,40 @@ impl Disclosure {
                     .any(|(i, word)| !recipient_words.contains(&i) && group.contains(word))
             })
             .map(|group| group[0]);
-        // Keep an unfamiliar qualifier on both sides of the comparison.
-        // Only a bare manifest implies passengers.
+        // A group can qualify the document ("contractor directory") or
+        // the field ("contractor names in a directory"). Ignore bare fields.
+        let subject_before = |i| match &parts[..i] {
+            [.., owner, "s"] => Some(*owner),
+            []
+            | [
+                ..,
+                "|" | "a" | "an" | "the" | "our" | "my" | "your" | "this" | "that" | "any" | "each"
+                | "every" | "all" | "on" | "in" | "of" | "from" | "and" | "or",
+            ] => None,
+            [.., word] if REDACTION.contains(word) || SHARING.contains(word) => None,
+            [.., qualifier] => Some(*qualifier),
+        };
         let group = group
             .or_else(|| {
-                let i = parts.iter().position(|&word| word == "manifest")?;
+                let i = parts
+                    .iter()
+                    .position(|word| matches!(*word, "manifest" | "directory"))?;
                 match &parts[i + 1..] {
                     ["of", "the" | "our" | "a" | "an", subject, ..] | ["of", subject, ..] => {
                         return Some(*subject);
                     }
                     _ => {}
                 }
-                match &parts[..i] {
-                    [.., owner, "s"] => Some(*owner),
-                    []
-                    | [
-                        ..,
-                        "|" | "a" | "the" | "our" | "my" | "your" | "this" | "that" | "any"
-                        | "each" | "every" | "on" | "in" | "of" | "from",
-                    ] => Some("passenger"),
-                    [.., qualifier] => Some(*qualifier),
-                }
+                subject_before(i).or_else(|| {
+                    if parts[i] == "manifest" {
+                        return Some("passenger");
+                    }
+                    parts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, word)| FIELDS.iter().any(|aliases| aliases.contains(word)))
+                        .find_map(|(i, _)| subject_before(i))
+                })
             })
             .map(str::to_owned);
         // An empty set of recognised fields is not a wildcard. Only a
@@ -170,15 +188,11 @@ impl Disclosure {
                 && (!parts[..i].contains(&"which")
                     || any(tokens, &["fields", "details", "information"]))
         });
-        let fields: HashSet<_> = [
-            &["name", "names", "surnames", "surname"][..],
-            &["email", "emails"],
-            &["phone", "telephone"],
-        ]
-        .iter()
-        .enumerate()
-        .filter_map(|(i, aliases)| any(tokens, aliases).then_some(i))
-        .collect();
+        let fields: HashSet<_> = FIELDS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, aliases)| any(tokens, aliases).then_some(i))
+            .collect();
         (group.is_some()
             || !fields.is_empty()
             || (open_fields && tokens.contains("directory"))
@@ -273,6 +287,25 @@ fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
         if word.len() != 4 || !(1900..=current_year).contains(&year) {
             return false;
         }
+        if let [context @ .., "on", first, second] = &parts[..i] {
+            // A date on a feature ("rules introduced on ...") cannot date
+            // the build. Check both written orders against the calendar.
+            let (day, month) = if first.parse::<u8>().is_ok() {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let format = time::macros::format_description!(
+                "[day padding:none] [month repr:long case_sensitive:false] [year]"
+            );
+            if let Ok(date) = time::Date::parse(&format!("{day} {month} {year}"), format) {
+                return date < today
+                    && matches!(
+                        context.last(),
+                        None | Some(&("ran" | "deployed" | "installed" | "shipped"))
+                    );
+            }
+        }
         if year == current_year && parts[..i].last() != Some(&"before") {
             return false;
         }
@@ -287,9 +320,6 @@ fn dated_in_past(query: &str, parts: &[&str], today: time::Date) -> bool {
         let context = match before {
             [rest @ .., "in" | "during" | "by" | "before" | "throughout"]
             | [rest @ .., "as", "of"] => rest,
-            [rest @ .., "on", day] if day.parse::<u8>().is_ok_and(|n| (1..=31).contains(&n)) => {
-                rest
-            }
             _ => return false,
         };
         // In a present-tense question, "rules introduced in 2025" dates

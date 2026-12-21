@@ -616,16 +616,25 @@ fn a_subject_year_does_not_turn_a_current_deployment_into_history() {
         "Which Parcel build deployed on 2025-13-01?",
         "Which Parcel build deployed on 2025-11?",
         "Which Parcel build deployed on 2026-12-16?",
+        "Which Parcel build deployed on February 29, 2025?",
+        "Which Parcel build deployed on 31 November 2025?",
+        "Which Parcel build deployed on December 15, 2026?",
+        "Which Parcel build deployed on December 16, 2026?",
+        "Which Parcel build is deployed for rules introduced on November 15, 2025?",
+        "Which Parcel build deployed for rules introduced on November 15, 2025?",
     ] {
         assert!(automatic(&db, query).is_empty(), "{query}");
     }
     for query in [
         "Which Parcel build deployed in 2025?",
+        "Which Parcel build deployed on Atlas in 2025?",
         "Which Parcel build deployed before 2026?",
         "Which Parcel build deployed in late 2025?",
         "In 2025, which Parcel build shipped?",
         "Which Parcel build deployed in November 2025?",
         "Which Parcel build deployed on 15 November 2025?",
+        "Which Parcel build deployed on November 15, 2025?",
+        "On November 15, 2025, which Parcel build shipped?",
         "Which Parcel build deployed on 2025-11-15?",
         "On 2025-11-15, which Parcel build shipped?",
     ] {
@@ -643,8 +652,14 @@ fn a_subject_year_does_not_turn_a_current_deployment_into_history() {
         "2026-01-15T12:00:00Z",
         "tax",
     );
-    let items = automatic(&db, "Which Parcel build deployed on 2026-01-15?");
-    assert!(items.iter().any(|m| m.memory_id == january));
+    for query in [
+        "Which Parcel build deployed on 2026-01-15?",
+        "Which Parcel build deployed on January 15, 2026?",
+        "Which Parcel build deployed on 15 January 2026?",
+    ] {
+        let items = automatic(&db, query);
+        assert!(items.iter().any(|m| m.memory_id == january), "{query}");
+    }
 }
 
 #[test]

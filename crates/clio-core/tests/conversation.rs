@@ -218,6 +218,18 @@ fn personal_information_rules_must_match_the_group_field_and_recipient() {
         (passenger, staff_query),
         (staff, traveller),
         (
+            "Redact contractor names in a directory screenshot before sharing it with staff.",
+            "Should I redact names in a passenger directory screenshot before sharing it with staff?",
+        ),
+        (
+            "Redact names in a contractor directory screenshot before sharing it with staff.",
+            "What should I redact in a supplier directory screenshot before sharing it with staff?",
+        ),
+        (
+            "Mask names on a photo of the directory of contractors before sharing it with staff.",
+            "Should I mask names on a photo of the directory of suppliers before sharing it with staff?",
+        ),
+        (
             "Redact passenger names in a directory screenshot before sharing it with staff.",
             "Should I redact names in a contractor directory screenshot before sharing it with staff?",
         ),
@@ -372,6 +384,14 @@ fn a_note_mentioning_the_register_does_not_block_the_rule_retry() {
 #[test]
 fn disclosure_checks_all_fields_and_skips_prepositions_inside_purpose_clauses() {
     for (rule, question) in [
+        (
+            "Redact contractor names in a directory screenshot before sharing it with staff.",
+            "What should I redact in a contractor directory screenshot before sharing it with staff?",
+        ),
+        (
+            "Redact names in a directory screenshot before sharing it with staff.",
+            "Should I redact names in a passenger directory screenshot before sharing it with staff?",
+        ),
         (
             "Mask names on a contractor manifest photo before sharing it with staff.",
             "What should I redact on the contractor manifest screenshot before sharing it with staff?",

@@ -479,6 +479,32 @@ binaries from that commit.
 - If the optional app is installed, quit it fully before replacing the bundle.
 - A Mac rollback does not roll back Atlas data or settings.
 
+### Returning to the 12-attempt subscription adapter
+
+The Mac installer leaves `~/bin/clio-subscription` in place. Keep the current
+adapter if the target CLI supports its checkpoint format. The older adapter
+rejects counts above 12 **before** checking the UTC day, even after midnight.
+If the adapter itself must go back, repeat these steps on each affected Mac.
+
+1. Pause every capture hook and wait for any drain to finish. In
+   `~/Library/Application Support/clio/subscription/`, save a private copy
+   of `budget.json` (mode `0600`) if it exists. Keep the queued jobs.
+2. Set `CLIO_CAPTURE_DAILY_LIMIT` for every drain to the lowest of 12, the
+   Mac's configured limit and any existing lower override. The old adapter
+   ignores `daily-limit`. Preserve a disabled limit of zero.
+3. If the saved count exceeds 12, change only `attempts` to 12 in a private
+   temporary file in the same directory and rename it over `budget.json`
+   atomically. Keep `day` unchanged. Leave smaller counts alone. Stop on
+   malformed state. Never delete the counter or reset it to zero.
+4. Install the older adapter and run `--check-subscription` with the hook's
+   provider and override before resuming drains. A full allowance today
+   stays exhausted until midnight UTC.
+
+When upgrading again, pause drains first. If the saved and active budgets
+both belong to today (UTC), retain the higher attempt count using the same
+private atomic replacement. Never overwrite a newer day. Restore the usual
+overrides, check the effective allowance and resume drains.
+
 ## Acceptance checklist
 
 Complete this after an Atlas or client release:

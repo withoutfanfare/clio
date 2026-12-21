@@ -631,7 +631,8 @@ fn claim_terms(text: &str, words: &str, markers: &[String]) -> HashSet<String> {
         return terms(text);
     }
     let mut result = HashSet::new();
-    for sentence in text.split(['.', ';', '!', '\n']) {
+    // A line wrap can separate "If approved," from its instruction.
+    for sentence in text.split(['.', ';', '!']) {
         let words = signal_words(sentence);
         if uncertain(&words) {
             continue;

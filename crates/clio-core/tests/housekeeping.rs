@@ -304,10 +304,17 @@ fn time_clauses_preserve_completed_checks_and_replacements_but_not_instructions(
         "follow_up"
     ));
     assert!(evidence(
+        "If needed, contact finance.\nCopper invoice reconciliation was verified.",
+        "follow_up"
+    ));
+    assert!(evidence(
         "Check whether receipts arrived. Copper invoice reconciliation was verified when finance closed the ledger.",
         "follow_up"
     ));
     for text in [
+        "If finance approves,\nmark copper invoice reconciliation verified.",
+        "Check whether\ncopper invoice reconciliation was verified.",
+        "Once finance approves,\r\nmark copper invoice reconciliation as verified.",
         "Check whether copper invoice reconciliation was verified when finance closed the ledger.",
         "Confirm whether copper invoice reconciliation was verified.",
         "Find out whether copper invoice reconciliation was verified once finance signed off.",
@@ -325,6 +332,10 @@ fn time_clauses_preserve_completed_checks_and_replacements_but_not_instructions(
     }
     assert!(!evidence(
         "If the copper package signing script is retired, use the replacement.",
+        "workflow"
+    ));
+    assert!(!evidence(
+        "If the replacement works,\nmark copper package signing script retired.",
         "workflow"
     ));
     assert!(!evidence(
