@@ -519,8 +519,8 @@ roadmap item CLIO-OPS-003.
 The canonical entries, with binary paths adjusted to the install locations:
 
 ```cron
-17 * * * * $HOME/.cargo/bin/clio auto-link >> $HOME/.local/share/clio/auto-link.log 2>&1
-47 * * * * $HOME/bin/clio-healthcheck >> $HOME/.local/share/clio/healthcheck.log 2>&1
+17 * * * * HOME=/home/ubuntu /home/ubuntu/.local/bin/clio auto-link >> /home/ubuntu/.local/share/clio/auto-link.log 2>&1
+47 * * * * HOME=/home/ubuntu /home/ubuntu/.local/bin/clio-healthcheck >> /home/ubuntu/.local/share/clio/healthcheck.log 2>&1
 ```
 
 The `2>&1` on the auto-link entry is load-bearing: the CLI writes its summary and
