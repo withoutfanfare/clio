@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.clio.housekeeping</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>-c</string>
+    <string><![CDATA[
+import os, stat
+os.umask(0o077)
+directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+root = os.open(os.environ["HOME"], directory)
+for child in ("Library", "Application Support", "Clio", "Housekeeping"):
+    parent = root
+    root = os.open(child, directory, dir_fd=parent)
+    os.close(parent)
+info = os.fstat(root)
+if info.st_uid != os.getuid() or info.st_mode & 0o077:
+    raise SystemExit("Use a private report directory")
+os.fchdir(root)
+fd = os.open("last-run.log", os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600, dir_fd=root)
+info = os.fstat(fd)
+if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+    raise SystemExit("Use a private log")
+os.fchmod(fd, 0o600)
+os.ftruncate(fd, 0)
+os.dup2(fd, 1)
+os.dup2(fd, 2)
+os.execl("/bin/bash", "bash", "-ec", '. "$HOME/.config/clio/recovery.env"; export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; exec python3 -B bin/housekeeping-preview.py --scheduled')
+]]></string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>6</integer>
+    <key>Minute</key><integer>35</integer>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>

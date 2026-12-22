@@ -29,6 +29,11 @@ const router = createRouter({
       component: () => import("@/views/InboxView.vue"),
     },
     {
+      path: "/memory-health",
+      name: "memory-health",
+      component: () => import("@/views/MemoryHealthView.vue"),
+    },
+    {
       path: "/stats",
       name: "stats",
       component: () => import("@/views/StatsView.vue"),

@@ -7,7 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- [Project handovers](docs/cli-reference.md#project-continuity) show changes,
+  evidence, open commitments and the history of a fact. Review progress
+  in Memory health, through the CLI or with the full MCP profile.
+- Preview and approve a shared lesson with `clio lesson`. Weekly recall
+  counts reported omissions separately from ratings.
+- [Optional Mac capture](docs/operations/deployment.md#subscription-capture-on-a-mac)
+  uses a subscription for queued project checkpoints with a daily limit.
+- Numbered suggestions let agents report what helped. Memory health separates
+  agent ratings from manual reviews and counts each corrected delivery once.
+- Unchanged routine suggestions pause for a day across sessions. Direct
+  matches and critical constraints remain available.
+- Partial hosted reviews can resume at the interrupted pair with earlier verdicts intact. Recovery locks
+  the Atlas snapshot in memory and rejects ambiguous backup generations.
+
+- [Weekly recall](docs/guides/housekeeping.md#weekly-recall) shows nine weeks
+  of suggestions, ratings, repeats and estimated token use by workspace.
+  Choose **Not helpful** for an accurate suggestion that missed the point.
+- Clio’s Memory health view shows acknowledged suggestions, repeated
+  deliveries and explicit feedback. Rate or mute suggestions, or try a
+  local comparison with nine fictional questions.
+- The macOS app installer accepts `CLIO_UI_TARBALL` for an authorised,
+  lockfile-verified copy of the private UI package.
+- An [offline benchmark](scripts/bench/resume-eval.md#offline-quality-comparison)
+  compares two CLI builds on the same 250 retrieval cases.
+- Local previews flag repeated reminders and project facts due for verification.
+- [Memory health](docs/guides/housekeeping.md) previews duplicates, retired
+  projects, outdated workflows, conflicting claims and stale follow-ups.
+  The desktop shows the evidence. Scheduled scans use no paid models and
+  leave memories unchanged.
+
 ### Changed
+
+- The SSH bridge can reconnect on a fresh MCP request after a disconnect.
+  It reports interrupted calls without replaying them.
+- Current-state briefs check for later observations of the same project fact.
+- Automatic recall can recognise paraphrased questions about hiding personal
+  details before sharing a photograph of a register.
+- Deferred resume prioritises evidence relevant to the task and limits
+  automatic context per request and session. Explicit search remains available.
+- Session capture skips unchanged routine work. New temporary diagnoses expire
+  after 14 days and short-lived completion evidence after three days.
+- The desktop can reconnect to Atlas on a later read after losing its bridge.
+  It never retries an uncertain write automatically.
+
+**Memory quality and recovery (2026-12-18)**
+- The inbox groups proposals by the existing memory. Confirm matching
+  wording or approve a replacement while preserving the earlier evidence.
+- Session capture asks for durable changes and explicit commitments.
+  Routine work records stay in project logs.
+- Recall hides superseded versions and flags disputed or stale evidence.
+  Resume briefs prioritise identifiers and useful feedback, and reduce
+  repeated background after three acknowledged sessions in a week.
+- Optional jobs check capture queues and support encrypted off-host backups,
+  retention and recovery drills. They require separate configuration.
 
 **Memory quality and delivery (2026-11-15)**
 - Prompt briefs prioritise task-matched knowledge; session starts include one

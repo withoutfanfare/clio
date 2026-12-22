@@ -117,7 +117,6 @@ onMounted(() => {
   store.loadRecent();
   store.loadStats();
   store.loadNamespaceDetails();
-  store.refreshPins();
   store.startPolling(3000);
   document.addEventListener("visibilitychange", onVisibilityChange);
 });
@@ -158,7 +157,9 @@ watch(
     <p class="collection-scope">{{ store.collection === "archive" ? "Archived memories" : "Active memories" }} · {{ store.selectedNamespace || "All namespaces" }}</p>
     <div class="river-header">
       <div class="river-info">
-        <span class="river-count">
+        <span v-if="store.loading" class="river-count">Loading memories…</span>
+        <span v-else-if="store.error && !store.total" class="river-count">Memory count unavailable</span>
+        <span v-else class="river-count">
           {{ store.loadedCount }} of {{ store.total }} {{ store.total === 1 ? "memory" : "memories" }} loaded
         </span>
         <div class="ns-switcher">
@@ -341,7 +342,7 @@ watch(
       </div>
     </Transition>
 
-    <div v-if="store.loading" class="river-loading">
+    <div v-if="store.loading && !store.pinnedItems.length" class="river-loading">
       <SSpinner size="md" />
     </div>
 
@@ -415,7 +416,7 @@ watch(
       </template>
     </div>
 
-    <div v-if="store.error" class="river-error" role="alert">{{ store.error }} <button @click="store.loadRecent(true)">Retry</button></div>
+    <div v-if="store.error" class="river-error" role="alert">{{ store.error }} <button @click="store.loadRecent()">Retry</button></div>
     <div v-if="store.canLoadMore" class="load-more">
       <SButton variant="ghost" :disabled="store.loadingMore || store.loading" @click="store.loadMore()">{{ store.loadingMore ? "Loading…" : "Load more" }}</SButton>
       <span>{{ store.loadedCount }} of {{ store.total }} loaded</span>

@@ -164,7 +164,7 @@ pub fn resolve_attention(conn: &Connection, id: &str) -> Result<AttentionItem> {
 /// Parse an RFC3339 timestamp and normalise it to whole-second UTC `Z` form,
 /// so later lexicographic comparisons against stored timestamps are sound
 /// regardless of the offset or precision the caller supplied.
-fn normalise_timestamp(value: &str, field: &str) -> Result<String> {
+pub(crate) fn normalise_timestamp(value: &str, field: &str) -> Result<String> {
     use time::format_description::well_known::Rfc3339;
     let parsed = time::OffsetDateTime::parse(value, &Rfc3339).map_err(|_| {
         ClioError::Validation(format!(
@@ -211,6 +211,11 @@ pub fn create_attention(conn: &Connection, input: &AttentionInput) -> Result<Att
         // The memory must exist and provides the namespace. Untracked read:
         // opening attention is not a recall.
         let memory = crate::repository::get_raw(conn, &input.memory_id)?;
+        if crate::knowledge::current_replacement(conn, &memory.id)?.is_some() {
+            return Err(ClioError::Conflict(
+                "Use the current replacement before opening a follow-up".into(),
+            ));
+        }
         // Always the `project:` form, so a follow-up is filed where resume
         // looks for it whatever spelling the memory carries.
         let namespace = crate::context::canonical_namespace(&memory.namespace);

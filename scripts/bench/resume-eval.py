@@ -298,10 +298,27 @@ def prepare_query(arm, prompt):
     return query[: arm["query_chars"]] if arm.get("query_chars") else query
 
 
+
+def rating_context(brief):
+    """Keep original positions when a hook drops already-seen items."""
+    receipt = brief.get("feedback_ref")
+    if not isinstance(receipt, str) or not re.fullmatch("[0-9a-f]{24}", receipt) or not brief.get("pending_delivery"):
+        return {}, ""
+    ids = [item.get("memory_id") for section in brief.get("sections", []) for item in section.get("items", [])]
+    if not 1 <= len(ids) <= 5 or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+        return {}, ""
+    labels = {item: f"[{n}] " for n, item in enumerate(ids, 1)}
+    return labels, (
+        f'Before answering, call memory_rate_suggestions with receipt="{receipt}" '
+        'and useful/unhelpful/incomplete positions. Skip unsure.\n'
+    )
+
+
 def render(brief, seen, start=False):
     """The injected markdown, the items in it, and how many of its characters
     are the task-matched section. `seen` drops what session start already showed."""
     blocks, items, matched_chars = [], [], 0
+    labels, instruction = rating_context(brief)
     for section in brief.get("sections", []):
         heading = section.get("heading", "Context")
         kept = [i for i in section.get("items", []) if start or (i.get("memory_id") and i["memory_id"] not in seen)]
@@ -312,7 +329,7 @@ def render(brief, seen, start=False):
             title = item.get("title") or "(untitled)"
             suffix = "" if start else f" ({item['memory_id']})"
             dated = f" · {item['created_at'][:10]}" if item.get("created_at") else ""
-            lines.append(f"- [{item.get('kind', 'note')}{dated}] **{title}**{suffix}")
+            lines.append(f"- {labels.get(item.get('memory_id'), '')}[{item.get('kind', 'note')}{dated}] **{title}**{suffix}")
             if item.get("reason"):
                 lines.append(f"  why: {item['reason']}")
             if item.get("content"):
@@ -326,7 +343,7 @@ def render(brief, seen, start=False):
     if not items:
         return "", [], 0
     header = "## Resume\n\n" if start else "# Clio — relevant to this task\n"
-    return (header + "\n\n".join(blocks)).strip(), items, matched_chars
+    return (header + instruction + "\n\n".join(blocks)).strip(), items, matched_chars
 
 
 def clio_json(command, work, timeout):
@@ -361,10 +378,23 @@ def topic_hash(prompt):
     return hashlib.sha256(" ".join(keywords).encode()).hexdigest()[:16]
 
 
-def substantive(prompt, min_chars):
-    """prompt_recall.py is_substantive(), with the arm's minimum length."""
+# Collect from the shorter historical arm. Replay applies each arm's own
+# minimum to the same first prompt and subsequent turns.
+COLLECTION_MIN_CHARS = 12
+
+
+def substantive(prompt, min_chars, short_identifiers=True):
+    """prompt_recall.py is_substantive(), with the arm's minimum length. Hooks
+    before 18 Dec 2026 had no exception for a short prompt naming an identifier."""
     text = prompt.strip()
-    return len(text) >= min_chars and not text.startswith(("/", "!", "<"))
+    if text.startswith(("/", "!", "<")):
+        return False
+    if len(text) >= min_chars:
+        return True
+    return short_identifiers and bool(re.search(
+        r"\b(?:[a-z][a-z0-9]{1,14}(?:-[a-z][a-z0-9]*)*-\d+|[a-z][a-z0-9]*(?:(?:_|::)[a-z][a-z0-9]*)+)\b",
+        text, re.IGNORECASE | re.ASCII,
+    ))
 
 
 def run_hook(arm, prompt, work):
@@ -378,7 +408,8 @@ def run_hook(arm, prompt, work):
 
     # Arms without `min_chars` keep the old first-prompt behaviour: every prompt in the set is asked.
     query = prepare_query(arm, prompt["prompt"])
-    asked = substantive(prompt["prompt"], arm["min_chars"]) if "min_chars" in arm else True
+    asked = (substantive(prompt["prompt"], arm["min_chars"], arm.get("short_identifiers", False))
+             if "min_chars" in arm else True)
     # An unasked prompt has no latency: None keeps it out of the percentiles.
     brief, error, elapsed = (clio_json(base + ["--query", query] + arm.get("extra_args", []), work, 8)
                              if asked else ({}, None, None))
@@ -403,7 +434,7 @@ def replay_followups(arm, prompt, work, base, seen, topics):
     for turn, later in enumerate(prompt.get("followups", []), 1):
         # Interrupt markers and pasted secrets are skipped here as well as at
         # collection, so turn numbers in follow-ups gathered earlier still match their labels.
-        if not substantive(later, arm.get("min_chars", 12)) or later.startswith(NOT_PROMPTS) \
+        if not substantive(later, arm.get("min_chars", COLLECTION_MIN_CHARS), arm.get("short_identifiers", False)) or later.startswith(NOT_PROMPTS) \
                 or SECRETISH.search(later) or topic_hash(later) in topics:
             continue
         brief, _, _ = clio_json(base + ["--query", prepare_query(arm, later)] + arm.get("extra_args", []), work, 8)
@@ -1156,8 +1187,7 @@ def cmd_prompts(args):
                         continue
                     content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
                 text = (content or "").strip()
-                # prompt_recall.py is_substantive(): the hook waits for the first prompt that passes.
-                if len(text) < 12 or text.startswith(("/", "!", "<")):
+                if not substantive(text, COLLECTION_MIN_CHARS):
                     continue
                 cwd = entry.get("cwd") or ""
                 if not os.path.isdir(cwd) or os.path.realpath(cwd).startswith(temp_roots):
@@ -1229,6 +1259,9 @@ def cmd_selftest(_args):
 
     # Whole-session replay: the hook's gates, and later turns labelled under their own key.
     assert topic_hash("verify the release deployment pipeline please") == topic_hash("Please verify the deployment pipeline for the release")
+    assert substantive("CLIO-42", 40) and substantive("fusion::search", 40) and not substantive("/open ABC-42", 40)
+    assert not substantive("CLIO-42", 12, short_identifiers=False)  # what an older hook skipped
+    assert substantive("Yes, remove it", COLLECTION_MIN_CHARS)
     assert not substantive("Yes, remove it", 40) and substantive("Yes, remove it", 12) and not substantive("/help me out", 0)
     later = ["/model opus", "<local-command-stdout>x</local-command-stdout>", "token: abcdef123456", "Fix the bug"]
     assert collectable_followups(later) == ["Fix the bug"], collectable_followups(later)

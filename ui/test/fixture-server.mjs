@@ -3,8 +3,13 @@ import { createServer } from 'vite';
 const server = await createServer({
   root: new URL('../', import.meta.url).pathname,
   server: { host: '127.0.0.1', port: 1428, strictPort: true, cors: false, fs: { strict: true } },
-  plugins: [{ name: 'clio-disposable-fixture', transformIndexHtml(html) {
-    return html.replace('<script type="module" src="/src/main.ts"></script>', '<script type="module" src="/test/fixture-backend.js"></script>');
+  // Install the mock before Vite adds cache-busting timestamps on reload.
+  plugins: [{ name: 'clio-disposable-fixture', transformIndexHtml: {
+    order: 'pre',
+    handler(html) {
+      if (!html.includes('src="/src/main.ts"')) throw Error('Missing Clio fixture entry point');
+      return html.replace('src="/src/main.ts"', 'src="/test/fixture-backend.js"');
+    },
   } }],
 });
 await server.listen();

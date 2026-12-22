@@ -1,7 +1,9 @@
 pub mod attention;
 pub mod work;
+pub mod checks;
 pub mod clipboard;
 pub mod deduplication;
+pub mod housekeeping;
 pub mod inbox;
 pub mod memory;
 pub mod namespaces;

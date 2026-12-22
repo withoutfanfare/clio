@@ -94,7 +94,9 @@ run_check() { # run_check -> captures stdout+stderr in $OUT, exit status in $STA
     CLIO_ALERT_ENV_FILE="$WORK/absent.env" \
     CLIO_SLACK_WEBHOOK="http://127.0.0.1:$PORT/hook" \
     CLIO_SPOOL="$WORK/no-spool" \
-    bash "$CHECK" 2>&1)"
+    CLIO_RECOVERY_STATE_DIR="$WORK/recovery" \
+    CLIO_BACKUP_REMOTE="" \
+    bash "$CHECK" "$@" 2>&1)"
   STATUS=$?
 }
 
@@ -146,6 +148,54 @@ if grep -q "private diagnostic detail" "$WORK/requests"; then false; else true; 
 ok "auto-link log content is not sent to Slack" $?
 grep -Fq "$WORK/auto-link.log" "$WORK/requests"
 ok "the alert points the operator to the local log" $?
+
+# A lock failure prevents sampling, so alert without writing state.
+mkdir -p "$WORK/recovery/check-spool-state.lock"
+run_check --check-spool
+[[ "$STATUS" -ne 0 && ! -e "$WORK/recovery/check-spool-state" ]] &&
+  grep -q "could not lock its alert state" "$WORK/requests"
+ok "failed alert lock reports the fault without changing state" $?
+rmdir "$WORK/recovery/check-spool-state.lock"
+
+# Recovery checks have independent fault states and never send payloads.
+run_check --check-backup
+[[ "$STATUS" -ne 0 && -s "$WORK/recovery/check-backup-state" ]]
+ok "failed off-host check alerts" $?
+run_check --check-backup
+grep -q "already alerted" <<<"$OUT"; ok "backup alert is deduplicated" $?
+first="clio-v1-20260101T120000Z-$(printf '%064d' 1).db.age"
+second="clio-v1-20260102T120000Z-$(printf '%064d' 2).db.age"
+run_check --drill "$first"
+run_check --drill "$second"
+[[ -s "$WORK/recovery/selected-drill-$first-state" && -s "$WORK/recovery/selected-drill-$second-state" && "$OUT" != *"already alerted"* ]]
+ok "selected generation failures alert independently" $?
+mkdir -p "$WORK/no-spool"/{dead,pending,processing}
+printf '{"digest": "private spool detail", "created_at": "2020-01-01T00:00:00Z"}\n' > "$WORK/no-spool/pending/job.json"
+run_check --check-spool
+[[ "$STATUS" -ne 0 && -s "$WORK/recovery/check-spool-state" ]]
+ok "stalled job alerts independently" $?
+mv "$WORK/no-spool/pending/job.json" "$WORK/no-spool/dead/job.json"
+run_check --check-spool
+if grep -q "already alerted" <<<"$OUT"; then false; else grep -q "dead-lettered" "$WORK/requests"; fi
+ok "a stalled job that dies alerts again" $?
+touch "$WORK/no-spool/dead/more.json"
+run_check --check-spool
+[[ "$STATUS" -ne 0 && "$OUT" != *"already alerted"* && "$OUT" == *"dead-lettered): 2"* ]]
+ok "a second dead letter alerts again" $?
+rm "$WORK/no-spool/dead/more.json"
+printf '{"digest": "private spool detail", "created_at": "2020-01-01T00:00:00Z"}\n' > "$WORK/no-spool/pending/other.json"
+run_check --check-spool
+[[ "$STATUS" -ne 0 && "$OUT" != *"already alerted"* && "$OUT" == *"dead-lettered"* && "$OUT" == *"Stalled capture"* ]]
+ok "a new stall alerts even with a retained dead letter" $?
+run_check --check-spool
+grep -q "already alerted" <<<"$OUT"; ok "the same combination of spool faults is deduplicated" $?
+rm "$WORK/no-spool/pending/other.json"
+if grep -q "private spool detail" "$WORK/requests"; then false; else true; fi
+ok "capture payload is never posted" $?
+rm "$WORK/no-spool/dead/job.json"
+run_check --check-spool
+[[ "$STATUS" -eq 0 && ! -s "$WORK/recovery/check-spool-state" && -s "$WORK/recovery/check-backup-state" && -s "$WORK/state" ]]
+ok "spool recovery leaves unrelated alerts open" $?
 
 echo
 echo "RESULT: $pass passed, $fail failed"

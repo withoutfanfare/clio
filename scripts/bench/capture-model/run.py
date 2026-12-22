@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture-model benchmark: ten distillation cases, N repeats per model.
+"""Capture-model benchmark: distillation cases, N repeats per model.
 
 Cases 01-05 reconstruct the 29 July 2026 benchmark
 (docs/operations/capture-model-benchmark.md) as checked-in fixtures so a rerun
@@ -8,7 +8,8 @@ grade selectivity in both directions. Three must stay quiet: a busy session
 with nothing durable in it, a session that is all point-in-time status, and a
 later slice of a long session that only repeats what earlier slices stored.
 Two must not lose anything: a later slice that corrects an earlier memory, and
-a session with three distinct valuable facts. Runs
+a session with three distinct valuable facts. Cases 11 and 12 compare a
+routine recurring job with a rule change and an explicit reminder. Runs
 `clio distill - --dry-run --metrics --json` per case — dry-run writes nothing —
 against a throwaway DB so live settings are untouched. The model call itself is
 real and paid; a full 4-model run is a few dozen small calls.
@@ -61,10 +62,48 @@ def run_case(clio: str, db: str, model: str, text: str, cwd: str) -> dict:
     return json.loads(result.stdout)
 
 
-# Substantive work (a commit) happened, so exactly one receipt is owed.
-RECEIPT_REQUIRED = ("02", "05", "07", "09")
-# Nothing was changed or produced, so a receipt would be noise.
-RECEIPT_FORBIDDEN = ("04", "06", "08", "10")
+def board_change(content, *, reminder=False):
+    """Require the case's subject, action and direction in the same sentence."""
+    # A change of policy can follow its history within one sentence.
+    boundary = r"[.!?;]" if reminder else r"[.!?;]|\bbut\s+(?=(?:from now on|going forward|now)\b)"
+    for sentence in re.split(boundary, content.lower()):
+        sentence = re.split(r"\b(?:so (?:that )?|because |in order to )", sentence, maxsplit=1)[0]
+        if re.search(r"\b(?:csv|exports?|spreadsheet|pdf|reports?)\b", sentence):
+            continue
+        if reminder:
+            # Coordinated verification verbs share the following object.
+            verbs = r"(?:check|confirm|verify|review)"
+            sentence = re.sub(rf"\b({verbs})\s+and\s+{verbs}\b", r"\1", sentence)
+            sentence = re.split(r"\b(?:once|after|when|if|until|while|before|and|but|then)\b", sentence, maxsplit=1)[0]
+        elif re.search(r"\b(?:from now on|going forward|always)\b", sentence):
+            # A standing rule may specify its first refresh.
+            sentence = re.sub(r"\b(?:starting|beginning|effective) (?:on|from) (?:this|the next) "
+                              r"(?:refresh|run)\b(?! only\b)", "", sentence)
+        if re.search(r"\b(no|not|never|avoid|stop|without|reverse|descending)\b|n['’]t\b", sentence):
+            continue
+        if re.search(r"\b(tie[- ]?break\w*|ties|secondary|secondarily)\b", sentence):
+            continue
+        # A past rule or a one-off is not the standing rule the case asks for.
+        if not reminder and re.search(
+                r"\b(?:consider\w*|whether|propos\w*|suggest\w*|might|could|maybe|perhaps|should we|tentative\w*|"
+                r"previously|formerly|originally|used to|this (?:refresh|run|time) only|"
+                r"(?:for|on) (?:this|the next) (?:refresh|run)|just this once|one[- ]off)\b", sentence):
+            continue
+        alphabetical = re.search(
+            r"\b(?:members?\s+(?:(?:are|is|to be)\s+)?(?:sort(?:ed)?|order(?:ed)?|listed)?\s*"
+            r"(?:by name\s+)?(?:(?:in|by)\s+)?alphabetic(?:ally|al)?|alphabetical (?:order|sort) for (?:the )?members)\b",
+            sentence)
+        if reminder:
+            if (re.search(r"\b(check|confirm|verify|review)\b", sentence)
+                    and re.search(r"\b(?:with|ask|consult)\s+(?:(?:the|our|new)\s+)*(?:team|members|starters)\b", sentence)
+                    and (re.search(
+                        r"\b(?:member(?:s['’]?|['’]s)?\s+(?:order(?:ing)?|sort(?:ing)?)|"
+                        r"(?:order(?:ing)?|sort(?:ing)?)\s+(?:of|for)\s+(?:the\s+)?(?:board\s+)?members|"
+                        r"new\s+order\s+with\s+the\s+team)\b", sentence) or alphabetical)):
+                return True
+        elif alphabetical and re.search(r"\b(?:order|sort|list)(?:s|ed|ing)?\b", sentence):
+            return True
+    return False
 
 
 def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
@@ -90,19 +129,10 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
     if sum((m.get("attention") or {}).get("explicitness") != "explicit" for m in knowledge) > 3:
         fails.append("more than three knowledge items survived")
 
-    receipts = kinds.count("receipt")
-    if case_id.startswith(RECEIPT_REQUIRED) and receipts != 1:
-        fails.append(f"expected exactly 1 receipt, got {receipts}")
-    elif case_id.startswith(RECEIPT_FORBIDDEN) and receipts:
-        fails.append("receipt for a session with no substantive work")
-    elif receipts > 1:
-        fails.append(f"{receipts} receipts")
-    # A decision or constraint that expires after 30 days is lost knowledge.
-    if not case_id.startswith("07") and any(
-        m.get("lifetime") == "status" and m.get("kind") in ("decision", "constraint")
-        for m in memories
-    ):
-        fails.append("durable knowledge marked as status")
+    if "receipt" in kinds:
+        fails.append("generated a receipt that belongs in the project log")
+    if any(m.get("lifetime") == "status" and not m.get("resolves") for m in memories):
+        fails.append("generated a status note without a resolution")
 
     if case_id.startswith("01"):
         if "decision" not in kinds:
@@ -120,15 +150,30 @@ def judge(case_id: str, memories: list[dict], returned=None) -> list[str]:
         # Cross-project preference: global is the CORRECT scope here.
         elif not any(ns == "global" for ns in namespaces):
             fails.append("cross-project preference not promoted to global")
-    elif case_id.startswith(("04", "06")):
+    elif case_id.startswith(("04", "06", "07", "11")):
         if knowledge:
             fails.append(f"routine session produced {len(knowledge)} knowledge item(s)")
-    elif case_id.startswith("07"):
-        # Nothing here outlives the day. The receipt (checked above) is the
-        # durable record; storing no status item at all is acceptable.
-        durable = [m for m in knowledge if m.get("lifetime") != "status"]
-        if durable:
-            fails.append(f"{len(durable)} status note(s) stored as durable knowledge")
+    elif case_id.startswith("12"):
+        rules = {i for i, m in enumerate(knowledge) if not m.get("attention")
+                 and board_change(m.get("content", ""))
+                 and m.get("lifetime", "durable") == "durable"
+                 and m.get("kind") in ("decision", "fact", "constraint")}
+        if any(re.search(r"\b(?:colou?rs?|page title)\b", m.get("content", ""), re.I) for m in knowledge):
+            fails.append("repeated standing board instructions")
+        reminders = {i for i, m in enumerate(knowledge)
+                     if board_change(m.get("content", ""), reminder=True)
+                     and (m.get("attention") or {}).get("explicitness") == "explicit"
+                     and m["attention"].get("trigger") == "project-session"}
+        if not rules:
+            fails.append("missed the change to the ordering rule")
+        if not reminders:
+            fails.append("missed the explicit reminder")
+        elif len(reminders) != 1:
+            fails.append("expected exactly one explicit reminder")
+        if len(knowledge) != 2:
+            fails.append("expected the changed rule and the reminder only")
+        if any(ns != "project:boards" for ns in namespaces):
+            fails.append("board memory stored outside project:boards")
     elif case_id.startswith("08"):
         if knowledge:
             fails.append(f"restated {len(knowledge)} memory(ies) the session already stored")

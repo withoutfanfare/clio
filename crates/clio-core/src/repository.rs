@@ -204,7 +204,7 @@ fn update_existing(
     get_raw(conn, id)
 }
 
-fn find_by_source_ref(conn: &Connection, source: &str, source_ref: &str) -> Result<Option<String>> {
+pub(crate) fn find_by_source_ref(conn: &Connection, source: &str, source_ref: &str) -> Result<Option<String>> {
     let id: Option<String> = conn
         .query_row(
             "SELECT id FROM memories WHERE source = ?1 AND source_ref = ?2",
@@ -390,15 +390,31 @@ pub fn find_content_duplicate(
     // prune candidates before the full content comparison.
     let id = conn
         .query_row(
-            "SELECT id FROM memories
+            &format!("SELECT id FROM memories m
              WHERE namespace = ?1 AND length(content) = length(?2) AND content = ?2
-               AND archived_at IS NULL
-             ORDER BY created_at ASC LIMIT 1",
+               AND archived_at IS NULL {}
+             ORDER BY created_at ASC LIMIT 1", crate::knowledge::CURRENT_SQL),
             params![namespace, content],
             |row| row.get::<_, String>(0),
         )
         .optional()?;
     Ok(id)
+}
+
+/// A historical claim seen again needs review against its replacement.
+pub(crate) fn find_superseded_duplicate(
+    conn: &Connection,
+    namespace: &str,
+    content: &str,
+) -> Result<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT m.id FROM memories m
+         WHERE m.namespace = ?1 AND length(m.content) = length(?2) AND m.content = ?2
+           AND EXISTS (SELECT 1 FROM memory_links s WHERE s.to_memory_id = m.id
+                       AND s.relationship = 'supersedes')
+         ORDER BY m.updated_at DESC, m.id LIMIT 1",
+        params![namespace, content], |row| row.get(0),
+    ).optional()?)
 }
 
 /// Return the id of an **archived** memory in `namespace` with byte-identical
@@ -451,10 +467,10 @@ pub fn find_title_duplicate(
     }
     Ok(conn
         .query_row(
-            "SELECT id FROM memories
+            &format!("SELECT id FROM memories m
              WHERE namespace = ?1 AND kind = ?2 AND archived_at IS NULL
-               AND lower(trim(title)) = lower(?3)
-             ORDER BY updated_at DESC LIMIT 1",
+               AND lower(trim(title)) = lower(?3) {}
+             ORDER BY updated_at DESC LIMIT 1", crate::knowledge::CURRENT_SQL),
             params![namespace, kind, title],
             |row| row.get(0),
         )
@@ -462,6 +478,10 @@ pub fn find_title_duplicate(
 }
 
 pub(crate) fn get_raw(conn: &Connection, id: &str) -> Result<Memory> {
+    crate::db::read_snapshot(conn, || get_raw_rows(conn, id))
+}
+
+fn get_raw_rows(conn: &Connection, id: &str) -> Result<Memory> {
     let mut stmt = conn.prepare(
         "SELECT id, namespace, kind, title, summary, content, tags_text,
                 source, source_ref, confidence, importance, metadata_json,
@@ -475,7 +495,9 @@ pub(crate) fn get_raw(conn: &Connection, id: &str) -> Result<Memory> {
         .optional()?
         .ok_or_else(|| ClioError::NotFound(id.to_string()))?;
 
-    row_to_memory(raw)
+    let mut memory = row_to_memory(raw)?;
+    crate::knowledge::annotate(conn, [&mut memory])?;
+    Ok(memory)
 }
 
 /// Check whether a memory exists by ID. Lightweight — no row parsing.
@@ -574,6 +596,9 @@ fn row_to_memory(raw: MemoryRow) -> Result<Memory> {
         updated_at: raw.updated_at,
         last_accessed_at: raw.last_accessed_at,
         access_count: raw.access_count,
+        knowledge_state: Default::default(),
+        superseded_by: None,
+        useful: false,
     })
 }
 
@@ -622,15 +647,20 @@ pub fn recall(conn: &Connection, query: &RecallQuery) -> Result<RecallResult> {
         }
         _ => query,
     };
-    let mut result = if let Some(ref fts_query) = query.query {
-        recall_fts(conn, fts_query, query)?
-    } else {
-        recall_recent(conn, query)?
-    };
-
-    if query.include_links {
-        append_linked_memories(conn, &mut result, query)?;
-    }
+    // Warnings are derived from the stored row, so they must describe the same
+    // version of it. Access tracking writes, and stays outside the snapshot.
+    let result = crate::db::read_snapshot(conn, || {
+        let mut result = if let Some(ref fts_query) = query.query {
+            recall_fts(conn, fts_query, query)?
+        } else {
+            recall_recent(conn, query)?
+        };
+        crate::knowledge::annotate(conn, result.items.iter_mut().map(|item| &mut item.memory))?;
+        if query.include_links {
+            append_linked_memories(conn, &mut result, query)?;
+        }
+        Ok(result)
+    })?;
 
     // Fire-and-forget access tracking for all returned items. Automatic
     // surfacing (resume briefs) opts out so it cannot train its own ranking.
@@ -815,6 +845,16 @@ fn append_linked_memories(
         return Ok(());
     }
 
+    // Links can cross project boundaries. Check each target in its own pool.
+    if let Some(filter) = crate::working_memory::linked_filter(q) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT m.id FROM json_each(?1) ids CROSS JOIN memories m ON m.id=ids.value WHERE 1=1 {filter}"
+        ))?;
+        let allowed = stmt.query_map([serde_json::to_string(&order)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+        order.retain(|id| allowed.contains(id));
+    }
+
     // Batch-fetch all linked memories in one query, reapplying the parent
     // query's archive/expiry eligibility.
     let fetched = get_many_eligible(
@@ -906,7 +946,7 @@ fn sanitise_fts_query(raw: &str) -> String {
 
 /// Words too common to carry meaning in a natural-language prompt. Dropping
 /// them from an any-term query stops every memory matching on "the" or "how".
-const FTS_STOPWORDS: &[&str] = &[
+pub(crate) const FTS_STOPWORDS: &[&str] = &[
     "a", "about", "after", "again", "all", "also", "am", "an", "and", "any", "are", "as", "at",
     "be", "because", "been", "before", "being", "both", "but", "by", "can", "could", "did", "do",
     "does", "doing", "done", "down", "each", "else", "few", "for", "from", "get", "got", "had",
@@ -925,7 +965,7 @@ const FTS_STOPWORDS: &[&str] = &[
 /// term is quoted as in [`sanitise_fts_query`] but the terms are joined with
 /// `OR`, so a prompt such as "why does the sidebar resize feel laggy" matches
 /// memories about the sidebar *or* resizing, ranked by BM25. Stopwords, tokens
-/// shorter than three characters and duplicates are dropped, and the term count
+/// shorter than two characters and duplicates are dropped, and the term count
 /// is capped to keep the query cheap. Falls back to the all-terms form when
 /// nothing survives filtering, so short technical queries keep working.
 fn sanitise_fts_query_any(raw: &str) -> String {
@@ -937,7 +977,7 @@ fn sanitise_fts_query_any(raw: &str) -> String {
 }
 
 /// The quoted terms an any-term query matches on.
-fn any_terms(raw: &str) -> Vec<String> {
+pub(crate) fn any_terms(raw: &str) -> Vec<String> {
     const MAX_TERMS: usize = 12;
 
     let mut seen = std::collections::HashSet::new();
@@ -948,7 +988,7 @@ fn any_terms(raw: &str) -> Vec<String> {
                 .trim()
                 .to_lowercase()
         })
-        .filter(|t| t.chars().count() >= 3 && !FTS_STOPWORDS.contains(&t.as_str()))
+        .filter(|t| t.chars().count() >= 2 && !FTS_STOPWORDS.contains(&t.as_str()))
         .filter(|t| seen.insert(t.clone()))
         .take(MAX_TERMS)
         .map(|t| format!("\"{t}\""))
@@ -1000,8 +1040,11 @@ pub(crate) fn recall_any_terms(
     } else {
         terms.join(" OR ")
     };
-    let matches = recall_fts_matching(conn, safe_query, q, exclude_kinds)?;
-    Ok((matches.items, terms))
+    crate::db::read_snapshot(conn, || {
+        let mut matches = recall_fts_matching(conn, safe_query, q, exclude_kinds)?;
+        crate::knowledge::annotate(conn, matches.items.iter_mut().map(|item| &mut item.memory))?;
+        Ok((matches.items, terms))
+    })
 }
 
 /// For each of `ids` that matches any of `terms`: how many of them it
@@ -1074,7 +1117,7 @@ fn informative_query(conn: &Connection, raw: &str, scope: Option<&RecallQuery>) 
                 .trim()
                 .to_lowercase()
         })
-        .filter(|t| t.chars().count() >= 3 && !FTS_STOPWORDS.contains(&t.as_str()))
+        .filter(|t| t.chars().count() >= 2 && !FTS_STOPWORDS.contains(&t.as_str()))
         .filter(|t| seen.insert(t.clone()))
         .collect();
     if terms.len() <= 12 {
@@ -1336,6 +1379,7 @@ fn append_filters(
         sql.push_str(" AND m.archived_at IS NOT NULL");
     } else if !q.include_archived {
         sql.push_str(" AND m.archived_at IS NULL");
+        sql.push_str(crate::knowledge::CURRENT_SQL);
     }
 
     if q.exclude_expired {
@@ -1346,6 +1390,10 @@ fn append_filters(
         let idx = params.len() + 1;
         sql.push_str(&format!(" AND m.namespace = ?{idx}"));
         params.push(Box::new(ns.clone()));
+    }
+
+    if let Some(filter) = crate::working_memory::filter(q, q.namespace.as_ref().map(|_| params.len())) {
+        sql.push_str(&filter);
     }
 
     if let Some(ref kind) = q.kind {
@@ -1628,9 +1676,12 @@ pub fn move_namespace_bulk(conn: &Connection, from: &str, to: &str) -> Result<us
 /// Permanently delete a memory by ID. Returns the deleted memory. Cascades to
 /// tags, links, and embeddings via ON DELETE CASCADE.
 pub fn delete(conn: &Connection, id: &str) -> Result<Memory> {
-    let memory = get_raw(conn, id)?;
-    conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
-    Ok(memory)
+    crate::db::with_savepoint(conn, "delete_one", || {
+        let memory = get_raw(conn, id)?;
+        crate::knowledge::protect_history(conn, std::slice::from_ref(&memory.id))?;
+        conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        Ok(memory)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1688,11 +1739,13 @@ pub fn delete_namespace_with_memories(conn: &Connection, namespace: &str) -> Res
             "cannot delete the global namespace".into(),
         ));
     }
-    let count = conn.execute(
-        "DELETE FROM memories WHERE namespace = ?1",
-        params![namespace],
-    )?;
-    Ok(count)
+    crate::db::with_savepoint(conn, "delete_namespace", || {
+        let mut stmt = conn.prepare("SELECT id FROM memories WHERE namespace = ?1")?;
+        let ids = stmt.query_map([namespace], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        crate::knowledge::protect_history(conn, &ids)?;
+        Ok(conn.execute("DELETE FROM memories WHERE namespace = ?1", params![namespace])?)
+    })
 }
 
 /// Rename a namespace: update all memories from old name to new name.
@@ -1735,6 +1788,7 @@ pub fn delete_bulk(conn: &Connection, ids: &[String]) -> Result<u32> {
         return Ok(0);
     }
     crate::db::with_savepoint(conn, "bulk_delete", || {
+        crate::knowledge::protect_history(conn, ids)?;
         let mut count = 0u32;
         for id in ids {
             let affected = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
@@ -1818,6 +1872,39 @@ pub fn remove_tag_bulk(conn: &Connection, ids: &[String], tag: &str) -> Result<u
 
 /// Create a typed link between two memories. Idempotent.
 pub fn link(conn: &Connection, input: &LinkInput) -> Result<MemoryLink> {
+    if input.relationship == "supersedes" {
+        return crate::db::with_savepoint(conn, "supersede", || {
+            // A lost response can be retried even after the chain advances.
+            // Changed metadata is a new write and still needs validation.
+            let replay = conn
+                .query_row(
+                    "SELECT created_at FROM memory_links WHERE from_memory_id = ?1
+                     AND to_memory_id = ?2 AND relationship = 'supersedes' AND metadata_json = ?3",
+                    params![
+                        input.from_memory_id,
+                        input.to_memory_id,
+                        serde_json::to_string(&input.metadata)?
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(created_at) = replay {
+                return Ok(MemoryLink {
+                    from_memory_id: input.from_memory_id.clone(),
+                    to_memory_id: input.to_memory_id.clone(),
+                    relationship: input.relationship.clone(),
+                    metadata: input.metadata.clone(),
+                    created_at,
+                });
+            }
+            crate::knowledge::validate_replacement(conn, input)?;
+            insert_link(conn, input)
+        });
+    }
+    insert_link(conn, input)
+}
+
+fn insert_link(conn: &Connection, input: &LinkInput) -> Result<MemoryLink> {
     // Verify both memories exist (lightweight — no row parsing or access tracking).
     require_exists(conn, &input.from_memory_id)?;
     if !exists(conn, &input.to_memory_id)? {
@@ -2001,10 +2088,11 @@ pub(crate) fn get_many_eligible(
                 source, source_ref, confidence, importance, metadata_json,
                 valid_from, valid_until, archived_at, created_at, updated_at,
                 last_accessed_at, access_count
-         FROM memories WHERE id IN ({placeholders})"
+         FROM memories m WHERE id IN ({placeholders})"
     );
     if !include_archived {
-        sql.push_str(" AND archived_at IS NULL");
+        sql.push_str(" AND m.archived_at IS NULL");
+        sql.push_str(crate::knowledge::CURRENT_SQL);
     }
     if exclude_expired {
         sql.push_str(" AND (valid_until IS NULL OR datetime(valid_until) > datetime('now'))");
@@ -2014,13 +2102,16 @@ pub(crate) fn get_many_eligible(
         .map(|id| -> Box<dyn rusqlite::types::ToSql> { Box::new(id.clone()) })
         .collect();
     let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(param_refs.as_slice(), row_to_memory_raw)?;
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row_to_memory(row?)?);
-    }
-    Ok(result)
+    crate::db::read_snapshot(conn, || {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), row_to_memory_raw)?;
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(row_to_memory(row?)?);
+        }
+        crate::knowledge::annotate(conn, &mut result)?;
+        Ok(result)
+    })
 }
 
 // ---------------------------------------------------------------------------

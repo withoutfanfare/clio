@@ -26,6 +26,9 @@ usage() {
 Usage:
   scripts/macos-install.sh check <full-sha>
   scripts/macos-install.sh install <full-sha> [--with-daemon] [--with-app]
+
+For --with-app without the private registry, set CLIO_UI_TARBALL to the
+authorised @stuntrocket/ui archive pinned in ui/package-lock.json.
 EOF
 }
 
@@ -271,6 +274,36 @@ check_command() {
   printf 'macOS checkout is ready for native %s installation of %s.\n' "$(uname -m)" "$sha"
 }
 
+cache_ui_tarball() {
+  python3 - "$CLIO_REPO_DIR/ui" "$CLIO_UI_TARBALL" <<'PY'
+import base64
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ui, archive = map(Path, sys.argv[1:])
+if not archive.is_file():
+    sys.exit("CLIO_UI_TARBALL must point to a local file.")
+locked = json.loads((ui / "package-lock.json").read_text())["packages"]["node_modules/@stuntrocket/ui"]
+# Cache the same bytes we checked, even if the original path changes.
+with tempfile.TemporaryDirectory() as directory:
+    staged = Path(directory) / "ui.tgz"
+    checksum = hashlib.sha512()
+    with archive.open("rb") as source, staged.open("xb") as target:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            checksum.update(chunk)
+            target.write(chunk)
+    digest = base64.b64encode(checksum.digest()).decode("ascii")
+    if locked["integrity"] != "sha512-" + digest:
+        sys.exit("CLIO_UI_TARBALL does not match @stuntrocket/ui in ui/package-lock.json.")
+    subprocess.run(["npm", "--prefix", ui, "cache", "add", "--offline", "--ignore-scripts", staged],
+                   check=True)
+PY
+}
+
 install_command() {
   local sha="$1" with_daemon="$2" with_app="$3" backup_dir sign_identity
   preflight "$sha"
@@ -278,6 +311,9 @@ install_command() {
     require_tool codesign; require_tool ditto; require_tool npm; require_tool pgrep
     cargo tauri --version >/dev/null 2>&1 || fail "cargo-tauri is required for --with-app."
     app_is_running && fail "Clio is running; quit it before installing the desktop app."
+    if [[ -n "${CLIO_UI_TARBALL:-}" ]]; then
+      cache_ui_tarball
+    fi
   fi
   (cd "$CLIO_REPO_DIR" && cargo build --locked --release --no-default-features -p clio-cli --bin clio)
   [[ "$with_daemon" != true ]] || (cd "$CLIO_REPO_DIR" && cargo build --locked --release -p clio-daemon --bin clio-daemon)

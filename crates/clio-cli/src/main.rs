@@ -54,7 +54,83 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum HousekeepingCommand {
+    /// Show the proposed working and long-term records. Strictly read-only.
+    WorkingSet,
+    /// Build or inspect a cited digest of related long-term records.
+    Digest {
+        #[arg(long, required_unless_present = "all_projects", conflicts_with = "all_projects")]
+        namespace: Option<String>,
+        /// Local scheduled sweep. Never sends text to a provider.
+        #[arg(long, requires = "if_due", conflicts_with_all = ["model", "show"])]
+        all_projects: bool,
+        /// Read the current digest without running a model or writing a cache.
+        #[arg(long, conflicts_with_all = ["if_due", "model"])]
+        show: bool,
+        /// Skip unchanged sources and summaries generated in the last week.
+        #[arg(long)]
+        if_due: bool,
+        /// Send this project's selected excerpts to the configured hosted provider.
+        #[arg(long, value_parser = ["gpt-4.1-mini"])]
+        model: Option<String>,
+    },
+    /// Propose changes only. No database writes, migrations or access tracking.
+    Preview {
+        #[arg(long, default_value = "historical", value_parser = ["weekly", "monthly", "quarterly", "historical"])]
+        cadence: String,
+        /// JSON repository inventory from both Macs and GitHub.
+        #[arg(long)]
+        inventory: Option<PathBuf>,
+        /// Preview up to this many pairs for GPT-4.1 mini. Use --json to inspect the excerpts.
+        #[arg(long, requires = "review_namespace", value_parser = clap::value_parser!(u16).range(1..=100))]
+        review_limit: Option<u16>,
+        /// Send the exact pairs approved by the digest from a prior JSON preview.
+        #[arg(long, requires = "review_limit")]
+        approve_review: Option<String>,
+        /// Continue a partially completed review using its resume_review value.
+        #[arg(long, requires_all = ["approve_review", "resume_from"])]
+        resume_review: Option<String>,
+        /// Directory for a new private progress file. Defaults to the snapshot directory.
+        #[arg(long, requires = "approve_review")]
+        progress_dir: Option<PathBuf>,
+        /// Compact progress JSON containing the completed verdicts for this continuation.
+        #[arg(long, requires = "resume_review")]
+        resume_from: Option<PathBuf>,
+        /// Limit paid review to these project namespaces. Repeat for each project.
+        #[arg(long, requires = "review_limit")]
+        review_namespace: Vec<String>,
+        /// Send uncertain pairs to Terra for a second opinion.
+        #[arg(long, requires = "review_limit")]
+        terra: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
+    /// Project handover with current evidence and proposed commitment reviews.
+    Continuity {
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Start of the handover (RFC3339). Defaults to the previous session.
+        #[arg(long)]
+        since: Option<String>,
+        /// Exclude this session when choosing the default start.
+        #[arg(long)]
+        session: Option<String>,
+        /// Include the dated history and standing of a changing fact.
+        #[arg(long)]
+        fact_key: Option<String>,
+        /// Add Git and project log evidence on this computer.
+        #[arg(long)]
+        here: bool,
+    },
+    /// Apply a reviewed decision supplied as JSON on stdin.
+    ReviewCommitment,
+    /// Preview independent reusable guidance from stdin, or approve its exact digest.
+    Lesson {
+        #[arg(long)]
+        approve: Option<String>,
+    },
     /// Report and inspect work observations (never acceptance authority).
     Work {
         #[command(subcommand)]
@@ -84,7 +160,7 @@ enum Command {
     /// Soft-archive a memory.
     Archive(ArchiveArgs),
 
-    /// Mark whether a memory helped: useful, wrong or stale.
+    /// Mark whether a memory helped: useful, wrong, stale or missed (requires a session).
     Feedback(FeedbackArgs),
 
     /// Restore an archived memory.
@@ -104,6 +180,12 @@ enum Command {
 
     /// Find and optionally purge stale namespaces (dry-run by default).
     Cleanup(CleanupArgs),
+
+    /// Inspect an explicit database snapshot without changing it.
+    Housekeeping {
+        #[command(subcommand)]
+        command: HousekeepingCommand,
+    },
 
     /// Build, apply, export or roll back a private evidence-backed repair.
     Repair(RepairArgs),
@@ -294,6 +376,9 @@ struct RememberArgs {
 
 #[derive(Parser)]
 struct RecallArgs {
+    /// Browse working, long-term, protected or all records (overrides the default).
+    #[arg(long, value_parser = ["working", "long-term", "long_term", "protected", "all"])]
+    tier: Option<String>,
     /// Full-text search query.
     #[arg(long)]
     query: Option<String>,
@@ -411,7 +496,7 @@ struct FeedbackArgs {
     /// Memory ID.
     id: String,
 
-    /// useful, wrong or stale.
+    /// useful, wrong, stale or missed (requires a session).
     verdict: String,
 
     /// Session the verdict belongs to; one verdict per memory and session.
@@ -671,6 +756,14 @@ struct DistillArgs {
 struct CheckpointArgs {
     /// The redacted session-delta digest to distil. Pass `-` to read from stdin.
     text: String,
+
+    /// Read a redacted digest on stdin and return a prompt or completed checkpoint without inference.
+    #[arg(long, conflicts_with = "prepared")]
+    prepare: bool,
+
+    /// Commit an agent's JSON extraction from stdin without API calls.
+    #[arg(long)]
+    prepared: bool,
 
     /// Capturing agent recorded on the checkpoint and each memory,
     /// e.g. claude-session.
@@ -969,6 +1062,28 @@ struct InboxArgs {
 
 #[derive(Subcommand)]
 enum InboxSubcommand {
+    /// Compare pending proposals with their current memories, oldest group first.
+    Groups {
+        /// Number of groups.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        /// Show at most this many proposals per group, up to 100.
+        #[arg(long, default_value_t = review::DEFAULT_PROPOSAL_LIMIT, value_parser = clap::value_parser!(u32).range(1..))]
+        proposal_limit: u32,
+        /// Show only the proposals after this next_cursor, in its group.
+        #[arg(long)]
+        proposal_cursor: Option<String>,
+    },
+
+    /// Accept a sighting or replacement, or keep a capture separately.
+    Resolve {
+        id: String,
+        #[arg(value_parser = ["same", "supersede", "separate"])]
+        decision: String,
+        /// Revision from inbox groups. For separate without a comparison, use proposal_revision.
+        revision: String,
+    },
+
     /// List pending review items.
     List {
         /// Maximum number of items to show.
@@ -992,6 +1107,10 @@ enum InboxSubcommand {
     Edit {
         /// The review item ID.
         id: String,
+
+        /// Proposal revision from list or groups. Fail if it has changed.
+        #[arg(long)]
+        expected_revision: Option<String>,
 
         /// Override suggested title.
         #[arg(long)]
@@ -1335,6 +1454,20 @@ fn run_with_routing(cli: Cli, raw_args: &[OsString]) -> Result<(), Box<dyn std::
             "work acceptance and recommendations require --local and an explicit --db-path".into(),
         );
     }
+    if let Command::Continuity { here: true, .. } = &cli.command {
+        // Resolve working-tree evidence on the client, even when the inner
+        // report runs over SSH. No local file contents cross the bridge.
+        let output = process::Command::new(std::env::current_exe()?)
+            .args(raw_args.iter().filter(|v| *v != "--here"))
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).to_string().into());
+        }
+        let mut report: clio_core::continuity::Report = serde_json::from_slice(&output.stdout)?;
+        clio_core::continuity::local_evidence(&std::env::current_dir()?, &mut report)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     if !cli.local && cli.db_path.is_none() && command_uses_shared_storage(&cli.command) {
         let local_db = resolve_db_path(None)?;
         let local_settings = settings::load(&local_db)?;
@@ -1380,6 +1513,7 @@ fn command_uses_shared_storage(command: &Command) -> bool {
         }) => true,
         Command::Init(_)
         | Command::Context
+        | Command::Housekeeping { .. }
         | Command::Settings(_)
         | Command::Serve
         | Command::RemoteMcp(_)
@@ -1392,6 +1526,53 @@ fn command_uses_shared_storage(command: &Command) -> bool {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Command::Continuity {
+            namespace,
+            since,
+            session,
+            fact_key,
+            ..
+        } => {
+            let path = resolve_db_path(cli.db_path.as_deref())?;
+            let scope = resolve_command_namespace(
+                namespace.as_deref(),
+                settings::load(&path)?.context.auto_detect,
+            );
+            let conn = db::open(&path)?;
+            let report = clio_core::continuity::report(
+                &conn,
+                &scope,
+                since.as_deref(),
+                session.as_deref(),
+                fact_key.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Command::ReviewCommitment => {
+            let conn = open_db(cli.db_path.as_deref())?;
+            let mut input = Vec::new();
+            io::stdin().take(8193).read_to_end(&mut input)?;
+            if input.len() > 8192 {
+                return Err("Review decision too long.".into());
+            }
+            let decision = serde_json::from_slice(&input)?;
+            println!("{}", clio_core::continuity::decide(&conn, &decision)?);
+            Ok(())
+        }
+        Command::Lesson { approve } => {
+            let conn = open_db(cli.db_path.as_deref())?;
+            let mut text = String::new();
+            io::stdin().take(4097).read_to_string(&mut text)?;
+            if text.len() > 4096 {
+                return Err("Lesson too long.".into());
+            }
+            println!(
+                "{}",
+                clio_core::continuity::publish_lesson(&conn, &text, approve.as_deref())?
+            );
+            Ok(())
+        }
         Command::Work { command } => cmd_work(cli.db_path.as_deref(), command),
         Command::Init(args) => cmd_init(cli.db_path.as_deref(), args),
         Command::Context => cmd_context(cli.json),
@@ -1415,6 +1596,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Unarchive { id } => cmd_unarchive(cli.db_path.as_deref(), cli.json, &id),
         Command::Move(args) => cmd_move(cli.db_path.as_deref(), cli.json, args),
         Command::Delete { id } => cmd_delete(cli.db_path.as_deref(), cli.json, &id),
+        Command::Housekeeping { command } => {
+            cmd_housekeeping(cli.db_path.as_deref(), cli.json, command)
+        }
         Command::Cleanup(args) => cmd_cleanup(cli.db_path.as_deref(), cli.json, args),
         Command::Repair(args) => cmd_repair(cli.db_path.as_deref(), cli.json, args),
         Command::Consolidate(args) => cmd_consolidate(cli.db_path.as_deref(), cli.json, args),
@@ -1580,6 +1764,151 @@ fn cmd_work(db_path: Option<&str>, command: WorkCommand) -> Result<(), Box<dyn s
             }
         };
     println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+fn save_review_progress(directory: &Path, path: &mut Option<PathBuf>, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = tempfile::Builder::new().prefix("review-").suffix(".tmp").tempfile_in(directory)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    if let Some(target) = path {
+        tmp.persist(target)?;
+    } else {
+        let target = tmp.path().with_extension("json");
+        tmp.persist_noclobber(&target)?;
+        eprintln!("Private review progress saved to {}", target.display());
+        *path = Some(target);
+    }
+    #[cfg(unix)]
+    std::fs::File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+fn cmd_housekeeping(
+    db_path: Option<&str>,
+    json: bool,
+    command: HousekeepingCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use clio_core::housekeeping::{self, Cadence};
+    if let HousekeepingCommand::Digest { namespace, all_projects, show, if_due, model } = command {
+        use clio_core::working_memory;
+        let path = Path::new(db_path.ok_or("digest requires an explicit --db-path")?);
+        if !path.is_file() {
+            return Err("Choose an existing database".into());
+        }
+        let settings = settings::load(path)?;
+        if !settings.scoring.working_memory {
+            return Err("Working memory is disabled. Use housekeeping working-set to preview.".into());
+        }
+        if show {
+            let conn = db::open_existing_read_only(path)?;
+            let ns = namespace.ok_or("Choose a project")?;
+            let digest = working_memory::current_digest(&conn, &ns)?;
+            if json {
+                println!("{}", serde_json::to_string(&digest)?);
+            } else {
+                println!("{}", working_memory::render(digest.as_ref()));
+            }
+            return Ok(());
+        }
+        let conn = db::open(path)?;
+        let refreshed = if all_projects {
+            working_memory::weekly_local_digests(&conn, &settings)?
+        } else {
+            let ns = namespace.ok_or("Choose a project")?;
+            usize::from(working_memory::refresh_digest(&conn, &ns, &settings, model.is_some(), if_due)?)
+        };
+        if json {
+            println!("{}", serde_json::json!({"refreshed": refreshed}));
+        } else {
+            println!("Refreshed {refreshed} long-term summaries.");
+        }
+        return Ok(());
+    }
+    let path = db_path.ok_or("housekeeping preview requires --db-path to an existing snapshot")?;
+    if matches!(command, HousekeepingCommand::WorkingSet) {
+        let plan = clio_core::working_memory::preview(Path::new(path))?;
+        if json {
+            serde_json::to_writer(io::stdout().lock(), &plan)?;
+        } else {
+            println!("Preview only. Up to {} working memories per project.", plan.cap);
+            for p in plan.projects {
+                println!("{}  {} working, {} long-term, {} protected",
+                         p.namespace, p.working, p.long_term, p.protected);
+            }
+        }
+        return Ok(());
+    }
+    let HousekeepingCommand::Preview {
+        cadence,
+        inventory,
+        review_limit,
+        approve_review,
+        resume_review,
+        resume_from,
+        progress_dir,
+        review_namespace,
+        terra,
+    } = command else { unreachable!() };
+    let inventory = inventory.as_deref().map(read_json_file).transpose()?;
+    let cadence: Cadence = serde_json::from_value(cadence.into())?;
+    let mut report = housekeeping::preview(Path::new(path), cadence, inventory.as_ref())?;
+    if let Some(limit) = review_limit {
+        if !json {
+            return Err("Use --json to keep the selected excerpts and any partial results.".into());
+        }
+        let partial = resume_from.as_deref().map(|path| -> Result<housekeeping::ReviewProgress, Box<dyn std::error::Error>> {
+            const MAX_BYTES: u64 = 64 * 1024;
+            if !path.symlink_metadata()?.is_file() {
+                return Err("Choose a regular review progress file.".into());
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_BYTES {
+                return Err("Review progress exceeds 64 KiB.".into());
+            }
+            Ok(serde_json::from_slice(&bytes)?)
+        }).transpose()?;
+        let config = settings::load(&resolve_db_path(None)?)?.capture;
+        let directory = progress_dir.as_deref()
+            .or_else(|| Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()))
+            .unwrap_or(Path::new("."));
+        let mut progress_path = None;
+        housekeeping::advise(&mut report, &config, &review_namespace, limit, terra,
+            approve_review.as_deref(), resume_review.as_deref().zip(partial.as_ref()), |progress| {
+                save_review_progress(directory, &mut progress_path, &serde_json::to_vec(progress)?)
+                    .map_err(|e| clio_core::error::ClioError::Storage(format!("Cannot save review progress: {e}")))
+            })?;
+    }
+    if json {
+        serde_json::to_writer(io::stdout().lock(), &report)?;
+    } else {
+        println!(
+            "Preview only. {} memories in {} namespaces, {} proposals.",
+            report.scanned,
+            report.namespaces,
+            report.findings.len()
+        );
+        for warning in report.warnings {
+            eprintln!("{}", review_text(&warning));
+        }
+        for finding in report.findings {
+            println!(
+                "{} [{}] {} {}",
+                review_text(&finding.namespace), review_text(&finding.category),
+                review_text(&finding.reason), review_text(&finding.proposal)
+            );
+            for record in finding.records {
+                println!("  {} {}", review_text(&record.id), review_text(&record.title));
+            }
+            if let Some(advice) = finding.advice {
+                println!("  {}", review_text(&advice));
+            }
+        }
+    }
+    if report.resume_review.is_some() {
+        return Err("Model review incomplete. Use --resume-from with the private progress file and its --resume-review value.".into());
+    }
     Ok(())
 }
 
@@ -2088,8 +2417,10 @@ fn cmd_recall(
     // --namespace: search only that exact namespace.
     // Neither: use scoped-then-global recall (project namespace + global fallback).
     let scoring = Some(s.scoring.clone());
+    let tier = args.tier.as_deref().map(str::parse).transpose()?;
     let (result, widened) = if args.global {
         let query = RecallQuery {
+            tier,
             query: args.query,
             namespace: None,
             kind: args.kind,
@@ -2111,6 +2442,7 @@ fn cmd_recall(
         repository::recall_ordinary(&conn, &query, None)?
     } else if args.namespace.is_some() {
         let query = RecallQuery {
+            tier,
             query: args.query,
             namespace: Some(detected_ns),
             kind: args.kind,
@@ -2132,6 +2464,7 @@ fn cmd_recall(
         repository::recall_ordinary(&conn, &query, None)?
     } else {
         let query = RecallQuery {
+            tier,
             query: args.query,
             namespace: None,
             kind: args.kind,
@@ -2906,7 +3239,14 @@ fn cmd_checkpoint(
     let s = settings::load(&path)?;
     let capture_config = capture_config_with_model(&s.capture, args.model.as_deref())?;
 
-    let text = if args.text == "-" {
+    let text = if args.prepare || args.prepared {
+        if args.text != "-" {
+            return Err("Use stdin (-) for subscription checkpoints.".into());
+        }
+        let mut buf = String::new();
+        io::stdin().take(1_048_577).read_to_string(&mut buf)?;
+        buf
+    } else if args.text == "-" {
         let mut buf = String::new();
         io::stdin().read_to_string(&mut buf)?;
         buf
@@ -2933,6 +3273,13 @@ fn cmd_checkpoint(
         branch: args.branch,
         ticket: args.ticket,
     };
+
+    if args.prepare || args.prepared {
+        let result =
+            clio_core::checkpoint::agent_checkpoint(&conn, &request, &text, args.prepare, &s)?;
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
 
     let result = clio_core::checkpoint::checkpoint(&conn, &request, &text, &capture_config, &s)?;
 
@@ -3308,6 +3655,18 @@ fn cmd_action(
     Ok(())
 }
 
+fn review_text(value: &str) -> String {
+    let mut text = String::new();
+    for ch in value.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            text.extend(ch.escape_default());
+        } else {
+            text.push(ch);
+        }
+    }
+    text
+}
+
 fn cmd_inbox(
     db_path: Option<&str>,
     json: bool,
@@ -3317,6 +3676,87 @@ fn cmd_inbox(
     let conn = db::open(&path)?;
 
     match args.command {
+        InboxSubcommand::Groups {
+            limit,
+            proposal_limit,
+            proposal_cursor,
+        } => {
+            let groups = match proposal_cursor {
+                Some(cursor) => review::list_group_after(&conn, &cursor, proposal_limit)?,
+                None => review::list_groups(&conn, limit, proposal_limit)?,
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&groups)?);
+            } else {
+                println!("Showing {} review groups", groups.len());
+                for group in groups {
+                    println!("\n{} capture(s)", group.items.len());
+                    if let Some(target) = group.current {
+                        println!(
+                            "Current memory {} · {}\n{}",
+                            review_text(&target.id),
+                            review_text(target.title.as_deref().unwrap_or("Untitled")),
+                            review_text(&target.content)
+                        );
+                    }
+                    for proposal in group.items {
+                        let item = proposal.item;
+                        println!(
+                            "{} · {} · {} · {}",
+                            review_text(&item.id),
+                            review_text(&item.suggested_namespace),
+                            review_text(item.suggested_title.as_deref().unwrap_or("Untitled")),
+                            review_text(&item.created_at)
+                        );
+                        println!(
+                            "Suggested kind {} · importance {} · tags {}",
+                            review_text(&item.suggested_kind),
+                            item.suggested_importance,
+                            review_text(&item.suggested_tags.join(", "))
+                        );
+                        println!("Proposal revision {}", item.proposal_revision);
+                        if proposal.changed_target {
+                            println!(
+                                "The original changed. Use separate with the comparison revision to keep this capture."
+                            );
+                        } else if proposal.missing_target {
+                            println!(
+                                "The original was deleted. Use separate to keep this capture."
+                            );
+                        }
+                        if let (Some(reason), Some(revision)) = (proposal.reason, proposal.revision)
+                        {
+                            println!("{} · revision {revision}", reason.replace('_', " "));
+                        }
+                        println!("{}", review_text(&item.content));
+                    }
+                    if let Some(next) = group.next_cursor {
+                        println!(
+                            "More captures available with --proposal-cursor '{}'",
+                            review_text(&next).replace('\'', "'\\''")
+                        );
+                    }
+                }
+            }
+        }
+        InboxSubcommand::Resolve {
+            id,
+            decision,
+            revision,
+        } => {
+            let memory = review::resolve_duplicate(
+                &conn,
+                &id,
+                &decision,
+                &revision,
+                &settings::load(&path)?,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&memory)?);
+            } else {
+                print_memory_card(&memory);
+            }
+        }
         InboxSubcommand::List { limit } => {
             let items = review::list_pending(&conn, limit)?;
             if json {
@@ -3352,6 +3792,7 @@ fn cmd_inbox(
         }
         InboxSubcommand::Edit {
             id,
+            expected_revision,
             title,
             namespace,
             kind,
@@ -3368,7 +3809,7 @@ fn cmd_inbox(
                 importance,
                 confidence: None,
             };
-            let item = review::edit_review(&conn, &id, &edits)?;
+            let item = review::edit_review_at(&conn, &id, &edits, expected_revision.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&item)?);
             } else {
@@ -3977,6 +4418,9 @@ fn print_brief(brief: &ContextBrief) {
                 preview.to_string()
             };
             println!("  - [{}] **{}** ({})", mem.kind, title, mem.id);
+            if let Some(warning) = mem.knowledge_state.warning() {
+                println!("    {warning}");
+            }
             println!("    {}", truncated);
         }
 
@@ -4212,6 +4656,12 @@ fn print_memory_card(m: &Memory) {
     print_field("id", &m.id);
     print_field("namespace", &m.namespace);
     print_field("kind", &m.kind);
+    if let Some(warning) = m.knowledge_state.warning() {
+        print_field("knowledge", warning);
+    }
+    if let Some(id) = &m.superseded_by {
+        print_field("superseded by", id);
+    }
 
     if !m.tags.is_empty() {
         print_field("tags", &m.tags.join(", "));
@@ -4278,7 +4728,7 @@ fn print_memory_card(m: &Memory) {
 
 fn print_review_item(item: &review::ReviewItem) {
     let title_display = item.suggested_title.as_deref().unwrap_or("Untitled");
-    let header = format!(" [review] {} ", title_display);
+    let header = format!(" [review] {} ", review_text(title_display));
     let pad = BOX_WIDTH.saturating_sub(header.len() + 2);
 
     println!(
@@ -4287,29 +4737,31 @@ fn print_review_item(item: &review::ReviewItem) {
         "\u{2500}".repeat(pad)
     );
 
-    print_field("id", &item.id);
-    print_field("status", &item.status);
-    print_field("namespace", &item.suggested_namespace);
-    print_field("kind", &item.suggested_kind);
+    let field = |key: &str, value: &str| print_field(key, &review_text(value));
+    field("id", &item.id);
+    field("proposal revision", &item.proposal_revision);
+    field("status", &item.status);
+    field("namespace", &item.suggested_namespace);
+    field("kind", &item.suggested_kind);
 
     if !item.suggested_tags.is_empty() {
-        print_field("tags", &item.suggested_tags.join(", "));
+        field("tags", &item.suggested_tags.join(", "));
     }
 
-    print_field("importance", &item.suggested_importance.to_string());
+    field("importance", &item.suggested_importance.to_string());
 
     if let Some(conf) = item.suggested_confidence {
-        print_field("confidence", &format!("{conf:.2}"));
+        field("confidence", &format!("{conf:.2}"));
     }
 
     if let Some(ref route) = item.source_route {
-        print_field("source", route);
+        field("source", route);
     }
 
-    print_field("created", &item.created_at);
+    field("created", &item.created_at);
 
     if let Some(ref reviewed) = item.reviewed_at {
-        print_field("reviewed", reviewed);
+        field("reviewed", reviewed);
     }
 
     // Divider
@@ -4318,7 +4770,7 @@ fn print_review_item(item: &review::ReviewItem) {
     // Summary
     if let Some(ref summary) = item.suggested_summary {
         for line in summary.lines() {
-            println!("\u{2502} {line}");
+            println!("\u{2502} {}", review_text(line));
         }
         println!("\u{251c}\u{2500}\u{2500}\u{2500}");
     }
@@ -4331,7 +4783,7 @@ fn print_review_item(item: &review::ReviewItem) {
         item.content.clone()
     };
     for line in preview.lines() {
-        println!("\u{2502} {line}");
+        println!("\u{2502} {}", review_text(line));
     }
 
     // Bottom border
@@ -4371,6 +4823,11 @@ fn print_recall_result(result: &RecallResult) {
         print!("  {ns}/{kind}");
         print!("  {title}");
         print!("{archived_marker}");
+        if m.archived_at.is_none() {
+            if let Some(warning) = m.knowledge_state.warning() {
+                print!(" [{warning}]");
+            }
+        }
 
         if let Some(rank) = item.rank {
             print!("  (rank: {rank:.4})");
@@ -5386,6 +5843,8 @@ mod tests {
     fn checkpoint_routes_to_the_shared_backend() {
         let checkpoint = Command::Checkpoint(CheckpointArgs {
             text: "-".into(),
+            prepare: false,
+            prepared: false,
             source: "claude-session".into(),
             session_id: "session-1".into(),
             cursor: 10,
@@ -5416,6 +5875,14 @@ mod tests {
 #[cfg(test)]
 mod resume_delivery_cli_tests {
     use super::*;
+
+    #[test]
+    fn inbox_escapes_cursor_controls_and_direction_overrides() {
+        assert_eq!(
+            super::review_text("café\x1b[2J\r\n\u{202e}"),
+            r"café\u{1b}[2J\r\n\u{202e}"
+        );
+    }
 
     #[test]
     fn deferred_resume_requires_session_and_acknowledgement_requires_ids() {

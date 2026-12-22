@@ -1715,6 +1715,7 @@ fn bulk_link_expansion_returns_linked_memories() {
         &conn,
         &RecallQuery {
             query: Some("apples".into()),
+            tier: None,
             namespace: None,
             kind: None,
             tags: vec![],
@@ -3482,6 +3483,8 @@ fn repeated_evidence_across_sessions_keeps_one_memory_with_occurrences() {
         attention: None,
         resolves: None,
         lifetime: Default::default(),
+        observation: None,
+        basis: None,
     };
     let request = |session: &str, cursor: i64| CheckpointRequest {
         source: "claude-session".into(),

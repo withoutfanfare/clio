@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from "vue";
+import { computed, onMounted, onUnmounted } from "vue";
+import { useRoute } from "vue-router";
 import { isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { SAmbientBlobs } from "@stuntrocket/ui";
@@ -15,6 +16,9 @@ import { useMemoryStore } from "@/stores/memories";
 import { useKeyboard } from "@/composables/useKeyboard";
 
 const store = useMemoryStore();
+const route = useRoute();
+// A previous memory selection must never be actionable from the read-only preview.
+const viewingHealth = computed(() => route.name === "memory-health");
 let unlistenClose: (() => void) | undefined;
 let disposed = false;
 let statusInterval: ReturnType<typeof setInterval> | null = null;
@@ -24,6 +28,7 @@ function refreshConnectionStatus() {
 }
 
 function navigateDown() {
+  if (viewingHealth.value) return;
   if (store.drawerOpen || store.paletteOpen) return;
   const max = store.navigableItems.length - 1;
   if (max < 0) return;
@@ -31,17 +36,20 @@ function navigateDown() {
 }
 
 function navigateUp() {
+  if (viewingHealth.value) return;
   if (store.drawerOpen || store.paletteOpen) return;
   store.focusedIndex = Math.max(store.focusedIndex - 1, 0);
 }
 
 function openFocused() {
+  if (viewingHealth.value) return;
   if (store.drawerOpen || store.paletteOpen) return;
   const item = store.navigableItems[store.focusedIndex];
   if (item) store.openDrawer(item.id);
 }
 
 async function archiveFocused() {
+  if (viewingHealth.value) return;
   // Archive the focused list item
   const item = store.navigableItems[store.focusedIndex];
   if (!item) return;
@@ -131,7 +139,7 @@ onUnmounted(() => {
     <CommandPalette />
     <ShortcutHelp />
     <QuickCreate />
-    <BulkActionBar />
+    <BulkActionBar v-if="!viewingHealth" />
     <NotificationToast />
   </div>
 </template>

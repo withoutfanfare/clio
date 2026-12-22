@@ -557,16 +557,21 @@ Run `clio setup generic` to get a ready-to-paste JSON block with your exact bina
 
 Once connected, AI agents have access to Clio's MCP tools. Each read or list tool returns either Markdown or JSON where its contract exposes `response_format`. There are three values. `markdown` is the default and the one to read: cards of id, namespace, kind, creation date, title and a short excerpt. `compact` is for structured processing: the same fields as one-line JSON, at about the same size. `json` returns whole records and is several times larger; use it only when a program needs them (the desktop app does). To read one whole memory, call `memory_get`.
 
+When the session or prompt hook supplies a numbered brief with a receipt,
+use [memory_rate_suggestions](reference/mcp-contract.md#memory_rate_suggestions)
+once before replying. Rate only items that helped or were clearly irrelevant.
+Clients without the hook or tool can continue without a rating.
+
 ### A smaller tool list (`CLIO_MCP_TOOLS`)
 
-Many clients load every tool definition into the model's context at the start of each session. Clio's full list is 29 tools and about 7,000 tokens. Set the environment variable `CLIO_MCP_TOOLS=core` on the `clio-mcp` process to offer only the eleven everyday tools, about 3,900 tokens:
+Many clients load every tool definition into the model's context at the start of each session. Clio's full list is 32 tools. Set the environment variable `CLIO_MCP_TOOLS=core` on the `clio-mcp` process to offer only the twelve everyday tools.
 
-`memory_recall`, `memory_search`, `memory_get`, `memory_remember`, `memory_update`, `memory_resume`, `memory_context`, `memory_action`, `memory_feedback`, `memory_archive`, `memory_unarchive`
+`memory_recall`, `memory_search`, `memory_get`, `memory_remember`, `memory_update`, `memory_resume`, `memory_context`, `memory_action`, `memory_feedback`, `memory_rate_suggestions`, `memory_archive`, `memory_unarchive`
 
 | Value | Tools offered |
 |---|---|
-| unset, empty or `full` | All 29 (the default; nothing changes for existing clients) |
-| `core` | The eleven above. The others are not listed, and calling one is an unknown-tool error |
+| unset, empty or `full` | All 32 by default |
+| `core` | The twelve above. The others are not listed, and calling one is an unknown-tool error |
 | anything else | The server refuses to start and names the two valid values |
 
 ```json

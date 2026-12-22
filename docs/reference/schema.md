@@ -143,8 +143,26 @@ Dates supplied as `valid_from` or `valid_until` must be ISO-8601 dates or date-t
 - `title` and `summary` are optional because some clients will store raw findings or notes.
 - `metadata_json` must always decode to an object. Arrays and scalars are invalid.
 - `valid_from` is advisory. `valid_until` is an expiry: once it has passed, the memory is left out of any read that asks to exclude expired rows. Resume briefs, the attention overview, link suggestions, ordinary recall, search, recent listings and context briefs exclude expired records by default. Desktop browse and archive lists include them. Expiry hides a memory; it never archives or deletes it, and clearing the field brings the memory back.
-- Session distillation sets `valid_until` to 30 days ahead (`capture::STATUS_LIFETIME_DAYS`) on memories the model marks `"lifetime": "status"`: point-in-time notes such as a PR having passed or a release having gone out. Durable knowledge, receipts and open loops never get an expiry, and a missing `lifetime` means durable. The same timestamp is kept in `metadata_json.valid_until` so that an item held in the review queue keeps its expiry when approved.
+- Session distillation skips ordinary receipts and status notes. New completion evidence labelled `status` expires after 72 hours and temporary diagnoses labelled `debug` after 14 days. The review queue preserves the deadline in `metadata_json.valid_until`.
+- For automatic current-state questions, optional `metadata_json.fact_key` groups competing records for the same fact. `evidence` declares the kind of source and `observed_at` gives its RFC 3339 timestamp. See [automatic briefs](../cli-reference.md#resume-pick-up-where-you-left-off).
 - `source` and `source_ref` are optional individually, but only meaningful for upsert when both are set.
+
+### Derived knowledge state
+
+Reads derive `knowledge_state` from existing records, in the following order.
+Neither this field nor the optional `superseded_by` requires a database column.
+
+| State | Evidence |
+|---|---|
+| `archived` | The memory has an archive date. |
+| `superseded` | At least one incoming `supersedes` link exists. Only a unique direct replacement is identified in `superseded_by`. |
+| `disputed` | A `wrong` verdict applies to this revision, or a `contradicts` link connects it to another live, unexpired, unsuperseded memory. |
+| `needs_verification` | A `stale` verdict applies, the record has expired or its consolidated summary is out of date. |
+| `current` | None of the above apply. |
+
+Default keyword, semantic, recent and linked reads exclude superseded records
+before pagination. Direct ID reads and `include_archived` preserve history.
+Expiry remains a separate filter.
 
 ### Recommended `kind` values
 
@@ -210,6 +228,11 @@ CREATE TABLE memory_links (
 - automatically persisted links always use the `auto:` prefix
   (`auto:relates_to`); typed relations are created by people (or accepted
   proposals), never silently by a model
+- `supersedes` points from the replacement to the older memory. Both must be
+  unarchived in the same namespace. The replacement must be current in the
+  chain and unexpired. The older memory cannot have another replacement or
+  an open or snoozed follow-up. Archiving the replacement keeps history hidden.
+  Deletion fails if cascading the edge would revive a surviving predecessor.
 
 The relationship vocabulary is open; these labels are documented and preferred:
 
@@ -285,11 +308,51 @@ JOIN memories m ON m.id = e.memory_id
 WHERE e.model = :active_model
   AND e.dimensions = :active_dimensions
   AND m.archived_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM memory_links s
+                  WHERE s.to_memory_id = m.id AND s.relationship = 'supersedes')
   -- optionally: AND m.namespace = :namespace
 ;
 ```
 
 All candidate rows are fetched and ranked in Rust. Results are sorted by cosine similarity descending before applying `LIMIT`.
+
+## `working_memory_digests`
+
+Migration `020_working_memory_digests` adds a derived cache with one row
+per project. Working and long-term membership is computed at read time.
+Moving between tiers leaves the original memory, FTS row and links intact.
+Digest text stays outside the search index and uses no working slots.
+
+| Column | Meaning |
+|---|---|
+| `namespace` | Project namespace, primary key |
+| `generated_at` | UTC time of publication |
+| `fingerprint` | SHA-256 of the ordered topics, member IDs and source revision timestamps |
+| `model` | `local` or `gpt-4.1-mini` |
+| `document_json` | Valid JSON containing sections and statements with source citations |
+
+Clio rechecks the selected groups inside the publication transaction.
+Reads verify the fingerprint against the current sources in one snapshot.
+If the selection changed or disappeared, the read returns no digest.
+On a delete or a change to content, summary, namespace, archive status or
+metadata, triggers remove the old project's digest only if it contains
+the affected memory ID.
+
+## `working_memory_digest_runs`
+
+Migration 020 also records the last scheduled hosted attempt per project.
+An atomic insert or update reserves the primary key `namespace` and records
+the UTC time in `claimed_at`. Another hosted `--if-due` run must wait
+seven days even if the provider fails or a trigger removes the digest.
+Manual runs without `--if-due` and local summaries skip this reservation.
+
+## `distillation_receipts`
+
+Migration 021 records direct capture results under the composite primary key
+`(source, source_ref)`. The `results_json` field binds the selected positions
+and stored or queued IDs to the original input. Retrying the same response
+does not select more facts after a follow-up closes. Responses with more
+than 64 raw items are rejected before the write transaction.
 
 ## `review_queue`
 
@@ -311,7 +374,8 @@ CREATE TABLE IF NOT EXISTS review_queue (
     metadata_json TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected', 'edited')),
     created_at TEXT NOT NULL,
-    reviewed_at TEXT
+    reviewed_at TEXT,
+    decision_receipt TEXT CHECK (decision_receipt IS NULL OR json_valid(decision_receipt))
 );
 CREATE INDEX IF NOT EXISTS idx_review_queue_status ON review_queue(status);
 ```
@@ -338,14 +402,21 @@ CREATE INDEX IF NOT EXISTS idx_review_queue_status ON review_queue(status);
 
 ### Review queue workflow
 
-- Items enter the queue when capture confidence is below `review_threshold` in settings
+- Low confidence, inferred follow-ups, proposed revivals and possible changes to known facts can all trigger review.
+- `groups` groups pending and edited rows by canonical namespace, kind and the current target of `metadata_json.possible_duplicate_of`. An ambiguous or circular chain keeps the original target key. Other proposals stand alone. No evidence rows are merged or removed.
+- `proposal_revision` is derived from the proposal on read. An edit can compare it under the write lock even when there is no target memory.
+- When a revival or canonical match has been deleted, `separate` checks the proposal revision and the missing match again. It creates an independent memory without upserting over another source match.
+- Clio records completed comparisons in `decision_receipt` with the decision, revision and memory ID. Only this column permits retries. Older caller metadata cannot authorise a repeat decision.
+- `same` records an occurrence and stores `confirmed_same_as` and `canonical_updated_at` in the approved review metadata. The approved wording applies only to that revision.
+- `supersede` stores a replacement and links it to the older memory in the approval transaction. Both comparison actions recheck the proposal and current target before acting on one item.
 - `approve` atomically converts the item to a memory via `repository::remember()` and sets status to `approved`
 - approval preserves `source_route` as the memory's `source`, plus `source_ref` and metadata; it uses an upsert when both provenance fields are present
 - approved memories are embedded when `auto_embed` is enabled
 - `reject` sets status to `rejected` — the item remains in the table but is not converted
 - `edit` updates suggested fields and sets status to `edited` — still requires approval
 - An item whose `metadata_json` carries `revive_memory_id` is a revival proposal: a capture met content byte-identical to that archived memory. There is at most one open proposal per archived memory, whichever capture path saw it, and a follow-up seen with a later sighting is added to that proposal's metadata. `approve` un-archives the stored memory as it is, and clears its `valid_until` if that has already passed so the approved memory is visible; `edit` is refused with a message to approve and then update the memory. `reject` is final: later sightings are recorded as occurrences and nothing more is proposed for that memory, and no follow-up is opened on it
-- `review_threshold` is an optional float in `CaptureConfig`; when `None`, all captures bypass the queue
+- A shared revival retains its original `resolves` target and distinct additional targets in `additional_resolves`. On approval, each eligible follow-up gets a reviewable candidate. None closes automatically.
+- Setting `review_threshold` to `None` disables confidence-based routing only.
 
 ## `session_checkpoints`
 
@@ -379,7 +450,7 @@ CREATE UNIQUE INDEX idx_session_checkpoints_identity
 | `namespace` | requested namespace context | nullable |
 | `branch` | git branch active during the session | nullable |
 | `ticket` | ticket/issue identifier | nullable |
-| `result_json` | stored result envelope: memory IDs and review-item IDs | JSON; never transcript text or secrets |
+| `result_json` | Memory IDs, review-item IDs and completion evidence, including the compatibility fields `covered_targets` and `evidence_positions` | JSON without transcript text or secrets |
 | `created_at` | when the checkpoint committed | ISO-8601 UTC |
 | `model` | capture model that distilled this delta | nullable; added by `014_checkpoint_usage` |
 | `input_tokens` | provider-reported prompt tokens | nullable; added by `014_checkpoint_usage` |
@@ -391,6 +462,11 @@ Usage columns are stamped best-effort after the checkpoint commits (fire-and-for
 
 ### Checkpoint rules
 
+- Each entry in `result_json.evidence` carries the follow-up memory ID in
+  `target`, a zero-based item `position` and an optional review ID in
+  `proposal`. A recount ignores rejected proposals before choosing the first
+  surviving evidence for each target. Older envelopes without `evidence`
+  use `covered_targets`, `evidence_positions` and the queued review IDs.
 - The identity is `(source, session_id, cursor)`: a repeated or concurrently delivered key replays the stored `result_json` instead of storing new atoms.
 - Normal capture rejects an unseen cursor older than the session's latest
   checkpoint. The CLI's explicit operator-recovery path may accept a retained
@@ -465,7 +541,22 @@ CREATE INDEX idx_memory_events_memory ON memory_events(memory_id, created_at);
 
 ### Event rules
 
-- The vocabulary is narrow and validated in core: `attention_opened`, `surfaced`, `acknowledged`, `acted`, `snoozed`, `dismissed`, `resolved`, `cancelled`, `external_attached`.
+- `recall_missed` records a session's explicit report that a needed revision
+  was absent. It stores no query and has no effect on ranking.
+- `commitment_review` records a decision about a versioned task and its
+  proposed evidence. A partial decision preserves the original task and
+  stores the approved remaining wording. A full resolution uses the normal
+  attention transition and evidence link in the same transaction.
+- `lesson_approved` authorises one exact revision of a separately worded
+  process in `topic:shared-lessons`. A normal edit cannot authorise a revision.
+
+- Core validates `attention_opened`, `surfaced`, `acknowledged`, `acted`, `snoozed`, `dismissed`, `resolved`, `cancelled`, `external_attached`, `resolution_candidate`, `feedback`, `suggestion_rating`, `suggestion_reference` and `suggestion_preference`.
+- A `suggestion_preference` event records `mute` or `unmute`. The latest preference for the memory ID applies across edits.
+- Acknowledged `surfaced` events use actor `resume:ack`. New receipts carry `size_bytes` and `attention_updated_at` in metadata. Multiple reasons for the same delivery share one cost.
+- Desktop ratings with a validated receipt store `metadata_json.delivery_id` to credit the exact delivery, even after another session receives the same revision.
+- Numbered hook acknowledgements include `feedback_ref`, the original one-based `position` and delivery-time `importance` in metadata. A repeated delivery under a different number or receipt uses `suggestion_reference` to refer to its original acknowledgement. The delivery and agent rating still count once.
+- `suggestion_rating` records desktop `unhelpful` or agent `useful` and `unhelpful` against `metadata_json.memory_updated_at` and `delivery_id`. Agent submissions use one idempotency key per delivery. This contributes to relevance reporting and leaves accuracy feedback unchanged.
+- Feedback records `useful`, `wrong` or `stale` in `reason` and the reviewed revision in `metadata_json.memory_updated_at`. A session ID limits each memory to one verdict per session. Negative feedback invalidates the namespace's consolidated view.
 - An `idempotency_key` makes a write a no-op when already recorded — automatic surfacing records at most one `surfaced` event per item, scope (session/topic), reason and item state.
 - Events accompanying a state change share the state change's transaction; observational events are fire-and-forget and can never fail the parent operation.
 - Events never mutate memories or their `access_count`/`last_accessed_at` ranking data.
@@ -517,7 +608,7 @@ CREATE TABLE namespace_state (
 - The consolidated singleton's metadata carries `generation`, `consolidated_from`, `truncated` and the full structured `citations`.
 - Every material statement must cite input memory IDs; invalid or uncited candidates are rejected and the previous view stays in place, visibly stale.
 - `consolidation_is_stale` compares the stored watermark to the current generation; a pre-watermark (legacy) singleton always reads as stale.
-- Receipts are excluded from consolidation input; contradictions stay separate and labelled unresolved.
+- Consolidation uses current source memories only. Receipts, expired or superseded records and disputed or unverified claims are excluded.
 
 ## `delivery_outbox`
 
@@ -799,6 +890,8 @@ FROM memory_fts
 JOIN memories m ON m.rowid = memory_fts.rowid
 WHERE memory_fts MATCH :query
   AND m.archived_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM memory_links s
+                  WHERE s.to_memory_id = m.id AND s.relationship = 'supersedes')
 
 -- With temporal scoring enabled (default):
 ORDER BY
@@ -824,8 +917,10 @@ Expected behaviour:
 
 ```sql
 SELECT *
-FROM memories
-WHERE archived_at IS NULL
+FROM memories m
+WHERE m.archived_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM memory_links s
+                  WHERE s.to_memory_id = m.id AND s.relationship = 'supersedes')
 
 -- With temporal scoring enabled:
 ORDER BY
@@ -991,6 +1086,9 @@ The export format should be easy for:
 | `016_work_reporting_proof` | isolated `work_runs` identities and `work_reports` receipts for direct reporting |
 | `017_work_guidance` | receipt-scoped human acceptance and separately stored next-task recommendations |
 | `018_canonical_attention_namespaces` | data only: rewrites a bare `attention_items.namespace` (`Scooda`) to `project:<slug>` when memories already exist under that project namespace, without changing `updated_at`; any other bare name is left as it is |
+| `019_review_evidence_seek` | adds only `idx_review_evidence_seek` for paging pending and edited proposals with a text `possible_duplicate_of` by namespace, kind, target and creation order |
+| `020_working_memory_digests` | adds the project digest cache, invalidation triggers and hosted attempt timestamps. No original memories are moved or rewritten. |
+| `021_review_decisions` | adds decision receipts, indexes for pending reviews and legacy targets, and direct capture receipts. |
 
 ### Work guidance (migration 017)
 

@@ -1,0 +1,10 @@
+Project: boards | Branch: develop
+
+## User
+Run the usual team board refresh. Keep the standing colours and page title.
+I've decided that from now on we will sort members alphabetically because new
+starters struggle to find their names in the old order. Remind me at my next
+session in this project to check the new order with the team.
+
+## Assistant
+The board is refreshed. The team totals have changed.

@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "ui/src/components/MemoryPage.vue"
+        ],
+        "createdAt": "2026-12-19T07:38:24.623Z",
+        "reason": "Release review: commit 4418258 explicitly pairs this left stripe with a matching dot to identify each Clio namespace. The border predates the knowledge warning."
+      }
+    ]
+  }
+}

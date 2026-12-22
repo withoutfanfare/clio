@@ -1,0 +1,8 @@
+Project: boards | Branch: develop
+
+## User
+Run the usual team board refresh. Preserve the existing member order, use the
+standard colours and keep the title as it is. These are standing instructions.
+
+## Assistant
+The refresh finished. The team totals have changed. The rules are unchanged.

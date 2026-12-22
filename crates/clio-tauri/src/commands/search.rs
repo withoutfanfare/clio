@@ -285,10 +285,9 @@ mod fused_search_tests {
                     BackendState::Loading,
                 ]
             } else {
-                vec![BackendState::Ready(Box::new(FixtureBackend(vec![(
-                    query.to_string(),
-                    vector(&case["vector"]),
-                )])))]
+                vec![BackendState::Ready(std::sync::Arc::new(FixtureBackend(
+                    vec![(query.to_string(), vector(&case["vector"]))],
+                )))]
             };
             for backend in backends {
                 let result =

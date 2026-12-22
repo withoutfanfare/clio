@@ -26,7 +26,6 @@ clio init --namespace project:my-project
 
 `clio remote-mcp` validates and forwards `CLIO_MCP_TOOLS`: `core`, `full` or empty (full). Unset preserves remote defaults. Desktop connections remove the inherited filter.
 
-
 Forward MCP traffic to a private Clio server over SSH while detecting project
 namespaces on the client computer:
 
@@ -57,6 +56,71 @@ Configure embeddings and capture on the remote server if you need those
 features there. See
 [MCP Agent Setup](mcp-agent-setup.md#shared-memory-over-ssh) for Codex and JSON
 client configuration.
+
+If SSH drops after initialisation, the bridge tries to reconnect on the next
+request. [Check any interrupted write](operations/deployment.md#recovering-a-broken-ssh-connection)
+before retrying it.
+
+---
+
+## Project continuity
+
+Run these from the project checkout, or specify the project with `--namespace`.
+
+```bash
+clio continuity --here --session visit-7
+clio continuity --namespace project:demo --since 2026-12-01T09:00:00Z --fact-key worker.production.version
+```
+
+The read-only JSON handover shows recent changes, open commitments,
+possible completion evidence and a suggested next step. `--since` sets
+an RFC 3339 start time for changes. Clio otherwise starts at the first
+acknowledged delivery in the latest project session, excluding the
+session named by `--session`. Without a previous delivery there is no cut-off.
+
+`--here` requires a matching Git checkout. It adds working tree status,
+recent commits and dated entries from `.support/Log.md` on this computer,
+even when the handover comes over SSH. Check test results and deployment
+separately.
+
+The JSON response lists up to 25 recent `fact_keys` for the project.
+Each reading can include the exact `value` and its `source`.
+Use `--fact-key` to trace [observations of one fact](#automatic-budgets-and-current-evidence).
+`facts.current` holds a memory ID for `supported` evidence, or null for
+`insufficient` or `conflicting` evidence. History can predate `--since`.
+
+### Review a commitment
+
+Check both records with `clio show` before deciding. Copy the report's
+`namespace` and one review's `memory_id`, `evidence_id` and `revision`
+unchanged into a JSON object. Add your confirmed `action` and pass it
+on standard input with `clio review-commitment < decision.json`.
+
+| `action` | Effect |
+|---|---|
+| `keep` | Record the review and leave the commitment open. |
+| `partial` | Supply `remaining` as one safe line of up to 400 characters. Future briefs show this step while the commitment stays open. |
+| `resolve` | Close the follow-up, link the evidence and archive the memory if it is a task. |
+
+Omit `remaining` unless the action is `partial`. A new decision returns
+`true`. An exact retry returns `false`. If the review has changed, fetch
+a new handover. The [desktop review](guides/housekeeping.md#project-review)
+offers the same choices.
+
+### Share a lesson
+
+Write general guidance in your own words, without project identifiers,
+paths or private details. Preview one line of up to 400 characters.
+
+```bash
+printf '%s\n' 'Check the running version before confirming deployment.' | clio lesson
+```
+
+Check the returned `wording`. To publish it, repeat the command with
+`--approve` followed by the returned `approval` value. Clio stores a
+separate `process` in `topic:shared-lessons` without linking the source
+project. A general project question can surface one approved lesson
+matching at least two terms. Editing it invalidates approval.
 
 ---
 
@@ -133,7 +197,6 @@ Recall JSON adds `widened` to the CLI envelope, preserving existing fields.
 Effectiveness task-match figures cover sessions whose first surfaced event is on or after the first recorded `Relevant knowledge` event.
 Bulk namespace moves match the source name literally so legacy names can be repaired; destinations are canonicalised.
 
-
 ```sh
 # Full-text search (keyword matching)
 clio recall --query "redis caching"
@@ -178,6 +241,12 @@ memories (including linked expansion). CLI recall/search/recent accept
 `--include-expired`; MCP equivalents accept `include_expired: true` for history.
 Direct ID reads, audit/history and export/import preserve expired records.
 
+Default results also omit superseded memories. Use `--include-archived` for
+history, adding `--include-expired` if necessary. `clio show <id>` shows the
+replacement ID when present. JSON records carry `knowledge_state` and an
+optional `superseded_by`. Check the source before relying on disputed or
+unverified results.
+
 ### Brief (context assembly)
 
 `brief` assembles a scoped context brief from presets: `project-brief`
@@ -218,6 +287,28 @@ clio suggest-links --memory-id <id> --threshold 0.8 --limit 10
 
 **Relationships:** `relates_to` `supports` `contradicts` `supersedes` `derived_from` or any custom string
 
+Link a confirmed replacement **from the newer memory to the older one**.
+Both must be in the same namespace. An open or snoozed follow-up on the
+older memory blocks replacement. Use `contradicts` for an unresolved conflict.
+
+```sh
+clio link <new-id> <old-id> --relationship supersedes
+clio feedback <id> stale --session <session-id>
+```
+
+### Feedback
+
+Feedback applies to the current revision. Use `useful` for helpful knowledge,
+`wrong` to flag a dispute or `stale` to request verification. A session ID
+limits feedback to one verdict per memory in that session.
+
+If you find a needed memory later, report the omission with
+`clio feedback <id> missed --session <session-id>`. The current revision
+must be unmuted and absent from that session's acknowledged suggestions.
+Clio counts each miss once per revision and session in
+[Weekly recall](guides/housekeeping.md#weekly-recall). It leaves accuracy
+and ranking unchanged.
+
 ---
 
 ## Capture Pipeline
@@ -239,27 +330,35 @@ clio --json capture "We decided to use Redis for caching" \
 clio capture "We decided to use Redis for caching"
 ```
 
-Capture reports either `Stored` with the memory or `Queued` with a review item
-when confidence is below the configured threshold.
+Capture reports `Stored` for a new memory or a sighting of known wording.
+`Queued` means the proposal needs review, for example when confidence is low,
+a limit may have changed or the previous version was superseded.
+
+### Review inbox
+
+`clio inbox groups --limit 20` shows the oldest unresolved groups with all
+their evidence. `clio inbox list` still lists individual proposals. Compare
+each proposal with the current memory and choose one action.
+
+| Command | Effect |
+|---|---|
+| `clio inbox resolve <review-id> same <revision>` | Record a sighting and recognise this wording against the current revision. |
+| `clio inbox resolve <review-id> supersede <revision>` | Store the replacement and retain the previous version as history. |
+| `clio inbox approve <review-id>` | Approve normally, keeping a distinct proposal separate. |
+| `clio inbox reject <review-id>` | Reject this proposal only. |
+
+Take the full review ID and comparison revision from `clio --json inbox groups`.
+If either side changes, refresh the [comparison](guides/inbox.md) before acting.
 
 ### Distil (transcript → durable memories)
 
 Distillation `--dry-run --metrics --json` reports pre-cap `knowledge_items_returned`, `explicit_items_returned` and `non_explicit_items_returned`. The benchmark checks the non-explicit ceiling of three and reports explicit-labelled calls and four/five-item calls. Cap drops are logged as warnings.
 
-Distillation keeps at most three knowledge items. Explicit commitments take
-priority and may extend this to five non-receipt items, plus one receipt.
-Receipts and point-in-time status notes are not stored: the record of work done
-lives in the project and issue-pack logs. The one exception is an item that marks
-an open follow-up resolved, which is kept as evidence (`DistilledMemory::is_work_record`).
-
-`distill` sends a long body of text — typically a whole session transcript — to
-the LLM and extracts **zero or more** self-contained, durable memories
-(decisions, facts, constraints, insights). Routine input yields nothing, so
-noise is filtered by design. Uses the same capture pipeline (review routing,
-auto-embed) per extracted memory. One call yields at most **6 memories** (5
-plus the single session receipt): the prompt states the limit and the parser
-enforces it deterministically, keeping the receipt, open loops and the highest
-importance first.
+`distill` asks for no memories from routine work or unchanged recurring
+instructions. It keeps up to three knowledge items, including corrections.
+Explicit commitments take priority and can extend the total to five.
+Work receipts and ordinary status notes stay in project logs. Evidence of
+completion can be retained for review without closing the follow-up.
 
 ```sh
 # Preview the durable memories without storing
@@ -277,6 +376,29 @@ right project rather than wherever the model guesses. The model may still
 promote a genuinely cross-project fact to `global`. `--namespace` overrides both,
 forcing every extracted memory into the given namespace.
 
+### What automatic capture keeps
+
+Distillation asks for the reason behind a decision, the consequence of
+a finding and the evidence needed to close a commitment. It filters
+unaccepted proposals and routine deployment summaries before applying
+the item cap. Ordinary context normally has importance 3. Accepted choices
+and findings with consequences can carry more weight. Manual entries keep
+their supplied importance.
+
+A changing setting can carry `fact_key`, `value`, `observed_at` and
+`evidence`. A reading needs a stable dotted key and an exact value in
+the text. A direct observation also needs an RFC 3339 time. A session
+report without a known time keeps its key and value in history, with
+`observed_at` set to null. It cannot supply the current value.
+Use one key per device or environment. Distilled
+readings can report observations or session statements. They cannot claim
+the authority of a verified runtime check. Retrying the same reading costs
+no extra knowledge slot. A later reading, including a return to an earlier
+value, keeps its own source and time. For undated reports, a return to
+an earlier value after an intervening change gets its own entry. Inferences
+go to review even without a timestamp. An earlier archive decision still
+applies when identical text first arrives as a structured reading.
+
 ### Checkpoint (exact-once session capture)
 
 `checkpoint` distils a session delta like `distill`, but commits it **exactly
@@ -286,6 +408,10 @@ result (the same memory and review IDs) instead of creating duplicates. All
 extracted memories, review items and the checkpoint record commit in one
 transaction; an empty extraction is a successful checkpoint and is never
 redistilled.
+
+The session budget covers five new knowledge items across checkpoints,
+including pending and edited proposals. Repeat sightings, explicit commitments
+and completion evidence for known open or snoozed follow-ups are exempt.
 
 ```sh
 clio checkpoint - \
@@ -298,7 +424,7 @@ clio checkpoint - \
 
 Pass `-` to read the digest from stdin. `--namespace` overrides every extracted
 memory's namespace; `--branch` and `--ticket` record session context on the
-checkpoint. Requires the capture pipeline to be enabled. With `--json` the
+checkpoint. Standard distillation requires capture to be enabled. With `--json` the
 result envelope includes `replayed`, `stored_memory_ids` and
 `queued_review_ids`.
 
@@ -307,6 +433,14 @@ than the latest committed cursor is rejected as stale. Use `--recover-stale`
 only when deliberately replaying a retained dead-letter job. The exact
 `source + session-id + cursor` key remains idempotent, so retrying that recovery
 replays its stored result rather than creating duplicates.
+
+The optional [Mac subscription adapter](operations/deployment.md#subscription-capture-on-a-mac)
+uses two separate calls with the same project and checkpoint key.
+`checkpoint - --prepare` reads the redacted digest and returns either
+`completed` or a `namespace` and `prompt`. `checkpoint - --prepared` reads
+the extracted JSON and commits it to that project. Both take input on stdin
+and return JSON. Neither calls the capture API. The ordinary `checkpoint`
+command keeps its configured provider.
 
 ---
 
@@ -319,11 +453,16 @@ attention, constraints and decisions; recent work comes from the project log. Fo
 are capped at three: dated items first, then explicit next-session reminders,
 then dormant backlog. Items include `created_at` and `updated_at` when different.
 
-Constraints and decisions use their top candidates only; suppression never
-refills those sections. Only prompt requests suppress them, and only following
-an acknowledged delivery of the current memory revision in that session.
-Selection-time events do not qualify. Session starts always reconsider them,
-including restarts and compaction. The knowledge section refills after filtering
+Prompt requests skip constraints and decisions already acknowledged in that
+session at the same revision. Unsolicited decisions and constraints of
+importance 1–4 pause for 24 hours across sessions. Items of importance 1–3
+also pause after three distinct sessions acknowledge them in seven days.
+Both pauses exempt useful items, warnings and explicit task matches.
+Selection alone never counts as acknowledgement.
+
+By default, a named ticket or code identifier takes priority. Within each
+priority band, current matches come before warnings, with useful items first.
+The knowledge section refills after filtering
 receipts and stale consolidation, within one bounded window of 50 candidates.
 Fused knowledge leaves receipts out before either side's candidates are cut,
 and reads once more at 100 candidates (60 from each side) when filtering and
@@ -345,7 +484,7 @@ most similar memory in the namespace is below `scoring.quiet_similarity` (0.45)
 and no keyword match either shares three of the query's chosen terms (all of
 them, when it has fewer) or contains an identifier the query names, the section
 is left empty: nothing stored is about the task. The rule needs the semantic
-side, so a keyword-only fallback is never quietened. A candidate that repeats
+side. Deferred hook briefs also check keyword overlap when this rule cannot run. A candidate that repeats
 one already chosen (same title, or stored embeddings from the same model at
 least `scoring.dedup_similarity` similar, 0.85) is skipped and the slot
 refilled; `clio search` results are not de-duplicated.
@@ -364,10 +503,118 @@ injected item. Acknowledgement is atomic and retry-safe; deleted memories are
 skipped, and other valid IDs still succeed. It records every applicable attention
 reason. The input JSON is trusted local caller data, including its session ID;
 it is not a signed delivery proof. Keep the brief unchanged between selection
-and acknowledgement. Ordinary resume still records at selection time. Today's
-hooks remain compatible; core constraint suppression activates only after they
-adopt acknowledgement. Both CLI bridge ends must support the new flags; flags
-and stdin pass through unchanged.
+and acknowledgement. Ordinary resume still records at selection time.
+Both CLI bridge ends must support the flags and pass stdin through unchanged.
+
+### Automatic budgets and current evidence
+
+These limits apply to `--no-record` briefs and MCP `memory_resume` with
+`no_record: true`. Ordinary resume and deliberate search keep their own limits.
+
+| Request | Maximum items | Estimated bytes |
+|---|---:|---:|
+| Session start | 5 | 3,200 |
+| Prompt with a query | 3 | 2,000 |
+
+A smaller caller budget still applies. Clio counts the title, excerpt, reason,
+kind and ID in UTF-8 plus 128 bytes per item for formatting. A brief can be
+empty. When space is tight, Clio may shorten excerpts to keep a constraint,
+urgent work and a direct answer together. Separate text added by a hook
+falls outside these estimates.
+
+Acknowledged suggestions count towards 10,000 estimated bytes per session.
+Prompt requests skip knowledge already acknowledged at the same revision.
+After the first delivery, unrelated prompts leave the rest of the startup
+backlog alone. Urgent reminders and changed safeguards remain eligible.
+Constraints, overdue items and due reminders can exceed that session allowance
+within the request limits. An unchanged follow-up normally waits 24 hours
+after acknowledged delivery, including undated project reminders, dormant tasks and waits.
+A named ticket or a match on multiple task terms can still appear as relevant
+knowledge. Global constraints can also answer a direct project question.
+Edits or a newly due deadline can bring it back sooner. Muting hides routine
+follow-ups while preserving due reminders and overdue work.
+
+Unsolicited decisions and constraints of importance 1–4 also pause for 24 hours
+across sessions after acknowledgement. An edit, a direct task match or an
+explicit useful flag bypasses that pause. Importance 5 remains eligible. Short confirmations such as
+“yes please” skip background knowledge. Attention can still appear.
+
+Automatic task matches use the wording and type of work to rank candidates.
+For instance, a writing request can bring in a global style preference,
+a handover can favour outstanding work and a review can lead with the
+applicable rule. Unrelated conditional rules can stay quiet on a question
+about a limit. Mixed requests involving deletion retain their safeguards.
+
+A matching passage can replace a generic summary or opening paragraph.
+Clio selects up to 400 characters around the matching sentence, including
+nearby qualifications where space allows. The request budget can shorten
+it further. A matching constraint keeps its summary or opening rule. If
+the matching sentence will not fit alongside it, Clio keeps the original
+excerpt. The source stays intact.
+
+Historical questions can retrieve older evidence. Automatic knowledge skips
+muted, disputed and stale records even for historical questions. Ordinary
+resume can show warnings on historical material. Current-state questions
+exclude facts and notes at least 90 days old. For runtime questions Clio
+also excludes runtime claims at least 72 hours old. Invalid or future
+observation times cannot support a current answer. These filters leave the
+stored record unchanged.
+
+The 72-hour limit still applies to “Which build is deployed for the 2025
+tax rules?” To ask about an older release, date the deployment itself,
+for example “Which build ran before March 2026?” or “Which build shipped
+to production on 2025-11-15?”
+
+When matching privacy guidance for an image of a list, Clio distinguishes
+the people listed from the recipient. Sharing a passenger manifest with
+staff can surface the passenger rule. A contractor manifest shared with
+the same staff does not match the passenger rule.
+
+Give each observation its own `source_ref` to keep separate records.
+Reuse a `fact_key` in `metadata` for one fact in one environment.
+Automatic questions about a setting can find a newer observation by key
+even when its wording has changed. A request for history still reaches
+the earlier values. In a manual topic brief, repeated readings of the same
+key and value share one slot. Ask for a before-and-after comparison to
+see the observations separately. Clio can omit an older rate when a
+stronger dated source explicitly replaces it for the same group and
+subject. Device numbers are part of that identity. A dated build question
+accepts both “15 November 2025” and “Nov 15, 2025”. Clio can match the
+recorded observation day even if the build note omits it.
+
+A short update that identifies a build can omit the app or platform
+if current evidence identifies it unambiguously. If you
+ask for the Parcel app version and only iOS appears under that key,
+“Build 5 deployed” can update “Parcel iOS app version 4”. Even an older
+Android report under the same key makes that shorthand ambiguous.
+Use separate keys for different products and platforms.
+
+For readings with an exact `value`, put the device or place before the
+setting in the key. For example, `mac-mini.capture-limit` and
+`mac-mini.backup-limit` describe two settings on one device. A prompt
+asking about the mini’s capture limit can exclude the backup limit and
+the same setting on another machine. If both a MacBook and a MacBook Pro
+have readings, naming the MacBook alone favours the exact match. Asking
+for both models can return both readings. The desktop
+[Changing facts](guides/housekeeping.md#changing-facts)
+panel can record these observations directly.
+
+```json
+{
+  "fact_key": "worker.production.version",
+  "evidence": "runtime",
+  "observed_at": "2026-12-20T01:00:00Z"
+}
+```
+
+For comparable current claims Clio favours dated `runtime` evidence, then
+`config` or `documentation`, `user`, `observation` or `session` and finally weaker records
+or `inference`. With no `observed_at`, it uses the memory's update time.
+Only the leading candidate for a non-empty `fact_key` survives in that
+knowledge section. If equally strong observations at the same time disagree,
+Clio withholds the claim. Use `clio continuity --fact-key KEY` to inspect it.
+The labels are supplied by the writer. Verify the
+original source before acting on the result.
 
 Any-term search considers 1,000 Unicode characters and at most 12 terms. Tokens
 containing `/` are excluded, including paths and URLs. Ticket/code identifiers
@@ -575,7 +822,9 @@ clio consolidate --all --if-due
 
 The Stop hook (see `clio-hooks`) runs `clio consolidate --if-due` after each
 session that produced memories, so the consolidated document refreshes
-automatically once a project accrues enough new material.
+automatically once a project accrues enough new material. The optional
+Mac subscription adapter skips this call. Separate scheduled and explicit
+consolidation commands can still incur API charges.
 
 **Scheduling (macOS launchd):** to also refresh on a timer, drop a LaunchAgent
 at `~/Library/LaunchAgents/com.clio.consolidate.plist` and

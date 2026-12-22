@@ -50,6 +50,22 @@ disconnect.
 The optional macOS daemon is separate. It operates on a Mac's local database;
 it does not provide or maintain the Atlas MCP connection.
 
+### Recovering a broken SSH connection
+
+After a successful initialisation, the updated `clio remote-mcp` bridge
+keeps the client open if SSH drops. On the next request it tries once to
+reconnect and repeat the MCP handshake within 12 seconds. It never replays
+interrupted tool calls.
+
+- **Outcome unknown** means a write may have reached the server. Read back
+  the affected record or refresh the project review before retrying.
+- **Request was not sent** means the new call did not reach Clio. Retry
+  after connectivity returns.
+
+If the initial handshake failed, restart the MCP integration. Set
+`CLIO_MCP_RECONNECT=0` on the bridge to let a client manage reconnects.
+The desktop app already does this. A fresh read can reopen its connection.
+
 ## What belongs in Git
 
 Keep these in this repository:
@@ -85,7 +101,8 @@ installed releases and backups are host state and must not be committed.
 
 The remaining machine provisioning is not yet automated: the Ubuntu user,
 system packages, Rust toolchain, SSH policy, firewall and ONNX Runtime are
-configured directly on Atlas. The off-host backup destination is still a gap.
+configured directly on Atlas. The MacBook Pro pulls encrypted
+snapshots using the recovery jobs below.
 Do not create a second repository merely to hold a copy of those live files.
 When Atlas must be rebuildable from scratch, a second server is added, or host
 changes become regular, capture that provisioning in the existing private
@@ -405,12 +422,19 @@ default, and retains the DMG with the deployment backups. It runs locked
 installation fails or is interrupted after the previous app is moved aside,
 the installer restores that previous version.
 
-The current lockfile resolves the private `@stuntrocket/ui` package through the
-developer Mac's local Verdaccio registry. Start that existing registry before a
-`--with-app` build and stop it afterwards. A clean Mac or CI runner cannot yet
-reproduce the app build without access to the same package archive; this is
-tracked as `CLIO-REL-002` in the operational roadmap. CLI-only installs do not
-need the npm registry.
+The committed lockfile pins the private `@stuntrocket/ui` package. Use the
+existing Verdaccio registry or supply an authorised local archive for the
+`--with-app` build. Set `sha` to the full release commit and supply an absolute path.
+
+```sh
+CLIO_UI_TARBALL=/path/to/authorised-ui.tgz scripts/macos-install.sh install "$sha" --with-app
+```
+
+The installer checks a staged copy against the SHA-512 integrity value in
+`ui/package-lock.json` before adding those same bytes to the npm cache
+offline. A missing or mismatched archive stops the build. Public dependencies
+still require npm access or a populated cache. CLI-only installs need neither
+the registry nor the archive.
 
 For personal Macs, ad-hoc signing identifies the bundle consistently without
 requiring an Apple Developer certificate:
@@ -455,6 +479,32 @@ binaries from that commit.
 - If the optional app is installed, quit it fully before replacing the bundle.
 - A Mac rollback does not roll back Atlas data or settings.
 
+### Returning to the 12-attempt subscription adapter
+
+The Mac installer leaves `~/bin/clio-subscription` in place. Keep the current
+adapter if the target CLI supports its checkpoint format. The older adapter
+rejects counts above 12 **before** checking the UTC day, even after midnight.
+If the adapter itself must go back, repeat these steps on each affected Mac.
+
+1. Pause every capture hook and wait for any drain to finish. In
+   `~/Library/Application Support/clio/subscription/`, save a private copy
+   of `budget.json` (mode `0600`) if it exists. Keep the queued jobs.
+2. Set `CLIO_CAPTURE_DAILY_LIMIT` for every drain to the lowest of 12, the
+   Mac's configured limit and any existing lower override. The old adapter
+   ignores `daily-limit`. Preserve a disabled limit of zero.
+3. If the saved count exceeds 12, change only `attempts` to 12 in a private
+   temporary file in the same directory and rename it over `budget.json`
+   atomically. Keep `day` unchanged. Leave smaller counts alone. Stop on
+   malformed state. Never delete the counter or reset it to zero.
+4. Install the older adapter and run `--check-subscription` with the hook's
+   provider and override before resuming drains. A full allowance today
+   stays exhausted until midnight UTC.
+
+When upgrading again, pause drains first. If the saved and active budgets
+both belong to today (UTC), retain the higher attempt count using the same
+private atomic replacement. Never overwrite a newer day. Restore the usual
+overrides, check the effective allowance and resume drains.
+
 ## Acceptance checklist
 
 Complete this after an Atlas or client release:
@@ -495,8 +545,8 @@ roadmap item CLIO-OPS-003.
 The canonical entries, with binary paths adjusted to the install locations:
 
 ```cron
-17 * * * * $HOME/.cargo/bin/clio auto-link >> $HOME/.local/share/clio/auto-link.log 2>&1
-47 * * * * $HOME/bin/clio-healthcheck >> $HOME/.local/share/clio/healthcheck.log 2>&1
+17 * * * * HOME=/home/ubuntu /home/ubuntu/.local/bin/clio auto-link >> /home/ubuntu/.local/share/clio/auto-link.log 2>&1
+47 * * * * HOME=/home/ubuntu /home/ubuntu/.local/bin/clio-healthcheck >> /home/ubuntu/.local/share/clio/healthcheck.log 2>&1
 ```
 
 The `2>&1` on the auto-link entry is load-bearing: the CLI writes its summary and
@@ -527,17 +577,284 @@ clio-healthcheck --test
 Alerts currently go to a shared alerts channel borrowed from another application.
 CLIO-OPS-006 covers moving Clio onto its own channel.
 
-## Backup gap
+### Optional weekly project digests
 
-The deployment backup currently remains on Atlas. It protects against a bad
-release or accidental local change, but not against loss of the Atlas host,
-volume or account.
+The [working-set preview](../guides/housekeeping.md#preview-the-50-memory-working-set)
+can run against a verified snapshot before migration. It requires the new
+CLI. Keep `scoring.working_memory` disabled until the proposed changes
+have been reviewed. Update the recovery helpers on Atlas and the recovery
+Mac before migrating to schema 020 or 021.
 
-Add an encrypted, access-controlled off-host backup before treating Atlas as
-fully disaster-recoverable. The future job should copy verified standalone
-SQLite snapshots, retain multiple generations, alert on failure and exercise a
-restore periodically. Do not replicate the live database and WAL files with a
-generic file synchroniser.
+After activation, this optional crontab entry on the database host would
+refresh eligible local digests each Sunday at 05:35 in the host's time zone.
+It is separate from the Mac's read-only housekeeping schedule.
+
+```cron
+35 5 * * 0 "$HOME/.local/bin/clio" --local --db-path "$HOME/.local/share/clio/memory.db" housekeeping digest --all-projects --if-due
+```
+
+The sweep writes only the derived cache and never calls a provider.
+Read a project's current result with
+`clio --local --db-path "$HOME/.local/share/clio/memory.db" housekeeping digest --namespace project:clio --show`.
+An empty or stale selection has no current result.
+
+## Off-host backups and independent checks
+
+Deployment snapshots stay on Atlas. The following jobs are opt-in. The
+[latest release](roadmap.md) records the verified MacBook Pro deployment.
+Never synchronise the live SQLite and WAL files.
+
+Install the pair together on each participating host from the same release.
+They require Bash and Python 3.9 or later with SQLite. Keep the existing alert
+configuration private and use a dedicated Clio webhook. Each job reports a
+failure and recovery independently, with retry on the next run if delivery fails.
+Each recovery check holds a lock from sampling through notification and
+alert state publication. Its state and lock live under `~/.local/state/clio`.
+If a check cannot acquire its lock, it attempts to send a warning and exits
+without updating state.
+
+```sh
+install -d -m 700 "$HOME/bin"
+install -m 700 scripts/clio-healthcheck.sh "$HOME/bin/clio-healthcheck"
+install -m 600 scripts/clio-recovery.py "$HOME/bin/clio-recovery.py"
+```
+
+### Atlas and the recovery host
+
+Install `age` and `rclone`. Provision a private, dedicated prefix on a separate
+storage provider or host. Configure a named rclone remote on each machine and
+confirm it really leaves Atlas. A name alone cannot prove physical separation.
+Use a direct `s3`, `b2`, `sftp`, `azureblob`, `drive`, `dropbox`, `onedrive` or
+`webdav` backend. Wrappers such as `alias` and `crypt` are rejected because
+they can point back to the same host.
+Give Atlas create, read and list access. Reserve deletion for the recovery
+host. Keep the age identity on the recovery host at mode 0600 with a separate
+offline copy. Only its public recipient goes to Atlas.
+
+On each host create `~/.config/clio/recovery.env` at mode 0600. Use exported
+shell assignments. Set a PATH containing the tools if cron needs one. Supply
+only the variables for that host.
+
+| Variable | Where | Value |
+|---|---|---|
+| `CLIO_BACKUP_REMOTE` | Both | A dedicated prefix such as `vault:backups/clio`, without a trailing slash |
+| `CLIO_BACKUP_ENDPOINT` | Direct rclone routes only | Independently confirmed destination hostname for SFTP, WebDAV or custom endpoints. For a provider's built-in endpoint use `service:<type>`, for example `service:s3`. |
+| `CLIO_DB_PATH` | Atlas | Defaults to `$HOME/.local/share/clio/memory.db` |
+| `CLIO_BACKUP_RECIPIENT` | Atlas | Public age recipient beginning with `age1` |
+| `CLIO_BACKUP_IDENTITY` | Recovery host | Absolute path to the matching private identity |
+| `CLIO_BACKUP_KEEP` | Recovery host | Generations to retain when rotating, for example 30. Minimum 2 |
+| `TMPDIR` | Both | Absolute, private (0700) encrypted scratch folder with room for three database copies |
+| `CLIO_SCRATCH_DEVICE` | Both | Device number recorded while the encrypted volume is mounted |
+
+Record the number once with `python3 -c 'import os; print(os.stat(os.environ["TMPDIR"]).st_dev)'`.
+If the device changes after a restart, verify the mount before updating the
+recorded value. Do not calculate it inside the scheduled job. Recovery rejects
+a named local or wrapped rclone backend. Only isolated tests may set `CLIO_RECOVERY_LOCAL_TEST=1`.
+
+For direct uploads, set the endpoint on both machines from the recovery
+provisioning record. Clio compares the named configuration against that
+setting before uploading, checking or rotating backups. It refuses local
+addresses, SFTP command overrides, proxies configured on the SFTP backend
+and environment overrides of the selected remote. This check cannot prove
+where a remote provider physically stores its data. The Mac pull route below
+does not use this setting.
+
+For a Mac that can reach Atlas over SSH, set `CLIO_PULL_ATLAS=1` on the
+Mac instead of granting Atlas access to the destination. Install the helper
+under `~/.local/bin` on Atlas with Python 3.11 or newer, SQLite
+serialisation support and age. The Mac pins the existing SSH host key and
+supplies the public recipient. Atlas takes the online copy in locked
+process memory, validates it and pipes the bytes to age for encryption.
+The SSH account's locked memory limit must allow four times the database
+size plus 128 MiB. The helper checks the limit before copying and during
+growth. It refuses a database above 1 GiB or a failed memory lock. Check
+`ulimit -l` in a non-interactive SSH session before deploying. The helper
+keeps its lock in `/dev/shm` and removes old interrupted snapshots there.
+It waits up to five minutes if another snapshot is in progress.
+
+If Atlas uses swap, its SSH account also needs a running user systemd
+manager with the cgroup v2 memory controller delegated. The helper runs
+age in a temporary user scope with `MemorySwapMax=0` and checks the
+effective limit before age reads plaintext. The backup fails if that
+protection is unavailable. Hosts without active swap run age directly.
+Use a recipient supported by the installed version of age on Atlas.
+
+The private key stays on the Mac. This mode requires a Mac with a named local rclone backend on a separate encrypted
+volume. Use an absolute destination such as
+`vault:/Users/dannyharding/.local/share/clio-recovery/generations`. Update
+the helpers on both hosts together. The destination folder must already
+exist. After independently verifying the mounted volume, create a private
+file named `.clio-recovery-volume` inside that folder, owned by the recovery
+user at mode 0600. Its contents are the single line `clio-recovery-v1`
+with a trailing newline. Do this once at provisioning. Never recreate a
+missing marker in a scheduled job. The Mac checks the marker, folder and
+device before and after each rclone operation. The Mac sends its configured
+database path over SSH and Atlas verifies that it matches the active database.
+Set both the recipient and identity on the Mac. It verifies decryption
+before publishing each generation. Schedule all four jobs there, with no backup cron on Atlas.
+Use a separate offline copy of the identity for disaster recovery.
+
+Run the jobs manually before scheduling. Source the corresponding environment
+file, then use `$HOME/bin/clio-healthcheck` with one option per invocation.
+
+- `--backup` takes a read-only SQLite online backup, checks the independent
+  file for integrity, references, a supported schema (018 through 021),
+  stored knowledge (archived included) and working inbox, tag, link, attention, checkpoint and search queries, encrypts
+  it, uploads just the ciphertext and checks the downloaded bytes against
+  the original ciphertext digest. A transient readback failure keeps the
+  ciphertext in a private `.clio-upload-*` directory for that route under
+  scratch. A retry verifies the same generation, then takes a fresh
+  snapshot even if the earlier copy is still recent. A damaged pending file or
+  a completed readback with mismatched bytes quarantines the local
+  ciphertext for inspection and triggers one fresh attempt. Each route
+  keeps at most two quarantined files. Earlier remote copies remain untouched.
+  Generation timestamps include microseconds. Older names remain valid.
+  Settings, credentials and hooks stay out
+  of the copy. Provision those separately for recovery.
+- `--check-backup` uses the same locked private scratch directory to download
+  and check the newest ciphertext against its SHA-256 digest from outside Atlas. Missing or corrupt
+  generations, a newest snapshot older than 36 hours or a timestamp more than
+  five minutes ahead all fail. Only the drill proves that a copy decrypts.
+- `--drill` reports the age of the newest generation and tests it even if it is
+  over 36 hours old. It still rejects an invalid future timestamp. A successful
+  drill on an older copy leaves the freshness alert in place. It verifies the ciphertext
+  digest, decrypts it in a private temporary directory and repeats the
+  standalone SQLite checks. It never opens the live database or writes back.
+  Temporary files are removed on exit. After a hard stop the next locked
+  backup, check, drill or rotation clears abandoned work under `.clio-recovery-scratch`.
+  The preview scheduler does the same under `.clio-health-scratch`.
+  Reserve these two directories for the helpers. A real restore is a separate
+  human operation during a controlled outage. To test a previous copy
+  when the newest is damaged, run `python3 "$HOME/bin/clio-recovery.py" --drill "$generation"`
+  with the exact encrypted filename. Only that generation's clock is checked.
+  The healthcheck wrapper keeps separate alert state for each named drill.
+  A successful drill does not clear a failed freshness check.
+- `--rotate-backups` refuses duplicate generation names before any deletion.
+  It requires a fresh newest generation and checks both
+  newest generations as in the drill before
+  expiring older matching `clio-v1-<UTC>-<digest>.db.age` objects beyond
+  `CLIO_BACKUP_KEEP`. Other names and subdirectories are ignored. Run only
+  on a dedicated prefix with a confirmed retention policy. Mac rotation
+  checks the volume marker and removes old generations through the same
+  open directory handle.
+
+Example schedules for the two machines. Add only the lines for each role
+to its existing crontab. Retain local job output for diagnostics.
+
+```cron
+# Atlas
+10 2 * * * . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --backup
+# Independent recovery host
+35 * * * * . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --check-backup
+10 6 * * 1 . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --drill
+10 6 * * 4 . "$HOME/.config/clio/recovery.env" && "$HOME/bin/clio-healthcheck" --rotate-backups
+```
+
+### Subscription capture on a Mac
+
+This opt-in adapter covers project checkpoints from the Mac capture queue.
+The installer does not enable it. Both the Mac and remote `clio` binaries
+must support [two-stage checkpoints](../cli-reference.md#checkpoint-exact-once-session-capture).
+Sign in to `~/.local/bin/claude` with Claude.ai or `~/.local/bin/codex`
+with ChatGPT. Check the chosen sign-in and local budget from the repository
+root without sending a prompt.
+
+```bash
+CLIO_CAPTURE_PROVIDER=claude scripts/clio_subscription.py --check-subscription
+```
+
+To opt in, set these variables in the environment of the process that
+drains the queue on each Mac.
+
+| Variable | Value |
+|---|---|
+| `CLIO_BIN` | Absolute path to the executable `scripts/clio_subscription.py` in a stable checkout. |
+| `CLIO_CAPTURE_PROVIDER` | `claude` or `codex`, matching the sign-in check. |
+| `CLIO_REAL_BIN` | Optional absolute path to Clio. Defaults to `~/.cargo/bin/clio`. |
+| `CLIO_CAPTURE_DAILY_LIMIT` | Optional limit of 0–120 model attempts per UTC day for this invocation. The lower of this and the Mac account's limit applies. |
+
+Set one limit for all capture hooks on a Mac in
+`~/Library/Application Support/clio/subscription/daily-limit`. The file
+contains a single whole number from 0 to 120. With neither a file nor an
+environment setting, the default is 12. Invalid values pause capture.
+Use a regular file of at most 64 bytes. A link or named pipe pauses
+capture before a provider is contacted.
+Remove any old `CLIO_CAPTURE_DAILY_LIMIT=12` assignments from hook commands
+when moving to a higher shared limit.
+
+For example, after checking the sign-in, set the Mac's limit and confirm
+the effective allowance without making a model call.
+
+```bash
+(
+  set -e
+  umask 077
+  state="$HOME/Library/Application Support/clio/subscription"
+  tmp=$(mktemp "$state/.daily-limit.XXXXXX")
+  printf '%s\n' 30 > "$tmp"
+  mv "$tmp" "$state/daily-limit"
+  CLIO_CAPTURE_PROVIDER=codex "$HOME/bin/clio-subscription" --check-subscription
+)
+```
+
+Claude and Codex share the same counter on each Mac account. Changing the
+limit preserves attempts already used today. The counter resets at midnight
+UTC. With the updated queue, reaching the limit keeps the next job pending
+with its retries intact, even if the preceding job used the last slot. A
+session hook can try again after an hour or at midnight UTC, whichever comes
+first. A completed checkpoint can be replayed without a new model call.
+
+The queue passes the original job time to the subscription adapter in
+`CLIO_SESSION_REPORTED_AT`. Only the adapter dates a `session` reading.
+On the first retry of an older pending extraction, the adapter replaces
+any guessed session time with the queue time and saves that correction.
+If the queue first supplies the job time on a later retry, the adapter
+fills a missing session time before writing to Clio. Further retries keep
+that timestamp. An explicitly dated observation retains its own time.
+The provider never receives the queue environment.
+Update the adapter and the queue on each Mac, then check a disposable
+checkpoint and its replay. No daily limit change is required.
+
+The provider receives the prepared prompt, including redacted session
+evidence and any prior titles. The adapter accepts digests up to 128 KiB
+and prompts up to 48,000 characters. Failed model attempts count towards the
+limit. Zero pauses new model calls. Sign-in failures and exhausted limits
+pause processing without switching to a paid API. **Check provider overage
+settings separately.** A subscription sign-in cannot guarantee zero cost.
+
+If SSH fails, retry the same queued job. Clio first checks for a completed
+checkpoint. The adapter keeps unconfirmed extractions privately under
+`~/Library/Application Support/clio/subscription/` for reuse. It removes
+them on confirmation and clears entries older than 24 hours on the next
+checkpoint run.
+
+The adapter skips `consolidate --if-due`. Other commands pass through,
+including explicit consolidation, which may incur API charges. Restoring
+the previous `CLIO_BIN` resumes the original capture and billing settings.
+
+### Mac capture monitors
+
+On each Mac, configure the alert file and install the pair above.
+To use local notifications without a webhook, set `CLIO_MAC_NOTIFICATIONS=1`
+in the alert file. Notification visibility depends on macOS permissions. The
+LaunchAgent checks every 15 minutes while logged in, independently of chat
+sessions. It reads the local capture spool without retrying or editing jobs.
+It flags a missing queue, dead letters, expired 30-minute processing leases,
+25 pending captures, a capture stuck for over an hour or one dated in the
+future. A stalled capture that becomes a dead letter alerts again. Jobs waiting for a
+transcript get their usual 24 hours. For a non-default spool, supply the same
+`CLIO_CAPTURE_SPOOL` to the LaunchAgent as to the hooks.
+
+```sh
+"$HOME/bin/clio-healthcheck" --check-spool
+install -m 600 scripts/com.clio.capture-health.plist "$HOME/Library/LaunchAgents/"
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.clio.capture-health.plist"
+launchctl print "gui/$(id -u)/com.clio.capture-health"
+```
+
+Before rollout, run `python3 scripts/test_clio_recovery.py` with age, age-keygen
+and rclone installed, and `scripts/clio-healthcheck-selftest.sh`. These use
+synthetic data, a local rclone destination and a loopback webhook.
 
 ## Next automation threshold
 

@@ -30,7 +30,25 @@ pub const EVENT_FEEDBACK: &str = "feedback";
 /// The verdicts [`record_feedback`] accepts.
 pub const FEEDBACK_VERDICTS: &[&str] = &["useful", "wrong", "stale"];
 
+pub(crate) const EVENT_SUGGESTION: &str = "suggestion_preference";
+
+pub(crate) const EVENT_SUGGESTION_RATING: &str = "suggestion_rating";
+
+pub(crate) const EVENT_SUGGESTION_REFERENCE: &str = "suggestion_reference";
+
+pub(crate) const EVENT_MISSED: &str = "recall_missed";
+pub(crate) const EVENT_UNCAPTURED: &str = "capture_missed";
+pub(crate) const EVENT_REVIEW: &str = "commitment_review";
+pub(crate) const EVENT_LESSON: &str = "lesson_approved";
+
 const KNOWN_EVENT_TYPES: &[&str] = &[
+    EVENT_MISSED,
+    EVENT_UNCAPTURED,
+    EVENT_REVIEW,
+    EVENT_LESSON,
+    EVENT_SUGGESTION_REFERENCE,
+    EVENT_SUGGESTION_RATING,
+    EVENT_SUGGESTION,
     EVENT_ATTENTION_OPENED,
     EVENT_SURFACED,
     EVENT_ACKNOWLEDGED,
@@ -53,27 +71,93 @@ pub fn record_feedback(
     session_id: Option<&str>,
     actor: Option<&str>,
 ) -> Result<()> {
+    if verdict == "missed" {
+        let session = session_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+            ClioError::Validation("A missed suggestion requires a session ID.".into())
+        })?;
+        return db_miss(conn, memory_id, session, actor);
+    }
+    record_feedback_with_receipt(conn, memory_id, verdict, session_id, actor, None)
+}
+
+fn db_miss(conn: &Connection, id: &str, session: &str, actor: Option<&str>) -> Result<()> {
+    crate::db::with_savepoint(conn, "report_miss", || {
+        let memory = crate::repository::get_raw(conn, id)?;
+        let shown: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_events WHERE event_type='surfaced'
+             AND actor='resume:ack' AND memory_id=?1 AND session_id=?2
+             AND json_extract(metadata_json,'$.memory_updated_at')=?3)",
+            params![id, session, memory.updated_at],
+            |r| r.get(0),
+        )?;
+        if shown
+            || !crate::prompt::valid_now(&memory, time::OffsetDateTime::now_utc())
+            || memory.knowledge_state.warning().is_some()
+            || crate::quality::muted(conn, id)?
+        {
+            return Err(ClioError::Conflict(
+                "Only a current revision absent from this session can be marked missed.".into(),
+            ));
+        }
+        record_event(
+            conn,
+            &EventInput {
+                idempotency_key: Some(format!("missed:{id}:{}:{session}", memory.updated_at)),
+                memory_id: Some(id.into()),
+                namespace: Some(memory.namespace),
+                session_id: Some(session.into()),
+                actor: actor.map(String::from),
+                event_type: EVENT_MISSED.into(),
+                metadata: serde_json::json!({"memory_updated_at": memory.updated_at}),
+                ..Default::default()
+            },
+        )?;
+        Ok(())
+    })
+}
+
+pub(crate) fn record_feedback_with_receipt(
+    conn: &Connection,
+    memory_id: &str,
+    verdict: &str,
+    session_id: Option<&str>,
+    actor: Option<&str>,
+    receipt: Option<&str>,
+) -> Result<()> {
     if !FEEDBACK_VERDICTS.contains(&verdict) {
         return Err(ClioError::Validation(format!(
             "verdict must be one of {}",
             FEEDBACK_VERDICTS.join(", ")
         )));
     }
-    let memory = crate::repository::get_raw(conn, memory_id)?;
-    record_event(
-        conn,
-        &EventInput {
-            idempotency_key: session_id.map(|s| format!("feedback:{memory_id}:{s}")),
-            memory_id: Some(memory.id),
-            namespace: Some(memory.namespace),
-            actor: actor.map(String::from),
-            session_id: session_id.map(String::from),
-            event_type: EVENT_FEEDBACK.into(),
-            reason: Some(verdict.into()),
-            ..EventInput::default()
-        },
-    )?;
-    Ok(())
+    crate::db::with_savepoint(conn, "feedback", || {
+        let memory = crate::repository::get_raw(conn, memory_id)?;
+        let mut metadata = serde_json::json!({ "memory_updated_at": memory.updated_at });
+        if let Some(receipt) = receipt {
+            metadata["delivery_id"] = receipt.into();
+        }
+        let event = record_event(
+            conn,
+            &EventInput {
+                idempotency_key: session_id.map(|s| format!("feedback:{memory_id}:{s}")),
+                memory_id: Some(memory.id),
+                namespace: Some(memory.namespace.clone()),
+                actor: actor.map(String::from),
+                session_id: session_id.map(String::from),
+                event_type: EVENT_FEEDBACK.into(),
+                reason: Some(verdict.into()),
+                metadata,
+                ..EventInput::default()
+            },
+        )?;
+        if event.is_some() && verdict != "useful" {
+            conn.execute(
+                "UPDATE namespace_state SET generation = generation + 1, updated_at = ?1 WHERE namespace = ?2",
+                params![now_utc(), memory.namespace],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Input for one event record.

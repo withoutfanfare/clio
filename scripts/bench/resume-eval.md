@@ -19,6 +19,197 @@ scripts/bench/resume-eval.py run --private "$PRIV" --arms "$PRIV/arms.json" --ru
 Python standard library only. No paid model calls: capture is forced off and the
 script refuses any embedding provider other than the local model.
 
+## Offline quality comparison
+
+Use `quality-eval.py` for a quick regression check before replaying private
+prompts. Save the baseline binary **before** changing the code. Run the
+following commands from the checkout root in the same shell.
+
+```sh
+work=$(mktemp -d)
+cargo build --locked -p clio-cli
+cp target/debug/clio "$work/before"
+python3 -B scripts/bench/quality-eval.py --clio "$work/before" --output "$work/baseline.json"
+
+# After the change
+cargo build --locked -p clio-cli
+python3 -B scripts/bench/quality-eval.py --clio target/debug/clio \
+  --baseline "$work/baseline.json" --output "$work/candidate.json"
+```
+
+The renderer includes numbered feedback instructions when a deferred brief
+supplies a receipt. Their characters count towards context cost. The benchmark
+never sends ratings. Rerun both binaries after changing the renderer.
+
+Each run creates an isolated synthetic database with embeddings and capture
+disabled. The 250 cases include 215 answerable questions and 35 where
+Clio should stay quiet. The 50 held-out cases use different project names
+but share question templates. The empty-context control makes no model calls.
+
+Compare `total`, `category`, `split` and `comparison`. The runner rejects
+incompatible fixtures or incomplete baseline results and requires new output
+paths. `hit` checks whether the expected text appears at startup or on the
+prompt after acknowledging the items rendered at startup. `top_hit` checks
+the complete answer in the first item of a separate prompt before acknowledgement. `useful_fraction` is hits divided by items shown.
+It measures retrieval against the fixture, never a person's judgement.
+Timings include local CLI startup and exclude the remote bridge.
+
+### Capture and recall checks on 21 December 2026
+
+Save the original executable before editing. Run both executables against
+the same examples. The new suite tests the CLI locally with an empty
+temporary store, prepared captures and no provider. An older build can
+exit non-zero when an example fails.
+
+```sh
+python3 -B scripts/bench/efficacy-eval.py --clio "$work/before"
+python3 -B scripts/bench/efficacy-eval.py --clio target/debug/clio
+python3 -B scripts/verify-app-contracts.py
+```
+
+A second comparison used a frozen copy of the Atlas store with 36,732
+memories and matching embeddings. Twelve paraphrases asked for the two
+subscription allowances. A hit needed both values in the same excerpt.
+The old source column counts the separate superseded decision. A note
+which clearly explains a historical limit can still mention it.
+
+| Stage | Both values | First item | Old source | Unrelated deletion rule | Other questions | Original 13 examples |
+|---|---:|---:|---:|---:|---:|---:|
+| Before, `47a0016` | 0/12 | 0/12 | 4 | 12 | 5/6 | 3/13 |
+| Select a passage | 11/12 | 9/12 | 4 | 12 | 6/6 | 5/13 |
+| Resolve changing facts | 11/12 | 11/12 | 0 | 12 | 6/6 | 9/13 |
+| Filter automatic capture | 11/12 | 11/12 | 0 | 12 | 6/6 | 11/13 |
+| Rank by task | 12/12 | 12/12 | 0 | 0 | 6/6 | 13/13 |
+| Add recall checks and harden safeguards | 12/12 | 12/12 | 0 | 0 | 6/6 | 13/13 |
+
+The old build already found the source in 11 of 12 cases. The answer
+was often further down the page. Combined excerpt length fell from
+7,926 to 5,606 characters. The checks also covered the prior allowance,
+retries, deployed version, roadmap location, ordinary memory cap and
+earlier recommendations. A further twelve phrasings informed tuning.
+They are regression examples, not an independent estimate of accuracy.
+
+Nine task examples were added during development. With all 22, the saved
+binary passed 5 and the new one passed 22. Both passed 28 handover and
+250 retrieval cases, including 35 correct silences and no stale or
+wrong-workspace suggestions. Both rendered 77,602 characters with the
+updated hook instructions. Private questions stay outside this repository.
+
+Reclassifying the 842 captures from 14–20 December on the isolated copy
+retained 840, including all 133 explicitly marked commitments. Two
+unaccepted recommendations were excluded. Importance 4–5 fell from
+576/842 (68.4%) to 368/840 (43.8%). This tests the deterministic filter
+on previous outputs. It does not measure the revised extraction prompt or
+prove that different priorities improve live usefulness. No stored record
+was reclassified. Compare rated coverage, usefulness, incomplete excerpts
+and confirmed gaps across complete weeks in **Memory health**.
+
+### Review regression checks on 21 December 2026
+
+Both `daa8fe0` and the revised code passed all 28 handover cases. After
+rotating the five fact and silence templates across projects, both builds
+passed the same 250 retrieval cases, including all 50 held out. Both
+returned 215 complete answers, 210 first, and stayed quiet 35 times.
+Neither returned stale or wrong-workspace results. Both rendered 77,822
+characters. The revised fixture digest is
+`81dbb13f6f973837c82e536e675e43b8370bf6940824c2d5ecbca7dcd85bfa39`.
+
+The 250 questions do not cover all the examples from the review.
+Additional Rust tests exercise privacy fields, staff manifests, dated
+and current deployments, product and platform matches, and a checklist
+that still applies when a schema becomes obsolete.
+
+### Project continuity comparison on 20 December 2026
+
+Run the two suites against the same binaries. The smaller one uses only
+disposable local databases and returns a non-zero status for any failed case.
+
+```sh
+python3 -B scripts/bench/continuity-eval.py --clio "$work/before"
+python3 -B scripts/bench/continuity-eval.py --clio target/debug/clio
+```
+
+The baseline was built from `988197c` and the candidate from `f151054`,
+both with `--no-default-features`. The larger comparison used the same
+rating instructions for both builds, fixture
+`0fdeb6e819aaa1c1b3bdd1d9197c5afd662a8ee3d9f0fa755d21504cd723c677`.
+
+| Measure | Baseline | Candidate |
+| --- | ---: | ---: |
+| Current facts, history and scope, automatic | 8/12 | 12/12 |
+| Records without fact keys, automatic | 5/8 | 8/8 |
+| Records without fact keys, ordinary resume | 2/8 | 8/8 |
+| Existing retrieval suite | 250/250 | 250/250 |
+| Expected answer first | 210/215 | 210/215 |
+| Correctly silent | 35/35 | 35/35 |
+| Rendered characters in the existing suite | 77,822 | 77,822 |
+| Startup p95 in one sequential run | 11.36 ms | 10.73 ms |
+| Prompt p95 in one sequential run | 13.80 ms | 13.86 ms |
+
+The first twelve questions include eight from a separate reviewer. Eight
+more questions run in both modes. The fixtures were visible while tuning,
+so these are regression checks. They test which evidence the agent sees.
+They cannot establish live usefulness, answer accuracy or a speed change.
+Use the [four-week comparison](../../docs/guides/housekeeping.md#weekly-recall)
+to check real delivery coverage, ratings and repeated suggestions.
+
+### Local comparison on 20 December 2026
+
+The previous build was frozen at `6c0682b`. Both runs used fixture
+`e06c5a4ebc2cc8ae0badf39d987625dbcbc09f4f807aaf7acf4f1797ec998aaa`.
+The empty control supplied zero answers and stayed silent on all 35 negatives.
+
+| Measure | Previous | Revised |
+| --- | ---: | ---: |
+| Expected answer shown | 215/215 | 215/215 |
+| Expected answer first | 150/215 | 210/215 |
+| First on held-out project names | 30/43 | 42/43 |
+| Correctly silent | 14/35 | 35/35 |
+| Cases showing a stale answer | 8 | 0 |
+| Cross-workspace results | 0 | 0 |
+| Items shown | 666 | 225 |
+| Total rendered characters | 124,930 | 45,728 |
+| Prompt latency, 95th percentile | 17.98 ms | 22.63 ms |
+
+Run both binaries through the same evaluator and renderer. Changing
+either script invalidates saved baselines, even with identical fixtures.
+
+The CI command adds `--check`. It requires all 250 cases, every expected
+answer, at least 95% first-place accuracy and 95% silence, at least 80%
+answer hits per item, and no stale or wrong-workspace results. Timing
+varies by machine and is reported separately.
+
+A [second set of 29 conversational questions](../../crates/clio-core/tests/conversation.rs)
+was written independently and then used to correct regressions. With keywords
+alone, both builds retrieved all required evidence for 22 of 25 questions.
+With the local MiniLM model, complete answers rose from 22 to 24 of 25.
+One paraphrase about obscuring personal details still returned nothing.
+All four negative cases stayed quiet with the revised build in both modes.
+
+A follow-up replay against the same questions compared `10396a2` with the
+redaction fix. With local MiniLM, automatic recall went from 24 to 25
+complete matches out of 25, with no extra items. With keywords alone it
+went from 22 to 23, with one extra item in both builds. All four negative
+cases stayed quiet and neither mode crossed workspace boundaries. This is
+a regression check on a known miss. The retry only runs after an empty
+automatic match and requires evidence about hiding details before sharing
+an image of a list of people. Explicit search thresholds are unchanged.
+
+For independent evidence from everyday use, compare [Weekly recall](../../docs/guides/housekeeping.md#weekly-recall)
+with its rating coverage and delivery counts.
+
+### Desktop exercise
+
+To regenerate the desktop comparison, use the two binaries to render nine
+synthetic cases. Check the generated questions and their answer alternatives
+in `ui/src/components/QualityTrial.vue` before updating the bundled fixture.
+
+```sh
+python3 -B scripts/bench/quality-eval.py --clio target/debug/clio \
+  --trial-before "$work/before" --output "$work/qualityTrial.ts"
+diff -u ui/src/utils/qualityTrial.ts "$work/qualityTrial.ts"
+```
+
 ## The private directory
 
 Prompts, labels, snapshots and results are private data. They live in one
@@ -98,6 +289,7 @@ An arm is a binary plus how the query is prepared. `--arms` is a JSON list:
 | `session` | `hook` arms: `true` also replays each prompt's `followups` through the hook's gates (minimum length, same topic as before, already shown) and adds the whole-session table. |
 | `snapshot` | A directory holding an altered copy of the snapshot (`memory.db`, `clio-settings.json`) for this arm, to compare stores rather than builds; for example one built by `topic-notes.py build`. Labels and descriptions look there for memories the default snapshot lacks. |
 | `min_chars` | `hook` arms: the hook's minimum prompt length. 12 before 17 Nov 2026, 40 after. Applies to the first prompt too; omit it and every first prompt is asked. |
+| `short_identifiers` | `hook` arms: `true` also asks a prompt below `min_chars` when it names an identifier such as `CLIO-42`, as the hook has since 18 Dec 2026. Default `false`. |
 
 ### Whole sessions
 

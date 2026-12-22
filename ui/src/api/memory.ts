@@ -26,6 +26,7 @@ import type {
   RecentEntry,
   RememberInput,
   ReviewItem,
+  ReviewGroup,
   ReviewEditsInput,
   RestoreResult,
   SuggestionResult,
@@ -419,14 +420,22 @@ export async function inboxList(): Promise<ReviewItem[]> {
   return invoke<ReviewItem[]>("cmd_inbox_list");
 }
 
-export async function inboxApprove(reviewId: string): Promise<Memory> {
-  return invoke<Memory>("cmd_inbox_approve", { reviewId });
+export async function inboxGroups(proposalCursor?: string, reviewId?: string): Promise<ReviewGroup[]> {
+  return invoke<ReviewGroup[]>("cmd_inbox_groups", { proposalCursor, reviewId });
 }
 
-export async function inboxReject(reviewId: string): Promise<ReviewItem> {
-  return invoke<ReviewItem>("cmd_inbox_reject", { reviewId });
+export async function inboxResolve(reviewId: string, decision: "same" | "supersede" | "separate", revision: string): Promise<Memory> {
+  return invoke<Memory>("cmd_inbox_resolve", { reviewId, decision, revision });
 }
 
-export async function inboxEdit(reviewId: string, edits: ReviewEditsInput): Promise<ReviewItem> {
-  return invoke<ReviewItem>("cmd_inbox_edit", { reviewId, ...edits });
+export async function inboxApprove(reviewId: string, expectedRevision: string): Promise<Memory> {
+  return invoke<Memory>("cmd_inbox_approve", { reviewId, expectedRevision });
+}
+
+export async function inboxReject(reviewId: string, revision: string): Promise<ReviewItem> {
+  return invoke<ReviewItem>("cmd_inbox_reject", { reviewId, revision });
+}
+
+export async function inboxEdit(reviewId: string, edits: ReviewEditsInput, expectedRevision: string): Promise<ReviewItem> {
+  return invoke<ReviewItem>("cmd_inbox_edit", { reviewId, ...edits, expectedRevision });
 }

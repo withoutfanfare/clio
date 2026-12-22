@@ -62,16 +62,35 @@ repeat it with an appropriate `--batch-size` until every memory is refreshed.
 | `model` | string | `"gpt-4o-mini"` | Classification model |
 | `review_threshold` | float? | `null` | Confidence below this routes to review queue; `null` disables review |
 
-Three capture limits are fixed in code and are not settings: one distillation
-keeps at most 3 knowledge items, with explicit commitments extending the total
-to 5 items plus a receipt (`capture::MAX_KNOWLEDGE_ATOMS`); one session keeps
-at most 5 knowledge items across all its checkpoints, not counting receipts or
-explicit commitments (`checkpoint::SESSION_KNOWLEDGE_BUDGET`);
-and a point-in-time status note is not stored unless it resolves a follow-up,
-in which case it is given a `valid_until` 30 days after it is stored
-(`capture::STATUS_LIFETIME_DAYS`). Receipts are not stored either.
-Only reads that exclude expired memories honour it; see the `memories`
-semantic rules in `schema.md` for which do.
+Capture defaults to silence for routine sessions and unchanged recurring work.
+The prompt asks for new knowledge, corrections, outstanding commitments and
+completion evidence. Receipts and ordinary status notes belong in project logs.
+Older responses containing them still parse, but storage skips them.
+
+One distillation retains up to three knowledge items. Explicit commitments
+can extend the total to five (`capture::MAX_KNOWLEDGE_ATOMS`). A session has a
+budget of five new knowledge items across checkpoints, including pending and
+edited proposals (`checkpoint::SESSION_KNOWLEDGE_BUDGET`). Repeat sightings,
+explicit commitments and the first piece of evidence per known open or
+snoozed follow-up in a session do not use this budget. The follow-up must
+belong to the same workspace or be global. Both checkpoints and
+`clio distill` record stored evidence as a `resolution_candidate` for human
+review. The follow-up stays open or snoozed. Completion evidence marked
+`status` expires after 72 hours. Temporary diagnostic evidence marked `debug`
+expires after 14 days. Missing or unknown lifetimes default to `durable`.
+Decisions, preferences, constraints, tasks and records with attention stay
+durable. These limits apply to new distillations and checkpoints. Existing
+expiry dates are unchanged.
+
+When `clio distill` receives a source reference, each item keeps its original
+position in the model response. Retrying the same response preserves that
+reference even if Clio now skips an earlier item.
+
+An exact repeat records a sighting. A wording variant explicitly confirmed
+as the same fact can also record a sighting while the reviewed version stays
+current. Changes to a matching topic are proposed for review. Changed numbers
+or negative wording can flag a possible conflict. No such flag automatically
+replaces existing knowledge.
 
 ## API key resolution
 
@@ -143,6 +162,7 @@ unless the app also implements their full validation and recovery workflows.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
+| `working_memory` | bool | `false` | Restrict routine project recall to up to 50 working memories plus protected knowledge. Enables project digests. |
 | `decay_lambda` | float | `0.01` | Exponential decay rate (0.0 = disabled, 0.01 = 75% at 30 days) |
 | `access_boost_weight` | float | `0.1` | Weight for access frequency boost (0.0 = disabled) |
 | `min_similarity` | float | `0.35` | Lowest cosine similarity a semantic search result may have. Weaker matches are dropped, so an unrelated query returns nothing rather than the least-bad guess. `0.0` disables the floor |
@@ -154,6 +174,29 @@ unless the app also implements their full validation and recovery workflows.
 | `quiet_similarity` | float | `0.45` | Fused retrieval returns nothing for a namespace when the most similar memory in it is below this cosine similarity **and** no keyword match either shares three of the query's chosen terms (all of them, when the query has fewer) or contains an identifier the query names. Any-word matching always finds something; with nothing close in meaning and no agreement between the query's words, that something is noise. An exact identifier match is never quietened. One agreeing match opens the gate for every match in that namespace; keeping only the matches that agree on their own account was measured and scored worse. The rule needs the semantic side to have run and compared at least one memory: with `fusion` off, a missing backend, a failed embedding, an overrun budget or a store without embeddings, nothing is quietened. `0.0` switches the rule off |
 | `dedup_similarity` | float | `0.85` | While a resume brief chooses its Relevant knowledge, a candidate is skipped when its stored embedding is at least this similar to an item already chosen, and the next candidate takes the slot. Uses stored vectors only, and compares them only when the same model produced both. Where the two have no vectors to compare (one has none, or it is unreadable, or the models differ), the same title makes a copy; a shared title does not when the vectors disagree, because different facts are often filed under one heading. Applies to the brief's Relevant knowledge, not to `memory_search` or `clio search` results. `0.0` keeps copies |
 | `importance_clamp` | float | `3.0` | Bound on how far importance moves a ranking score. The importance multiplier is `importance / 3` (0.33 for importance 1, 1.67 for importance 5); it is clamped to `1/x ..= x`. `3.0` leaves it whole, `1.25` holds it to 0.8–1.25, `1.0` (or less) ignores importance. Applies wherever the composite score is used: keyword recall, recent listings and semantic results. Has no effect when `decay_lambda` is `0.0`, which disables the whole composite |
+
+### Project working memory
+
+Review the [private preview](../guides/housekeeping.md#preview-the-50-memory-working-set)
+before enabling `scoring.working_memory` on the database host. Turning the
+setting off restores unrestricted routine recall. Neither transition rewrites
+the original memories. The switch alone never schedules work or calls a model.
+
+With the switch on, unqueried recall, background resume sections and project
+briefs use the working set. A text query can still find long-term knowledge.
+The cap applies per `project:` namespace before sorting and pagination.
+Tasks, constraints, preferences, open or snoozed follow-ups and the project
+consolidation stay eligible outside the cap. A shared `pinned` tag or
+`metadata.pinned: true` also protects a record. Desktop-only pins remain
+local to their browser storage.
+
+Clio ranks ordinary records by update time, adjusting by seven days per
+importance point above or below three. A deliberate read in the last 14
+days on this revision substitutes the read time plus 14 days. A useful
+verdict adds 30 days. Records flagged wrong or stale rank behind others.
+Feedback applies only to the reviewed revision. Automatic briefs never
+count as deliberate reads. The normal result ordering still applies
+within the selected tier.
 
 ## daemon
 

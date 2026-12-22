@@ -360,6 +360,12 @@ async function createProject() {
         </svg>
         Review inbox
       </SSidebarLink>
+      <SSidebarLink :active="router.currentRoute.value.name === 'memory-health'" @click="router.push({ name: 'memory-health' })">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M1 8h3l2.5-5 3 10 2.5-5h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        Memory health
+      </SSidebarLink>
       <SSidebarLink @click="goToStats">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
           <rect x="2" y="9" width="3" height="5" rx="0.5" stroke="currentColor" stroke-width="1.2"/>
@@ -617,6 +623,7 @@ async function createProject() {
 /* Sidebar link overrides — fix icon shrinking, add gap, improve readability */
 .panel-nav :deep(button),
 .panel-footer :deep(button) {
+  flex-shrink: 0;
   gap: var(--space-2);
   padding-top: 10px;
   padding-bottom: 10px;
@@ -700,6 +707,8 @@ async function createProject() {
 
 /* ── Footer ── */
 .panel-footer {
+  max-height: 60%;
+  overflow-y: auto;
   margin-top: auto;
   padding-top: var(--space-3);
   border-top: 1px solid var(--color-border-subtle);

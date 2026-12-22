@@ -2,6 +2,7 @@
 import { ref, computed, watch, nextTick, onUnmounted, onMounted } from "vue";
 import { SButton, SFormField, SInput, SBadge, SDropdownMenu } from "@stuntrocket/ui";
 import type { SDropdownMenuItem } from "@stuntrocket/ui";
+import { useKnowledgeWarning } from "@/utils/memoryPresentation";
 import { useMemoryStore } from "@/stores/memories";
 import { useAutoSave } from "@/composables/useAutoSave";
 import TagInput from "./TagInput.vue";
@@ -11,6 +12,7 @@ import LinkList from "./LinkList.vue";
 import { copyToClipboard, downloadMarkdown } from "@/utils/memoryExport";
 
 const store = useMemoryStore();
+const warning = useKnowledgeWarning(() => store.drawerMemory);
 
 const availableTags = computed(() => {
   const stats = store.currentStats;
@@ -342,6 +344,10 @@ function formatDate(iso: string): string {
 
         <p v-if="recoveryError" class="save-error" role="alert">{{ recoveryError }}</p>
         <div class="drawer-body" :inert="deleting">
+          <strong v-if="warning">
+            {{ warning }}
+            <span v-if="store.drawerMemory?.superseded_by">Replacement {{ store.drawerMemory.superseded_by }}</span>
+          </strong>
 
           <input
             v-model="editTitle"

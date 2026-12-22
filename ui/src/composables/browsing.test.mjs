@@ -96,7 +96,7 @@ test('poll and load-more failure retain loaded data and show an error', async t 
 });
 
 test('pins beyond the first page resolve by full ID, respect scope and expiry and do not refetch every poll', async t => {
-  const pins = [row('older'), row('elsewhere', { namespace: 'other' }), row('expired', { valid_until: '2020-01-01T00:00:00Z' }), row('archived', { archived_at: '2025-01-01T00:00:00Z' })];
+  const pins = [row('older'), row('replaced', { knowledge_state: 'superseded' }), row('elsewhere', { namespace: 'other' }), row('expired', { valid_until: '2020-01-01T00:00:00Z' }), row('archived', { archived_at: '2025-01-01T00:00:00Z' })];
   localStorage.setItem('clio-pinned-ids', JSON.stringify(pins.map(item => item.id)));
   let gets = 0;
   const store = setup(t, (command, args) => {
@@ -112,8 +112,62 @@ test('pins beyond the first page resolve by full ID, respect scope and expiry an
   assert.deepEqual(store.navigableItems.map(item => item.id), ['older', 'first']);
   await store.loadRecent(true);
   await store.refreshPins();
-  assert.equal(gets, 4);
-  assert.equal(store.pinnedIds.length, 4);
+  assert.equal(gets, 5);
+  assert.deepEqual(store.pinnedIds, ['older', 'elsewhere', 'expired', 'archived']);
+  assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), store.pinnedIds);
+});
+
+test('a pin that disappears on poll is withheld until a new read confirms it, even across an older in-flight refresh', async t => {
+  const pending = [];
+  let records = [row('before')];
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['before']));
+  const store = setup(t, command => {
+    if (command === 'cmd_recent') return page(records);
+    return new Promise(resolve => pending.push(resolve));
+  });
+  await store.loadRecent();
+  pending.shift()(row('before'));
+  await store.refreshPins();
+  assert.equal(store.pinnedItems.length, 1);
+  const older = store.refreshPins(true);
+  records = [row('replacement')];
+  await store.loadRecent(true);
+  assert.deepEqual(store.pinnedItems, []);
+  pending.shift()(row('before'));
+  await older;
+  assert.deepEqual(store.pinnedItems, []);
+  pending.shift()(row('before', { knowledge_state: 'superseded' }));
+  await store.refreshPins();
+  assert.deepEqual(store.pinnedIds, []);
+  assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), []);
+});
+
+test('a failed preference write reports the unsaved pin change and completes the refresh', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['replaced', 'kept']));
+  const store = setup(t, (_command, { memoryId }) => row(memoryId, { knowledge_state: memoryId === 'replaced' ? 'superseded' : 'current' }));
+  const write = localStorage.setItem;
+  localStorage.setItem = () => { throw new Error('quota'); };
+  t.after(() => { localStorage.setItem = write; });
+  await store.refreshPins();
+  assert.deepEqual(store.pinnedIds, ['kept']);
+  assert.match(store.pinError, /could not be saved/);
+});
+
+test('a superseded pin frees a slot at the limit and a failed lookup keeps its slot', async t => {
+  const ids = Array.from({ length: 25 }, (_, i) => String(i));
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(ids));
+  const store = setup(t, (_command, { memoryId }) => {
+    if (memoryId === '1') throw new Error('offline');
+    return row(memoryId, { knowledge_state: memoryId === '0' ? 'superseded' : 'current' });
+  });
+  await store.refreshPins();
+  assert.equal(store.pinnedCount, 24);
+  assert.ok(store.isPinned('1'));
+  store.togglePin('replacement');
+  assert.equal(store.pinnedCount, 25);
+  assert.ok(store.isPinned('replacement'));
+  assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), [...ids.slice(1), 'replacement']);
+  await store.refreshPins();
 });
 
 test('Archive rejects active entries from an older backend instead of mislabelling them', async t => {
@@ -291,4 +345,205 @@ test('late activity cannot replace the current project activity', async t => {
   requests[1]([{namespace:'new'}]);await current;
   requests[0]([{namespace:'old'}]);await old;
   assert.deepEqual(store.recentActivity,[{namespace:'new'}]);
+});
+
+for (const kept of [[], ['kept']]) {
+  test(`retry a failed pin removal with ${kept.length} remaining pins`, async t => {
+    localStorage.setItem('clio-pinned-ids', JSON.stringify(['old', ...kept]));
+    const store = setup(t, (_command, { memoryId }) => row(memoryId, {
+      knowledge_state: memoryId === 'old' ? 'superseded' : 'current',
+    }));
+    const write = localStorage.setItem;
+    localStorage.setItem = () => { throw new Error('quota'); };
+    t.after(() => { localStorage.setItem = write; });
+    await store.refreshPins();
+    await store.refreshPins();
+    assert.match(store.pinError, /could not be saved/);
+    localStorage.setItem = write;
+    await store.refreshPins();
+    assert.equal(store.pinError, null);
+    assert.deepEqual(JSON.parse(localStorage.getItem('clio-pinned-ids')), kept);
+  });
+}
+
+test('a newer pin lookup removes a superseded memory from an older active list', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['old']));
+  const store = setup(t, (command, { memoryId }) => {
+    if (command === 'cmd_recent') return page([row('old'), row('current')]);
+    return row(memoryId, { knowledge_state: 'superseded' });
+  });
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.deepEqual(store.items.map(item => item.id), ['current']);
+  assert.equal(store.total, 1);
+  assert.equal(store.navigableItems.some(item => item.id === 'old'), false);
+});
+
+test('a delayed active page cannot restore a pin already confirmed as replaced', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['old']));
+  let finish;
+  const store = setup(t, (command, { memoryId }) => {
+    if (command === 'cmd_recent') {
+      if (finish) return page([row('replacement')]);
+      return new Promise(resolve => { finish = resolve; });
+    }
+    return row(memoryId, { knowledge_state: 'superseded' });
+  });
+  const pending = store.loadRecent();
+  await store.refreshPins();
+  finish(page([row('old')]));
+  await pending;
+  assert.deepEqual(store.items.map(item => item.id), ['replacement']);
+  assert.equal(store.total, 1);
+  assert.equal(store.canLoadMore, false);
+});
+
+test('explicit refresh rechecks a pin outside the loaded page even inside the poll window', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['older']));
+  let state = 'current';
+  const store = setup(t, command => command === 'cmd_recent'
+    ? page([row('first')]) : row('older', { knowledge_state: state }));
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.equal(store.pinnedItems.length, 1);
+  state = 'superseded';
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.deepEqual(store.pinnedIds, []);
+  assert.deepEqual(store.pinnedItems, []);
+});
+
+test('a pin replacement during search retries and caches only the fresh results', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['old']));
+  const queries = [];
+  let finish;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') return row('old', { knowledge_state: 'superseded' });
+    queries.push(args.query);
+    if (finish) return page([row('replacement')]);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const pending = store.searchMemories('query');
+  await store.refreshPins();
+  finish(page([row('old')]));
+  await pending;
+  await store.searchMemories('query');
+  assert.deepEqual(queries, ['query', 'query']);
+  assert.deepEqual(store.items.map(item => item.id), ['replacement']);
+  assert.equal(store.loading, false);
+});
+
+test('a newer search or namespace cancels a stale retry', async t => {
+  const queries = [];
+  let finish;
+  const store = setup(t, (_, args) => {
+    queries.push(args.query);
+    if (args.query === 'fresh') return page([row('latest')]);
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const stale = store.searchMemories('stale');
+  store.invalidateSearchCache();
+  await store.searchMemories('fresh');
+  finish(page([row('old')]));
+  await stale;
+  assert.deepEqual(store.items.map(item => item.id), ['latest']);
+  const other = store.searchMemories('other');
+  store.invalidateSearchCache();
+  store.setNamespace('different');
+  finish(page([row('old')]));
+  await other;
+  assert.deepEqual(queries, ['stale', 'fresh', 'other']);
+  assert.deepEqual(store.items, []);
+  assert.equal(store.loading, false);
+});
+
+test('saved pins load even when the recent list request fails', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['older']));
+  let gets = 0;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') { gets++; return row(args.memoryId); }
+    throw new Error('Recent list unavailable');
+  });
+  await store.loadRecent();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(store.error, /Recent list unavailable/);
+  assert.deepEqual(store.pinnedItems.map(item => item.id), ['older']);
+  assert.equal(gets, 1);
+});
+
+test('cold startup resolves saved pins before the list without a second pin lookup', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['saved']));
+  let finish;
+  let gets = 0;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') { gets++; return row(args.memoryId); }
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const loading = store.loadRecent();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.loading, true);
+  assert.deepEqual(store.pinnedItems.map(item => item.id), ['saved']);
+  finish(page([row('recent')]));
+  await loading;
+  assert.equal(gets, 1);
+});
+
+test('returning to Active inside the cooldown still detects a replaced pin', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['saved']));
+  let replaced = false;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') return row(args.memoryId, { knowledge_state: replaced ? 'superseded' : 'current' });
+    return { ...page([]), archived_only: args.archivedOnly };
+  });
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.equal(store.pinnedItems.length, 1);
+  await store.setCollection('archive');
+  await store.refreshPins();
+  replaced = true;
+  await store.setCollection('active');
+  await store.refreshPins();
+  assert.deepEqual(store.pinnedIds, []);
+  assert.deepEqual(store.pinnedItems, []);
+});
+
+test('a warm Home refresh starts a single pin lookup before the list returns', async t => {
+  localStorage.setItem('clio-pinned-ids', JSON.stringify(['saved']));
+  let reads = 0;
+  let finish;
+  let hold = false;
+  const store = setup(t, (command, args) => {
+    if (command === 'cmd_get') {
+      reads++;
+      return row(args.memoryId, { title: 'Version ' + reads });
+    }
+    if (hold) return new Promise(resolve => { finish = resolve; });
+    return page([row('first')]);
+  });
+  await store.loadRecent();
+  await store.refreshPins();
+  assert.equal(reads, 1);
+  hold = true;
+  const pending = store.loadRecent();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.pinnedItems[0].title, 'Version 2');
+  finish(page([row('first')]));
+  await pending;
+  await store.refreshPins();
+  assert.equal(reads, 2);
+});
+
+test('a late superseded pin reloads the active page and its replacement total', async t => {
+  localStorage.setItem('clio-pinned-ids', '["old"]');
+  let finish;
+  let pages = 0;
+  const store = setup(t, (_, args) => args.memoryId
+    ? new Promise(resolve => { finish = resolve; })
+    : page([row(++pages === 1 ? 'old' : 'new')]));
+  await store.loadRecent();
+  finish(row('old', { knowledge_state: 'superseded' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(store.items.map(item => item.id), ['new']);
+  assert.equal(store.total, 1);
+  assert.equal(pages, 2);
 });

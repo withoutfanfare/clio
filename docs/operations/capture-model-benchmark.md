@@ -245,3 +245,41 @@ Still failing on the new release:
 
 No explicit-commitment label appeared in any call, so the allowance of five is
 not being used as a quota on these cases.
+
+## December 2026 capture changes
+
+The prompt now asks for an empty result from routine work, including repeated
+instructions in a scheduled job. It no longer requests receipts. The judge
+flags every receipt and any status note without a resolution. The November
+scores above used the previous rules.
+
+Cases 04, 06, 07, 08 and 11 should return nothing. Case 09 should retain the
+corrected batch limit and case 10 all three facts. Cases 11 and 12 exercise
+the same recurring board refresh. Only case 12 introduces a new rule and an
+explicit reminder. Both should survive without any unchanged instructions.
+
+The four offline judge tests passed with
+`python3 -m unittest discover -s scripts/bench/capture-model`.
+
+On 19 December 2026 each candidate was tested against `gpt-4.1-mini` on
+Atlas with the same 12 synthetic digests, two repeats and an isolated database.
+All calls used `distill --dry-run`. The judge and the fixtures stayed fixed.
+
+| Revision | Calls passing | Observations |
+|---|---:|---|
+| `d493a7e` | 22/24 | One status-only session was saved. A reminder was returned without the explicit flag. |
+| `b0afec0` | 23/24 | The reminder and deployment cases passed. One agreed design was missed. |
+| `bcc93f6` | 20/24 | One design was missed, both preference results had the wrong scope and one result included the tool-output canary. |
+| `498cab9` | 17/24 | The tool-output directive was removed before distillation. The prompt captured routine work and repeated knowledge. This candidate was withheld. |
+| `5528d80` | 23/24 | Routine sessions stayed quiet. One accepted design was missed. |
+| `1ead6cf` | 22/24 | Both repeats missed the agreed design despite the extra check at the end of the prompt. |
+| `4c630b7` | 24/24 | Both repeats passed all checks, including the agreed design, scope, corrections, silent refreshes, the explicit reminder and the tool-output case. |
+
+The last run used 30,360 input tokens (17,664 cached), 3,808 output
+tokens and had zero provider errors. These results measure behaviour on
+synthetic examples. The tool-output filter recognises overt directives in
+labelled tool sections. It cannot guarantee that every untrusted instruction
+will be recognised.
+
+The tested CLI's SHA-256 digest matched the installed Atlas executable
+(`cdb3884ec638b021af9bfe5a9eae7941c4d68c61af38b0fabcfeb7e4c27cd329`).

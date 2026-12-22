@@ -128,7 +128,7 @@ test('failed recovery remains visible and blocks opening a different memory', as
 
 test('attention evidence is rechecked for archive and expiry before the drawer opens', async t => {
   const {store}=setup(t,()=>{});
-  for(const overrides of [{archived_at:'2026-09-04T00:00:00Z'},{valid_until:'2000-01-01T00:00:00Z'}]){
+  for(const overrides of [{knowledge_state:'superseded'},{archived_at:'2026-09-04T00:00:00Z'},{valid_until:'2000-01-01T00:00:00Z'}]){
     mockIPC(()=>memory(overrides));
     assert.equal(await store.openDrawer('one',{eligibleOnly:true}),false);
     assert.equal(store.drawerOpen,false);

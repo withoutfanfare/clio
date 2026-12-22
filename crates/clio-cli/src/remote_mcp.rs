@@ -1,11 +1,16 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use clio_core::settings::RemoteConfig;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Stdout};
+use tokio::process::{Child, ChildStdout, Command as AsyncCommand};
+use tokio::time::{Duration, Instant, sleep_until, timeout};
 
 /// MCP requests may contain the 1 MiB memory payload plus JSON framing, but a
 /// malformed client must not make the SSH bridge buffer an unbounded line.
@@ -15,6 +20,13 @@ use serde_json::Value;
 /// legitimate 1 MiB payload can arrive as ~6 MiB of encoded line plus
 /// envelope. The previous 2 MiB cap rejected such requests as malformed.
 const MAX_MCP_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+// Responses may contain multiple records. Buffer one frame so that an
+// interrupted reply can never corrupt the next JSON-RPC message.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PENDING: usize = 128;
+const SSH_TIMEOUT: Duration = Duration::from_secs(12);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn run(
     host: &str,
@@ -28,52 +40,289 @@ pub(crate) fn run(
         remote_db_override = remote_db.is_some(),
         "starting SSH bridge"
     );
-    let mut child = ssh_command(host, false)
-        .arg(remote_command(remote_binary, remote_db, std::env::var("CLIO_MCP_TOOLS").ok().as_deref())?)
+    let mut command = ssh_command(host, false);
+    command
+        .arg(remote_command(
+            remote_binary,
+            remote_db,
+            std::env::var("CLIO_MCP_TOOLS").ok().as_deref(),
+        )?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|err| format!("failed to start SSH bridge to {host}: {err}"))?;
+        .stderr(Stdio::inherit());
 
-    let mut remote_stdin = child.stdin.take().expect("SSH stdin should be piped");
-    let mut remote_stdout = child.stdout.take().expect("SSH stdout should be piped");
-    let input_thread = std::thread::spawn(move || {
-        let stdin = io::stdin();
-        forward_requests(stdin.lock(), &mut remote_stdin)
-    });
-    let output_thread = std::thread::spawn(move || {
-        let stdout = io::stdout();
-        let mut stdout = stdout.lock();
-        io::copy(&mut remote_stdout, &mut stdout)?;
-        stdout.flush()
-    });
+    // The desktop app owns its own reconnect policy and needs transport EOF.
+    let reconnect = std::env::var("CLIO_MCP_RECONNECT").as_deref() != Ok("0");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(bridge(command.into(), reconnect));
+    // An outstanding stdin read runs on a blocking thread. Do not wait for
+    // another keystroke when SSH has failed or the client output has closed.
+    runtime.shutdown_background();
+    result.map_err(|err| format!("SSH bridge to {host}: {err}").into())
+}
 
-    let status_result = child.wait();
-    let output_result = output_thread
-        .join()
-        .map_err(|_| io::Error::other("SSH output forwarding thread panicked"))?;
-    let input_result = if input_thread.is_finished() {
-        Some(
-            input_thread
-                .join()
-                .map_err(|_| io::Error::other("MCP input forwarding thread panicked"))?,
-        )
-    } else {
-        None
-    };
+struct Frames<R> {
+    reader: BufReader<R>,
+    line: Vec<u8>,
+    limit: usize,
+}
 
-    let status = status_result?;
-    if !status.success() {
-        return Err(format!("SSH bridge to {host} exited with {status}").into());
-    }
-    tracing::info!(target: "clio_remote_mcp", host, "SSH bridge stopped");
-    output_result?;
-    if let Some(input_result) = input_result {
-        input_result?;
+impl<R: AsyncRead + Unpin> Frames<R> {
+    fn new(reader: R, limit: usize) -> Self {
+        Self {
+            reader: BufReader::new(reader),
+            line: Vec::new(),
+            limit,
+        }
     }
 
-    Ok(())
+    async fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
+        // select! can cancel this read after part of a frame. Retain the
+        // bytes already read and count them towards the same limit.
+        let remaining = self.limit + 1 - self.line.len();
+        (&mut self.reader)
+            .take(remaining as u64)
+            .read_until(b'\n', &mut self.line)
+            .await?;
+        if self.line.len() > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "MCP message exceeds the {} MiB bridge limit",
+                    self.limit / (1024 * 1024)
+                ),
+            ));
+        }
+        Ok((!self.line.is_empty()).then(|| std::mem::take(&mut self.line)))
+    }
+}
+
+// Ignore potentially large result bodies. A server request can use the
+// same ID as a client request, so only a response retires a pending ID.
+#[derive(Deserialize, Default)]
+struct Header {
+    id: Option<Value>,
+    method: Option<String>,
+}
+
+struct Handshake {
+    id: Value,
+    request: Vec<u8>,
+    protocol: Option<String>,
+    initialized: Option<Vec<u8>>,
+}
+
+impl Handshake {
+    fn complete(&self) -> bool {
+        self.protocol.is_some() && self.initialized.is_some()
+    }
+
+    fn protocol_from(&self, reply: &[u8]) -> io::Result<String> {
+        let message: Value = serde_json::from_slice(reply)?;
+        message
+            .pointer("/result/protocolVersion")
+            .and_then(Value::as_str)
+            .filter(|version| {
+                !version.is_empty()
+                    && message.get("id") == Some(&self.id)
+                    && message.get("error").is_none()
+                    && message.get("method").is_none()
+            })
+            .map(String::from)
+            .ok_or_else(|| io::Error::other("MCP initialisation failed"))
+    }
+}
+
+struct Connection {
+    child: Child,
+    output: Frames<ChildStdout>,
+}
+
+impl Connection {
+    fn open(command: &mut AsyncCommand) -> io::Result<Self> {
+        let mut child = command.kill_on_drop(true).spawn()?;
+        let output = Frames::new(
+            child.stdout.take().expect("piped SSH stdout"),
+            MAX_RESPONSE_BYTES,
+        );
+        Ok(Self { child, output })
+    }
+
+    async fn send(&mut self, line: &[u8]) -> io::Result<()> {
+        let stdin = self.child.stdin.as_mut().expect("open SSH stdin");
+        timeout(SSH_TIMEOUT, stdin.write_all(line)).await?
+    }
+
+    async fn receive(&mut self) -> io::Result<(Header, Vec<u8>)> {
+        let line = self
+            .output
+            .next()
+            .await?
+            .filter(|line| line.ends_with(b"\n"))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "SSH connection closed"))?;
+        let header = serde_json::from_slice(&line)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid MCP response"))?;
+        Ok((header, line))
+    }
+
+    async fn restore(command: &mut AsyncCommand, handshake: &Handshake) -> io::Result<Self> {
+        let mut connection = Self::open(command)?;
+        connection.send(&handshake.request).await?;
+        let (_, reply) = connection.receive().await?;
+        let protocol = handshake.protocol_from(&reply)?;
+        if handshake.protocol.as_ref() != Some(&protocol) {
+            return Err(io::Error::other("MCP protocol changed"));
+        }
+        let initialized = handshake
+            .initialized
+            .as_deref()
+            .expect("completed handshake");
+        connection.send(initialized).await?;
+        Ok(connection)
+    }
+}
+
+async fn rpc_error(output: &mut Stdout, id: &Value, message: &str) -> io::Result<()> {
+    let reply = json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32000, "message":message}});
+    output.write_all(format!("{reply}\n").as_bytes()).await?;
+    output.flush().await
+}
+
+fn at_capacity(pending: &HashSet<Value>, id: &Value) -> bool {
+    // Count retained ID bytes too, since a string ID can fill a whole frame.
+    pending.len() >= MAX_PENDING
+        || pending
+            .iter()
+            .chain([id])
+            .filter_map(Value::as_str)
+            .map(str::len)
+            .sum::<usize>()
+            > MAX_MCP_MESSAGE_BYTES
+}
+
+enum Event {
+    Client(Option<Vec<u8>>),
+    Server(io::Result<(Header, Vec<u8>)>),
+    Timeout,
+}
+
+async fn bridge(mut command: AsyncCommand, reconnect: bool) -> io::Result<()> {
+    let mut client = Frames::new(tokio::io::stdin(), MAX_MCP_MESSAGE_BYTES);
+    let mut output = tokio::io::stdout();
+    let mut server = Some(Connection::open(&mut command)?);
+    let mut handshake: Option<Handshake> = None;
+    let mut pending = HashSet::<Value>::new();
+    let mut closing = false;
+    let mut deadline = Instant::now();
+
+    loop {
+        let initialising = handshake.as_ref().is_some_and(|h| h.protocol.is_none());
+        let event = tokio::select! {
+            // Observe EOF and completed replies before sending another call.
+            biased;
+            _ = sleep_until(deadline), if closing || initialising => Event::Timeout,
+            reply = async { server.as_mut().unwrap().receive().await }, if server.is_some() => Event::Server(reply),
+            request = client.next(), if !closing => Event::Client(request?),
+        };
+        let failure = match event {
+            Event::Timeout => io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for SSH"),
+            Event::Server(Err(error)) => error,
+            Event::Server(Ok((header, reply))) => {
+                output.write_all(&reply).await?;
+                output.flush().await?;
+                if let (None, Some(id)) = (header.method, header.id) {
+                    pending.remove(&id);
+                    if let Some(h) = handshake.as_mut().filter(|h| initialising && h.id == id) {
+                        h.protocol = Some(h.protocol_from(&reply)?);
+                    }
+                }
+                continue;
+            }
+            Event::Client(None) => {
+                let Some(active) = &mut server else {
+                    return Ok(());
+                };
+                drop(active.child.stdin.take());
+                closing = true;
+                deadline = Instant::now() + DRAIN_TIMEOUT;
+                continue;
+            }
+            Event::Client(Some(line)) => {
+                let header = serde_json::from_slice::<Header>(&line).unwrap_or_default();
+                let method = header.method.as_deref();
+                let id = header
+                    .id
+                    .as_ref()
+                    .filter(|id| method.is_some() && (id.is_number() || id.is_string()));
+
+                if server.is_none() {
+                    // Notifications and replies belong to the dead session.
+                    // Only a fresh request can start one bounded attempt.
+                    let Some(id) = id else { continue };
+                    let restore = Connection::restore(&mut command, handshake.as_ref().unwrap());
+                    match timeout(SSH_TIMEOUT, restore).await {
+                        Ok(Ok(connection)) => server = Some(connection),
+                        _ => {
+                            let message = "Could not reconnect to Clio. This request was not sent. Try again when the connection is available.";
+                            rpc_error(&mut output, id, message).await?;
+                            continue;
+                        }
+                    }
+                }
+
+                if let Some(id) = id {
+                    if at_capacity(&pending, id) {
+                        rpc_error(
+                            &mut output,
+                            id,
+                            "Too many pending Clio requests. This request was not sent.",
+                        )
+                        .await?;
+                        continue;
+                    }
+                    pending.insert(id.clone());
+                    if method == Some("initialize") && handshake.is_none() {
+                        handshake = Some(Handshake {
+                            id: id.clone(),
+                            request: line.clone(),
+                            protocol: None,
+                            initialized: None,
+                        });
+                        deadline = Instant::now() + SSH_TIMEOUT;
+                    }
+                } else if method == Some("notifications/initialized") && header.id.is_none() {
+                    if let Some(h) = handshake.as_mut().filter(|h| h.initialized.is_none()) {
+                        h.initialized = Some(line.clone());
+                    }
+                }
+
+                // Even a failed write may have delivered bytes to the remote.
+                match server.as_mut().unwrap().send(&rewrite_request(&line)).await {
+                    Ok(()) => continue,
+                    Err(error) => error,
+                }
+            }
+        };
+
+        let mut old = server.take().unwrap();
+        let _ = old.child.kill().await;
+        if closing && pending.is_empty() {
+            return Ok(());
+        }
+        if !reconnect || !handshake.as_ref().is_some_and(Handshake::complete) {
+            return Err(failure);
+        }
+        tracing::warn!(target: "clio_remote_mcp", %failure, "SSH disconnected");
+        for id in pending.drain() {
+            let message = "Clio disconnected. This request's outcome is unknown. Check for changes before retrying.";
+            rpc_error(&mut output, &id, message).await?;
+        }
+        if closing {
+            return Ok(());
+        }
+    }
 }
 
 pub(crate) fn run_cli(
@@ -125,29 +374,6 @@ fn ssh_command(host: &str, share_connection: bool) -> Command {
     }
     command.args(["--"]).arg(host);
     command
-}
-
-fn forward_requests<R: BufRead, W: Write>(mut reader: R, writer: &mut W) -> io::Result<()> {
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let mut limited = std::io::Read::take(&mut reader, (MAX_MCP_MESSAGE_BYTES + 1) as u64);
-        if limited.read_until(b'\n', &mut line)? == 0 {
-            break;
-        }
-        if line.len() > MAX_MCP_MESSAGE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "MCP request exceeds the {} MiB bridge limit",
-                    MAX_MCP_MESSAGE_BYTES / (1024 * 1024)
-                ),
-            ));
-        }
-        writer.write_all(&rewrite_request(&line))?;
-        writer.flush()?;
-    }
-    Ok(())
 }
 
 fn rewrite_request(line: &[u8]) -> Cow<'_, [u8]> {
@@ -400,15 +626,45 @@ mod tests {
         fs::remove_dir(cwd).unwrap();
     }
 
-    #[test]
-    fn rejects_oversized_mcp_request_lines() {
+    #[tokio::test]
+    async fn rejects_oversized_mcp_request_lines() {
         let input = vec![b'x'; MAX_MCP_MESSAGE_BYTES + 1];
-        let mut output = Vec::new();
+        let mut frames = Frames::new(input.as_slice(), MAX_MCP_MESSAGE_BYTES);
 
-        let error = forward_requests(std::io::Cursor::new(input), &mut output).unwrap_err();
+        let error = frames.next().await.unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn pending_calls_are_bounded_by_count_and_total_id_bytes() {
+        let mut requests: HashSet<_> = (1..MAX_PENDING).map(Value::from).collect();
+        assert!(!at_capacity(&requests, &json!("last")));
+        requests.insert(json!("last"));
+        assert!(at_capacity(&requests, &json!("overflow")));
+
+        let large = Value::String("x".repeat(MAX_MCP_MESSAGE_BYTES / 2));
+        let mut requests = HashSet::from([large.clone()]);
+        assert!(!at_capacity(&requests, &large));
+        requests.insert(json!("extra"));
+        assert!(at_capacity(&requests, &large));
+    }
+
+    #[tokio::test]
+    async fn interrupted_reads_keep_partial_frames_and_their_size_limit() {
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let mut lines = Frames::new(reader, 4);
+        writer.write_all(b"abc").await.unwrap();
+
+        tokio::select! {
+            biased;
+            _ = lines.next() => panic!("a partial frame must wait for its newline"),
+            _ = std::future::ready(()) => {}
+        }
+
+        writer.write_all(b"d\n").await.unwrap();
+        let error = lines.next().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

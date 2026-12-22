@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
 use tauri::Manager;
@@ -11,7 +11,7 @@ mod remote;
 /// State of the embedding backend, which loads asynchronously on startup.
 pub enum BackendState {
     /// Backend loaded and ready.
-    Ready(Box<dyn clio_core::embeddings::EmbeddingBackend>),
+    Ready(Arc<dyn clio_core::embeddings::EmbeddingBackend>),
     /// Backend is loading on a background thread.
     Loading,
     /// Backend failed to load or embeddings are disabled.
@@ -211,7 +211,7 @@ pub fn run() {
                     app_state.backend = match result {
                         Ok(b) => {
                             tracing::info!("Embedding backend loaded successfully");
-                            BackendState::Ready(b)
+                            BackendState::Ready(b.into())
                         }
                         Err(e) => {
                             tracing::error!("Embedding backend unavailable: {e}");
@@ -252,7 +252,19 @@ pub fn run() {
             commands::search::cmd_search,
             commands::search::cmd_suggest_links,
             commands::search::cmd_backend_status,
+            commands::housekeeping::cmd_memory_health,
             commands::stats::cmd_stats,
+            commands::stats::cmd_continuity,
+            commands::stats::cmd_prepare_reading,
+            commands::stats::cmd_review_commitment,
+            commands::stats::cmd_local_reliability,
+            commands::stats::cmd_memory_quality,
+            commands::stats::cmd_quality_feedback,
+            commands::checks::cmd_recall_checks,
+            commands::checks::cmd_save_recall_check,
+            commands::checks::cmd_remove_recall_check,
+            commands::checks::cmd_run_recall_check,
+            commands::checks::cmd_report_gap,
             commands::stats::cmd_activity,
             commands::attention::cmd_attention_overview,
             commands::work::cmd_work_overview,
@@ -264,6 +276,8 @@ pub fn run() {
             commands::attention::cmd_link_contexts,
             commands::attention::cmd_capture_queue_health,
             commands::inbox::cmd_inbox_list,
+            commands::inbox::cmd_inbox_groups,
+            commands::inbox::cmd_inbox_resolve,
             commands::inbox::cmd_inbox_approve,
             commands::inbox::cmd_inbox_reject,
             commands::inbox::cmd_inbox_edit,

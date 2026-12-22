@@ -235,6 +235,9 @@ where
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RecallParams {
+    /// Browse working, long_term, protected or all records. Omit for normal recall.
+    #[serde(default)]
+    tier: Option<String>,
     /// Include expired memories for historical retrieval.
     #[serde(default)]
     include_expired: bool,
@@ -384,10 +387,80 @@ struct ArchiveParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct ContinuityParams {
+    namespace: Option<String>,
+    cwd: Option<String>,
+    /// Start at an RFC 3339 timestamp, otherwise the previous session's first delivery.
+    since: Option<String>,
+    /// Current session, excluded from the previous-session lookup.
+    session_id: Option<String>,
+    /// Also show dated observations supporting or disputing this key.
+    fact_key: Option<String>,
+    #[serde(default, rename = "_clio_namespace")]
+    #[schemars(skip)]
+    clio_namespace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReviewCommitmentParams {
+    namespace: String,
+    memory_id: String,
+    evidence_id: String,
+    revision: String,
+    /// keep, partial or resolve.
+    action: String,
+    /// Required only for partial. One user-confirmed remaining action.
+    remaining: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct QualityFeedbackParams {
+    memory_id: String,
+    /// Receipt from memory_quality. Required for unhelpful and incomplete.
+    delivery_id: Option<String>,
+    updated_at: String,
+    verdict: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RecallCheckParams {
+    namespace: String,
+    question: String,
+    expected: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RecallGapParams {
+    namespace: String,
+    check_id: String,
+    kind: String,
+    memory_id: Option<String>,
+    updated_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SuggestionRatings {
+    /// Opaque reference printed with this set of Clio suggestions.
+    receipt: String,
+    /// Numbers that materially helped with this task.
+    #[serde(default)]
+    useful: Vec<u8>,
+    /// Numbers that were clearly irrelevant to this task. Skip uncertain items.
+    #[serde(default)]
+    unhelpful: Vec<u8>,
+    /// Shown source was relevant but the excerpt omitted the answer.
+    #[serde(default)]
+    incomplete: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct FeedbackParams {
     /// Memory ID.
     memory_id: String,
-    /// useful, wrong or stale.
+    /// useful, wrong, stale or missed. A miss needs a session ID.
     verdict: String,
     /// Current session ID; one verdict per memory and session.
     session_id: Option<String>,
@@ -583,7 +656,7 @@ struct ContextParams {
     #[schemars(skip)]
     clio_namespace: Option<String>,
 
-    /// project-brief, person-brief, decision-history, active-constraints, recent-activity, handoff, custom.
+    /// project-brief, person-brief, decision-history, active-constraints, recent-activity, handoff, custom, long-term (read a cached digest).
     #[serde(default = "default_preset")]
     preset: String,
 
@@ -611,18 +684,34 @@ struct ContextParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct InboxParams {
-    /// list | approve | reject | edit.
+    /// list | groups | same | supersede | separate | approve | approve_checked | reject | reject_checked | edit | edit_checked.
     action: String,
 
-    /// Review item ID (approve/reject/edit).
+    /// Proposal revision from list or groups for edit_checked and approve_checked.
+    #[serde(default)]
+    expected_revision: Option<String>,
+
+    /// Comparison revision from groups, or proposal_revision when no comparison is shown (separate or reject_checked).
+    #[serde(default)]
+    revision: Option<String>,
+
+    /// Review item ID (same/supersede/separate/approve/reject/edit), or one pending comparison (groups).
     #[serde(default, alias = "id")]
     review_id: Option<String>,
 
-    /// Max pending items to return (list only).
+    /// Max pending items (list) or groups (groups).
     #[serde(default = "default_inbox_limit")]
     limit: u32,
 
-    /// Format: markdown|json (list only).
+    /// Proposals per group (groups), sharing a total budget of 100 per reply.
+    #[serde(default = "default_proposal_limit")]
+    proposal_limit: u32,
+
+    /// A group's next_cursor: return only the proposals that follow in it.
+    #[serde(default)]
+    proposal_cursor: Option<String>,
+
+    /// Format: markdown|json (list or groups).
     #[serde(default = "default_response_format")]
     response_format: String,
 
@@ -677,6 +766,10 @@ struct ResumeParams {
     /// Session or topic scope: records what was shown and suppresses repeats.
     #[serde(default)]
     session_id: Option<String>,
+
+    /// Preview automatic hook output. Requires session_id and JSON format.
+    #[serde(default)]
+    no_record: bool,
 
     /// Maximum items across all sections.
     #[serde(default = "default_inbox_limit")]
@@ -872,6 +965,10 @@ fn default_preset() -> String {
 
 fn default_max_items() -> u32 {
     20
+}
+
+fn default_proposal_limit() -> u32 {
+    clio_core::review::DEFAULT_PROPOSAL_LIMIT
 }
 
 fn default_inbox_limit() -> u32 {
@@ -1317,16 +1414,18 @@ const TOOLS_ENV: &str = "CLIO_MCP_TOOLS";
 /// The everyday tools: find, read, store, brief and follow up. Offered alone
 /// when `CLIO_MCP_TOOLS=core`, for clients that load every tool definition
 /// into context.
-const CORE_TOOLS: [&str; 11] = [
+const CORE_TOOLS: [&str; 13] = [
     "memory_recall",
     "memory_search",
     "memory_get",
     "memory_remember",
     "memory_update",
     "memory_resume",
+    "memory_continuity",
     "memory_context",
     "memory_action",
     "memory_feedback",
+    "memory_rate_suggestions",
     "memory_archive",
     // The undo for `memory_archive`: a profile that can hide must be able to restore.
     "memory_unarchive",
@@ -1360,13 +1459,22 @@ impl ClioServer {
     /// Server instructions: how to scope a call and which tool to pick. Only
     /// tools this process offers are described.
     fn instructions(&self) -> String {
-        const TOOL_NOTES: [(&str, &str); 13] = [
+        const TOOL_NOTES: [(&str, &str); 16] = [
             (
                 "memory_resume",
                 "start here when beginning or resuming work: open follow-ups, blockers, \
                  constraints, recent decisions and, with `query`, knowledge relevant to the \
                  task, each with why it is shown. Not counted as use for ranking; pass \
                  `session_id` and it records what it showed, so repeats are suppressed.",
+            ),
+            (
+                "memory_continuity",
+                "review project changes, open work, evidence and the next step. Use \
+                 clio continuity --here in the checkout to add local Git and project log entries.",
+            ),
+            (
+                "memory_review_commitment",
+                "record an explicit user decision from a current memory_continuity review.",
             ),
             (
                 "memory_recall",
@@ -1422,8 +1530,12 @@ impl ClioServer {
                  reports what needs attention now and why.",
             ),
             (
+                "memory_rate_suggestions",
+                "rate numbered Clio suggestions using the supplied receipt. Omit uncertain items.",
+            ),
+            (
                 "memory_feedback",
-                "say when a memory helped (useful) or misled you (wrong, stale).",
+                "report useful, wrong or stale memories, or a missed memory found later in the session.",
             ),
             (
                 "memory_archive",
@@ -1563,6 +1675,10 @@ struct CompactItem<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<&'a str>,
     excerpt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<&'a str>,
     /// Creation date (YYYY-MM-DD).
     created: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1577,6 +1693,8 @@ impl<'a> CompactItem<'a> {
             kind: &m.kind,
             title: m.title.as_deref(),
             excerpt: excerpt(m),
+            warning: m.knowledge_state.warning(),
+            superseded_by: m.superseded_by.as_deref(),
             created: day(&m.created_at),
             // Keyword rank is BM25 (negative, lower is better); semantic rank is
             // positive, higher is better. The magnitude reads the same way for
@@ -1638,6 +1756,9 @@ fn memory_card_md(item: &RecallItem) -> String {
         m.kind,
         day(&m.created_at)
     );
+    if let Some(warning) = m.knowledge_state.warning() {
+        meta.push_str(&format!(" · **{warning}**"));
+    }
     if !m.tags.is_empty() {
         meta.push_str(&format!(" · {}", m.tags.join(", ")));
     }
@@ -1679,6 +1800,12 @@ fn memory_detail_md(m: &Memory) -> String {
     let source_str = m.source.as_deref().unwrap_or("n/a");
 
     let mut md = format!("# {heading}\n\n");
+    if let Some(warning) = m.knowledge_state.warning() {
+        md.push_str(&format!("**{warning}**\n\n"));
+    }
+    if let Some(id) = &m.superseded_by {
+        md.push_str(&format!("Replacement `{id}`\n\n"));
+    }
     md.push_str("| Field | Value |\n");
     md.push_str("|---|---|\n");
     md.push_str(&format!("| ID | {} |\n", m.id));
@@ -2084,6 +2211,9 @@ fn format_brief_md(brief: &clio_core::assembly::ContextBrief) -> String {
                 preview.to_string()
             };
             md.push_str(&format!("### {title}\n"));
+            if let Some(warning) = mem.knowledge_state.warning() {
+                md.push_str(&format!("**{warning}**\n"));
+            }
             md.push_str(&format!("- **ID:** {}\n", mem.id));
             md.push_str(&format!("- **Kind:** {}\n", mem.kind));
             md.push_str(&format!("- **Updated:** {}\n\n", mem.updated_at));
@@ -2094,9 +2224,23 @@ fn format_brief_md(brief: &clio_core::assembly::ContextBrief) -> String {
     md
 }
 
+// Keep user-supplied headings on one line, outside decision metadata.
+fn review_label(value: &str) -> String {
+    let mut label = String::new();
+    for ch in value.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
+        if r"\`*_[]<>#!|~&".contains(ch) {
+            label.push('\\');
+        }
+        if !ch.is_control() {
+            label.push(ch);
+        }
+    }
+    label
+}
+
 /// Render a review item as Markdown.
 fn review_item_md(item: &clio_core::review::ReviewItem) -> String {
-    let heading = item.suggested_title.as_deref().unwrap_or(&item.id);
+    let heading = review_label(item.suggested_title.as_deref().unwrap_or(&item.id));
     let tags_str = if item.suggested_tags.is_empty() {
         "none".to_string()
     } else {
@@ -2109,6 +2253,10 @@ fn review_item_md(item: &clio_core::review::ReviewItem) -> String {
 
     let mut md = format!("### [review] {heading}\n");
     md.push_str(&format!("- **ID:** {}\n", item.id));
+    md.push_str(&format!(
+        "- **Proposal revision** `{}`\n",
+        item.proposal_revision
+    ));
     md.push_str(&format!("- **Status:** {}\n", item.status));
     md.push_str(&format!("- **Namespace:** {}\n", item.suggested_namespace));
     md.push_str(&format!("- **Kind:** {}\n", item.suggested_kind));
@@ -2127,9 +2275,27 @@ fn review_item_md(item: &clio_core::review::ReviewItem) -> String {
     } else {
         preview.to_string()
     };
-    md.push_str(&format!("> {}\n", truncated.replace('\n', "\n> ")));
+    literal_review_text(&mut md, &truncated);
 
     md
+}
+
+// A block quote still interprets HTML and Markdown. The fence must also
+// survive any literal code blocks in the captured text.
+fn literal_review_text(md: &mut String, value: &str) {
+    let longest = value.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(3.max(longest + 1));
+    let body = value.replace("\r\n", "\n").replace('\r', "\n");
+    md.push_str(&format!("\n{fence}\n{body}\n{fence}\n"));
+}
+
+fn comparison_md(md: &mut String, label: &str, content: &str, summary: Option<&str>) {
+    if let Some(summary) = summary.filter(|text| *text != content) {
+        md.push_str(&format!("\n**{label} summary**\n"));
+        literal_review_text(md, summary);
+        md.push_str(&format!("\n**{label} content**\n"));
+    }
+    literal_review_text(md, content);
 }
 
 /// Render a list of review items as Markdown.
@@ -2362,6 +2528,7 @@ impl ClioServer {
 
             let scoring = Some(settings.scoring.clone());
             let query = RecallQuery {
+                tier: params.tier.as_deref().map(str::parse).transpose().map_err(|e| format_clio_error(&e))?,
                 query: params.query,
                 namespace: None,
                 kind: params.kind,
@@ -2521,9 +2688,31 @@ impl ClioServer {
         .map_err(|e| format!("Internal error: task failed: {e}"))?
     }
 
+    #[tool(description = "After using a numbered Clio brief, rate the suggestions once before finishing. Omit uncertain items. No effect on memory ranking.")]
+    async fn memory_rate_suggestions(
+        &self,
+        Parameters(params): Parameters<SuggestionRatings>,
+    ) -> Result<String, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            clio_core::quality::rate_excerpts(
+                &conn,
+                &params.receipt,
+                &params.useful,
+                &params.unhelpful,
+                &params.incomplete,
+            )
+            .map(|count| serde_json::json!({"recorded":count}).to_string())
+            .map_err(|e| format_clio_error(&e))
+        })
+        .await
+        .map_err(|e| format!("Internal error: task failed: {e}"))?
+    }
+
     /// Record whether a memory helped.
     #[tool(
-        description = "Mark a recalled or injected memory as useful, wrong or stale. Call it when a memory changed what you did (useful) or misled you (wrong/stale)."
+        description = "Mark a recalled memory useful, wrong or stale. Use missed with session_id for a relevant memory found later that the session brief omitted."
     )]
     async fn memory_feedback(
         &self,
@@ -3002,6 +3191,165 @@ impl ClioServer {
         .map_err(|e| format!("Internal error: task failed: {e}"))?
     }
 
+    #[tool(
+        description = "Read a project handover with recent evidence, open commitments, proposed reviews and a next step. Include fact_key for a dated history with supported, insufficient or conflicting evidence. No actions taken."
+    )]
+    async fn memory_continuity(
+        &self,
+        Parameters(params): Parameters<ContinuityParams>,
+    ) -> Result<String, String> {
+        let namespace = resolve_mcp_namespace(
+            params.namespace.as_deref(),
+            params.clio_namespace.as_deref(),
+            params.cwd.as_deref().map(std::path::Path::new),
+            self.settings()?.context.auto_detect,
+        );
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            let report = clio_core::continuity::report(
+                &conn,
+                &namespace,
+                params.since.as_deref(),
+                params.session_id.as_deref(),
+                params.fact_key.as_deref(),
+            )
+            .map_err(|e| format_clio_error(&e))?;
+            serde_json::to_string(&report).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Only after explicit human approval, apply keep, partial or resolve to the exact commitment and evidence revision from memory_continuity. A partial decision requires the remaining action."
+    )]
+    async fn memory_review_commitment(
+        &self,
+        Parameters(params): Parameters<ReviewCommitmentParams>,
+    ) -> Result<String, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            let request = clio_core::continuity::Decision {
+                namespace: params.namespace,
+                memory_id: params.memory_id,
+                evidence_id: params.evidence_id,
+                revision: params.revision,
+                action: params.action,
+                remaining: params.remaining,
+            };
+            clio_core::continuity::decide(&conn, &request)
+                .map(|changed| changed.to_string())
+                .map_err(|e| format_clio_error(&e))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Preview a user-written recall check without recording or acknowledging it. Use a short non-sensitive question and an expected phrase. Never sends data to hosted embedding providers."
+    )]
+    async fn memory_recall_check(
+        &self,
+        Parameters(params): Parameters<RecallCheckParams>,
+    ) -> Result<String, String> {
+        let check = clio_core::quality::checks::Check {
+            namespace: params.namespace,
+            question: params.question,
+            expected: params.expected,
+        };
+        check.validate().map_err(|e| format_clio_error(&e))?;
+        let settings = self.settings()?;
+        let backend = self.embedding_backend.clone();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let embedding = if matches!(
+                settings.embeddings,
+                clio_core::embeddings::EmbeddingConfig::Local { .. }
+            ) {
+                fused_query_embedding(&settings.scoring, Some(&check.question), backend)
+            } else {
+                None
+            };
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            let result = clio_core::quality::checks::run(&conn, &check, &settings, embedding)
+                .map_err(|e| format_clio_error(&e))?;
+            serde_json::to_string(&result).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Record a confirmed gap once per private check, outcome and source revision. A miss needs its source memory ID and revision. Never infer a gap from silence or a failed search."
+    )]
+    async fn memory_report_gap(
+        &self,
+        Parameters(params): Parameters<RecallGapParams>,
+    ) -> Result<String, String> {
+        let gap = clio_core::quality::checks::Gap {
+            namespace: params.namespace,
+            check_id: params.check_id,
+            kind: params.kind,
+            memory_id: params.memory_id,
+            updated_at: params.updated_at,
+        };
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            clio_core::quality::checks::report_gap(&conn, &gap)
+                .map(|ok| ok.to_string())
+                .map_err(|e| format_clio_error(&e))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Read 30 days of delivery and feedback measures, weekly trends, live quality counts and recent suggestion titles as JSON. Optional namespace filter."
+    )]
+    async fn memory_quality(
+        &self,
+        Parameters(params): Parameters<StatsParams>,
+    ) -> Result<String, String> {
+        let working = self.settings()?.scoring.working_memory;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            let report = clio_core::quality::report(&conn, params.namespace.as_deref(), working)
+                .map_err(|e| format_clio_error(&e))?;
+            serde_json::to_string(&report).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    #[tool(
+        description = "Apply a requested quality control on the exact displayed revision. Verdict is useful, unhelpful (irrelevant), incomplete (right source, answer omitted), stale, wrong, mute or unmute. Mute affects automatic suggestions only."
+    )]
+    async fn memory_quality_feedback(
+        &self,
+        Parameters(params): Parameters<QualityFeedbackParams>,
+    ) -> Result<String, String> {
+        validate_memory_id(&params.memory_id, "memory_id")?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
+            clio_core::quality::feedback_for_delivery(
+                &conn,
+                &params.memory_id,
+                &params.updated_at,
+                &params.verdict,
+                params.delivery_id.as_deref(),
+            )
+            .map(|ok| ok.to_string())
+            .map_err(|e| format_clio_error(&e))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     /// Memory statistics.
     #[tool(
         description = "Store statistics: counts by namespace, kind and tag, and embedding coverage."
@@ -3125,6 +3473,19 @@ impl ClioServer {
                 settings.context.auto_detect,
             );
 
+            if params.preset == "long-term" {
+                use clio_core::working_memory;
+                if !settings.scoring.working_memory {
+                    return Err("Working memory is disabled.".into());
+                }
+                let digest = working_memory::current_digest(&conn, &namespace)
+                    .map_err(|e| format_clio_error(&e))?;
+                return if params.response_format == "markdown" {
+                    Ok(working_memory::render(digest.as_ref()))
+                } else {
+                    serde_json::to_string(&digest).map_err(|e| e.to_string())
+                };
+            }
             let preset: clio_core::assembly::ContextPreset = params
                 .preset
                 .parse()
@@ -3155,9 +3516,9 @@ impl ClioServer {
         .map_err(|e| format!("Internal error: task failed: {e}"))?
     }
 
-    /// Review the capture inbox: list / approve / reject / edit.
+    /// Review and compare captures.
     #[tool(
-        description = "Review captures queued for approval: list, approve (stores it), reject (discards it) or edit (adjust the suggested fields first). approve/reject/edit require `review_id`."
+        description = "Review captures with groups (compare with current memory) or list (raw items). approve, reject and edit require review_id. Prefer reject_checked with review_id and the displayed revision (proposal_revision if none). Prefer edit_checked and approve_checked with review_id and proposal_revision as expected_revision. To keep a matched capture separately, use separate with review_id and revision from groups. Only when no revision is shown, pass proposal_revision instead. For one comparison supply review_id and revision from groups with same (record a sighting) or supersede (store a replacement and retain the old memory as history)."
     )]
     async fn memory_inbox(
         &self,
@@ -3167,14 +3528,38 @@ impl ClioServer {
 
         // Validate up front (before offloading to the blocking pool).
         match action.as_str() {
+            "groups" => {
+                validate_response_format(&params.response_format)?;
+                if let Some(id) = params.review_id.as_deref() {
+                    validate_memory_id(id, "review_id")?;
+                    if params.proposal_cursor.is_some() {
+                        return Err("choose review_id or proposal_cursor, not both".into());
+                    }
+                }
+            }
             "list" => validate_response_format(&params.response_format)?,
-            "approve" | "reject" | "edit" => {
+            "approve" | "approve_checked" | "reject" | "reject_checked" | "edit"
+            | "edit_checked" | "same" | "supersede" | "separate" => {
                 let id = params
                     .review_id
                     .as_deref()
                     .ok_or_else(|| format!("inbox action '{action}' requires review_id"))?;
                 validate_memory_id(id, "review_id")?;
-                if action == "edit" {
+                if matches!(action.as_str(), "same" | "supersede" | "separate" | "reject_checked")
+                    && params.revision.is_none()
+                {
+                    return Err(format!(
+                        "inbox action '{action}' requires revision from groups"
+                    ));
+                }
+                if matches!(action.as_str(), "edit_checked" | "approve_checked")
+                    && params.expected_revision.is_none()
+                {
+                    return Err(format!(
+                        "inbox action '{action}' requires expected_revision"
+                    ));
+                }
+                if matches!(action.as_str(), "edit" | "edit_checked") {
                     if let Some(importance) = params.importance {
                         validate_importance(importance)?;
                     }
@@ -3185,7 +3570,7 @@ impl ClioServer {
             }
             other => {
                 return Err(format!(
-                    "unknown inbox action '{other}'. Expected list, approve, reject, or edit."
+                    "unknown inbox action '{other}'. Expected list, groups, same, supersede, separate, approve, approve_checked, reject, reject_checked, edit, or edit_checked."
                 ));
             }
         }
@@ -3193,9 +3578,81 @@ impl ClioServer {
         let limit = cap_limit(params.limit);
         let conn = self.conn.clone();
         let settings = self.settings()?;
+        let cache = self.cache.clone();
         tokio::task::spawn_blocking(move || {
             let conn = conn.lock().map_err(|e| format!("lock error: {e}"))?;
             match action.as_str() {
+                "groups" => {
+                    let groups = match (&params.review_id, &params.proposal_cursor) {
+                        (Some(id), _) => clio_core::review::group_for_review(&conn, id),
+                        (None, Some(cursor)) => clio_core::review::list_group_after(
+                            &conn, cursor, params.proposal_limit,
+                        ),
+                        (None, None) => clio_core::review::list_groups(
+                            &conn, limit, params.proposal_limit,
+                        ),
+                    }
+                    .map_err(|e| format_clio_error(&e))?;
+                    drop(conn);
+                    if params.response_format != "markdown" {
+                        return serde_json::to_string(&groups)
+                            .map_err(|e| format!("Serialisation error: {e}"));
+                    }
+                    let mut md = format!("**{} review groups**\n", groups.len());
+                    for group in groups {
+                        md.push_str(&format!("\n### {} capture(s)\n", group.items.len()));
+                        if let Some(next) = group.next_cursor {
+                            md.push_str(&format!("More captures at proposal_cursor `{next}`\n"));
+                        }
+                        if let Some(target) = group.current {
+                            md.push_str(&format!("Current memory `{}`", target.id));
+                            if let Some(title) = target.title {
+                                md.push_str(&format!(" · {}", review_label(&title)));
+                            }
+                            md.push('\n');
+                            comparison_md(
+                                &mut md,
+                                "Current",
+                                &target.content,
+                                target.summary.as_deref(),
+                            );
+                        }
+                        for proposal in group.items {
+                            let item = proposal.item;
+                            md.push_str(&format!("\n`{}` · {} · {} · {}\n", item.id,
+                                review_label(&item.suggested_namespace), review_label(item.suggested_title.as_deref().unwrap_or(&item.suggested_kind)), item.created_at));
+                            let tags = item.suggested_tags.iter()
+                                .map(|tag| review_label(tag)).collect::<Vec<_>>().join(", ");
+                            md.push_str(&format!("**Suggested kind** {}  \n**Suggested importance** {}  \n**Suggested tags** {}\n",
+                                review_label(&item.suggested_kind), item.suggested_importance,
+                                if tags.is_empty() { "None" } else { &tags }));
+                            md.push_str(&format!("Proposal revision `{}`\n", item.proposal_revision));
+                            if proposal.changed_target {
+                                md.push_str("The original changed. Use separate with the comparison revision to keep this capture.\n");
+                            } else if proposal.missing_target {
+                                md.push_str("The original was deleted. Use separate to keep this capture.\n");
+                            }
+                            if let (Some(reason), Some(revision)) = (proposal.reason, proposal.revision) {
+                                md.push_str(&format!("{} · revision `{revision}`\n", reason.replace('_', " ")));
+                            }
+                            comparison_md(
+                                &mut md,
+                                "Proposed",
+                                &item.content,
+                                item.suggested_summary.as_deref(),
+                            );
+                        }
+                    }
+                    Ok(md)
+                }
+                "same" | "supersede" | "separate" => {
+                    let memory = clio_core::review::resolve_duplicate(
+                        &conn, params.review_id.as_deref().expect("validated present"), &action,
+                        params.revision.as_deref().expect("validated present"), &settings,
+                    ).map_err(|e| format_clio_error(&e))?;
+                    cache.clear_all();
+                    serde_json::to_string(&memory).map_err(|e| format!("Serialisation error: {e}"))
+                }
                 "list" => {
                     let items = clio_core::review::list_pending(&conn, limit)
                         .map_err(|e| format_clio_error(&e))?;
@@ -3211,19 +3668,29 @@ impl ClioServer {
                         Ok(review_list_md(&items))
                     }
                 }
-                "approve" => {
+                "approve" | "approve_checked" => {
                     let id = params.review_id.as_deref().expect("validated present");
-                    let memory = clio_core::review::approve_review(&conn, id, &settings)
-                        .map_err(|e| format_clio_error(&e))?;
+                    let memory = if let Some(expected) = params.expected_revision.as_deref() {
+                        clio_core::review::approve_review_checked(&conn, id, &settings, expected)
+                    } else {
+                        clio_core::review::approve_review(&conn, id, &settings)
+                    }.map_err(|e| format_clio_error(&e))?;
+                    cache.clear_all();
                     serde_json::to_string(&memory).map_err(|e| format!("Serialisation error: {e}"))
                 }
-                "reject" => {
+                "reject" | "reject_checked" => {
                     let id = params.review_id.as_deref().expect("validated present");
-                    let item = clio_core::review::reject_review(&conn, id)
+                    let item = if let Some(revision) = params.revision.as_deref() {
+                        clio_core::review::reject_review_checked(
+                            &conn, id, revision,
+                        )
+                    } else {
+                        clio_core::review::reject_review(&conn, id)
+                    }
                         .map_err(|e| format_clio_error(&e))?;
                     serde_json::to_string(&item).map_err(|e| format!("Serialisation error: {e}"))
                 }
-                "edit" => {
+                "edit" | "edit_checked" => {
                     let id = params.review_id.clone().expect("validated present");
                     let edits = clio_core::review::ReviewEdits {
                         namespace: params.namespace,
@@ -3234,7 +3701,9 @@ impl ClioServer {
                         importance: params.importance,
                         confidence: params.confidence.map(Some),
                     };
-                    let item = clio_core::review::edit_review(&conn, &id, &edits)
+                    let item = clio_core::review::edit_review_at(
+                        &conn, &id, &edits, params.expected_revision.as_deref(),
+                    )
                         .map_err(|e| format_clio_error(&e))?;
                     serde_json::to_string(&item).map_err(|e| format!("Serialisation error: {e}"))
                 }
@@ -3282,8 +3751,15 @@ impl ClioServer {
                 now: None,
             };
 
-            let brief = clio_core::assembly::build_resume_brief(&conn, &request)
-                .map_err(|e| format_clio_error(&e))?;
+            let brief = if params.no_record {
+                if params.response_format != "json" {
+                    return Err("A deferred resume requires response_format=json".into());
+                }
+                clio_core::assembly::build_resume_brief_unrecorded(&conn, &request)
+            } else {
+                clio_core::assembly::build_resume_brief(&conn, &request)
+            }
+            .map_err(|e| format_clio_error(&e))?;
             if params.response_format != "markdown" {
                 serde_json::to_string(&brief).map_err(|e| format!("Serialisation error: {e}"))
             } else {
@@ -3614,6 +4090,11 @@ impl ServerHandler for ClioServer {
         let uri = request.uri.clone();
         let conn = self.conn.clone();
         let cache = self.cache.clone();
+        let scoring = if uri.starts_with("memory://recent/") {
+            Some(self.settings().map_err(|e| ErrorData::internal_error(e, None))?.scoring)
+        } else {
+            None
+        };
 
         let content = tokio::task::spawn_blocking(move || -> Result<String, ClioError> {
             let conn = conn
@@ -3639,6 +4120,8 @@ impl ServerHandler for ClioServer {
                     &conn,
                     &RecallQuery {
                         namespace: Some(namespace.to_string()),
+                        scoring,
+                        sort_by: Some(SortOrder::UpdatedDesc),
                         exclude_expired: true,
                         limit: 10,
                         ..Default::default()
@@ -3992,6 +4475,58 @@ mod concurrency_tests {
         fn embed_batch(&self, texts: &[String]) -> clio_core::error::Result<Vec<Vec<f32>>> {
             Ok(vec![vec![1.0]; texts.len()])
         }
+    }
+
+    #[tokio::test]
+    async fn reloading_local_settings_never_sends_a_private_check_to_a_hosted_backend() {
+        use clio_core::{
+            embeddings::EmbeddingConfig,
+            settings::{self, Settings},
+        };
+        let dir = std::env::temp_dir().join(format!("clio-check-{}", clio_core::models::new_id()));
+        let path = dir.join("local.db");
+        let mut next = Settings::default();
+        next.scoring.fusion = true;
+        next.scoring.fusion_budget_ms = 0;
+        settings::save(&path, &next).unwrap();
+
+        let mut startup = next.clone();
+        startup.scoring.fusion = false;
+        startup.embeddings = EmbeddingConfig::OpenAi {
+            model: "fixture".into(),
+            api_key: None,
+            base_url: None,
+        };
+        let (started, calls) = mpsc::sync_channel(1);
+        let (release, gate) = mpsc::sync_channel(1);
+        release.send(()).unwrap();
+        let server = ClioServer::new(
+            path.clone(),
+            clio_core::db::open_in_memory().unwrap(),
+            startup,
+            Some(Box::new(SignallingBackend {
+                started,
+                release: Mutex::new(gate),
+            })),
+        );
+        server.settings_cache.lock().unwrap().loaded_at -= Duration::from_secs(31);
+        server
+            .memory_recall_check(Parameters(RecallCheckParams {
+                namespace: "project:orchard".into(),
+                question: "When are pears ripe?".into(),
+                expected: "August".into(),
+            }))
+            .await
+            .unwrap();
+        let refreshed = server.settings().unwrap();
+        std::fs::remove_file(settings::settings_path(&path)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(refreshed.scoring.fusion, "settings must have reloaded");
+        assert!(matches!(
+            refreshed.embeddings,
+            EmbeddingConfig::OpenAi { .. }
+        ));
+        assert!(calls.try_recv().is_err());
     }
 
     fn capture_endpoint(
@@ -4399,6 +4934,20 @@ mod concurrency_tests {
 #[cfg(test)]
 mod surface_tests {
     use super::*;
+
+    #[test]
+    fn comparison_shows_literal_html_and_nested_fences() {
+        let mut md = String::new();
+        comparison_md(
+            &mut md,
+            "Proposed",
+            "one\r```\r\n<!-- hidden -->",
+            Some("a\rb"),
+        );
+        assert!(md.contains("```\na\nb\n```"));
+        assert!(md.contains("````\none\n```\n<!-- hidden -->\n````"));
+        assert!(!md.contains('\r'));
+    }
     use serde_json::json;
 
     fn server_with(memories: &[(&str, &str, &str)]) -> ClioServer {
@@ -4434,6 +4983,70 @@ mod surface_tests {
         server
             .memory_recall(Parameters(serde_json::from_value(args).unwrap()))
             .await
+    }
+
+    #[tokio::test]
+    async fn inbox_shows_distinct_summaries_and_accepts_one_focused_comparison() {
+        let server = server_with(&[("project:demo", "Example", "Before")]);
+        let id = {
+            let conn = server.conn.lock().unwrap();
+            let target: String = conn
+                .query_row("SELECT id FROM memories", [], |r| r.get(0))
+                .unwrap();
+            conn.execute("UPDATE memories SET summary='Older summary', title=?1", ["Example\r\n### Fake heading"])
+                .unwrap();
+            let input = serde_json::from_value(json!({
+                "content": "After", "suggested_summary": "Edited summary",
+                "suggested_title": "Proposal\n**Fake** `revision`",
+                "suggested_namespace": "project:demo", "suggested_kind": "note",
+                "metadata": { "possible_duplicate_of": target }
+            }))
+            .unwrap();
+            clio_core::review::queue_for_review(&conn, &input)
+                .unwrap()
+                .id
+        };
+        let params = |args| Parameters(serde_json::from_value(args).unwrap());
+        let md = server
+            .memory_inbox(params(json!({
+                "action":"groups", "review_id": id
+            })))
+            .await
+            .unwrap();
+        for expected in [
+            r"Example \#\#\# Fake heading",
+            r"Proposal \*\*Fake\*\* \`revision\`",
+            "Older summary",
+            "Edited summary",
+            "Before",
+            "After",
+        ] {
+            assert!(md.contains(expected), "{md}");
+        }
+        let groups = server
+            .memory_inbox(params(json!({
+                "action":"groups", "review_id":id, "response_format":"json"
+            })))
+            .await
+            .unwrap();
+        let groups: serde_json::Value = serde_json::from_str(&groups).unwrap();
+        let revision = groups[0]["items"][0]["proposal_revision"].as_str().unwrap();
+        assert!(md.contains(revision));
+        let edit = |title: &str| {
+            params(json!({
+                "action":"edit", "review_id":id, "title":title, "expected_revision":revision
+            }))
+        };
+        server.memory_inbox(edit("Another reviewer")).await.unwrap();
+        assert!(server.memory_inbox(edit("Stale edit")).await.is_err());
+        assert!(
+            server
+                .memory_inbox(params(json!({
+                    "action":"groups", "review_id":id, "proposal_cursor":"another"
+                })))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -5037,7 +5650,12 @@ mod surface_tests {
 
         // The default is unchanged: every tool, every instruction line.
         let full = server_with(&[]);
-        assert_eq!(full.tool_router.list_all().len(), 29);
+        assert_eq!(full.tool_router.list_all().len(), 36);
+        assert!(full.tool_router.has_route("memory_recall_check"));
+        assert!(full.tool_router.has_route("memory_report_gap"));
+        assert!(full.tool_router.has_route("memory_rate_suggestions"));
+        assert!(full.tool_router.has_route("memory_quality"));
+        assert!(full.tool_router.has_route("memory_quality_feedback"));
         assert!(full.instructions().contains("- memory_inbox:"));
 
         let core = server_with(&[]).core_tools_only();

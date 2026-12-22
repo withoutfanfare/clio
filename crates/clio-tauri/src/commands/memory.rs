@@ -193,6 +193,7 @@ pub async fn cmd_recall(
         scoring: Some(app.settings.scoring.clone()),
         skip_access_tracking: false,
         match_any_term: false,
+        tier: None,
     };
 
     local_recall(&app.conn, &q)
@@ -278,6 +279,7 @@ pub async fn cmd_recent(
         scoring: Some(app.settings.scoring.clone()),
         skip_access_tracking: false,
         match_any_term: false,
+        tier: None,
     };
 
     let result = app.cache.recall(&app.conn, &q)?;

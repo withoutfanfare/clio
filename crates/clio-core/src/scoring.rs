@@ -90,6 +90,9 @@ mod tests {
             updated_at: timestamp.into(),
             last_accessed_at: None,
             access_count,
+            knowledge_state: Default::default(),
+            superseded_by: None,
+            useful: false,
         }
     }
 

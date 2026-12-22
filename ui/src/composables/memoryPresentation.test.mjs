@@ -32,6 +32,25 @@ test('card dates distinguish older years', t => {
   assert.match(mounted.state.formatTime('2024-02-03T10:15:00Z'), /3.*Feb/);
 });
 
+test('a future memory shows its effective date beside the warning in cards and the editor', async t => {
+  const { default: MemoryDrawer } = await import('../components/MemoryDrawer.vue');
+  const future = memory({ knowledge_state: 'needs_verification', valid_from: '2100-06-03T10:15:00Z' });
+  const store = useMemoryStore();
+  store.drawerMemory = future;
+  const card = mountSetup(() => MemoryPage.setup({ memory: future }, { expose() {} }));
+  const drawer = mountSetup(() => MemoryDrawer.setup({}, { expose() {} }));
+  t.after(() => { card.unmount(); drawer.unmount(); });
+  assert.match(card.state.warning.value, /Needs verification.*Effective from.*2100/);
+  assert.equal(drawer.state.warning.value, card.state.warning.value);
+  store.drawerMemory = memory({ knowledge_state: 'current', valid_from: '2020-06-03T10:15:00Z' });
+  assert.equal(drawer.state.warning.value, '');
+  store.drawerMemory = memory({ knowledge_state: 'disputed', valid_from: new Date(Date.now() + 100).toISOString() });
+  assert.match(drawer.state.warning.value, /Effective from/);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.match(drawer.state.warning.value, /^Disputed/);
+  assert.doesNotMatch(drawer.state.warning.value, /Effective from/);
+});
+
 test('search excerpt reveals matching text beyond the opening sentence', t => {
   const mounted = mountSetup(() => CommandPalette.setup({}, { expose() {} }));
   t.after(mounted.unmount);
