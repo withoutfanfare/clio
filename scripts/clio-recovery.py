@@ -179,11 +179,23 @@ def atlas_route():
 def pull_snapshot(recipient, output, route=None):
     host, db_path = route or atlas_route()
     require(re.fullmatch(r"age1[a-z0-9]+", recipient), "A public age recipient is required")
-    subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-                    "-o", "ConnectTimeout=20", host, "python3",
-                    ".local/bin/clio-recovery.py", "--stream-configured", recipient],
-                   input=db_path.encode(), stdout=output, stderr=subprocess.DEVNULL,
-                   check=True, timeout=1800)
+    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+               "-o", "ConnectTimeout=20", host, "python3",
+               ".local/bin/clio-recovery.py", "--stream-configured", recipient]
+    # A missed timer can fire before networking returns after sleep. Never
+    # append a second stream to a partially received encrypted snapshot.
+    delays = (0, 15, 45, 90)
+    for delay in delays:
+        if delay:
+            print(f"Atlas SSH unavailable before transfer. Retrying in {delay}s.", flush=True)
+            time.sleep(delay)
+        try:
+            subprocess.run(command, input=db_path.encode(), stdout=output,
+                           stderr=subprocess.DEVNULL, check=True, timeout=1800)
+            return
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 255 or output.tell() or delay == delays[-1]:
+                raise
 
 
 def lock_snapshot_memory():

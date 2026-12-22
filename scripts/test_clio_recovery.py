@@ -441,6 +441,34 @@ module['main']('--backup')
         self.assertEqual(("private fixture",), db.execute("SELECT id FROM memories").fetchone())
 
     @unittest.skipUnless(sys.platform == "darwin", "Mac recovery host")
+    def test_pull_retries_only_before_the_first_byte_and_stops(self):
+        pull = runpy.run_path(str(CHECK.with_name("clio-recovery.py")))["pull_snapshot"]
+        offline = subprocess.CalledProcessError(255, "ssh")
+        refused = subprocess.CalledProcessError(1, "ssh")
+        with (self.root / "transfer").open("xb") as output, patch("subprocess.run") as ssh, \
+                patch("time.sleep") as sleep, patch("builtins.print"):
+            args = ("age1test", output, ("atlas", "/fixture.db"))
+            ssh.side_effect = [offline, None]
+            pull(*args)
+            self.assertEqual(ssh.call_count, 2)
+            sleep.assert_called_once_with(15)
+            ssh.reset_mock()
+            ssh.side_effect = offline
+            with self.assertRaises(subprocess.CalledProcessError):
+                pull(*args)
+            self.assertEqual(ssh.call_count, 4)
+            ssh.reset_mock()
+            ssh.side_effect = refused
+            with self.assertRaises(subprocess.CalledProcessError):
+                pull(*args)
+            self.assertEqual(ssh.call_count, 1)
+            ssh.reset_mock()
+            ssh.side_effect = offline
+            output.write(b"partial")
+            with self.assertRaises(subprocess.CalledProcessError):
+                pull(*args)
+            self.assertEqual(ssh.call_count, 1)
+
     def test_pull_from_atlas_validates_before_publication(self):
         subprocess.run(["age-keygen", "-o", self.identity], check=True, capture_output=True, env=self.env)
         recipient = subprocess.check_output(["age-keygen", "-y", self.identity],

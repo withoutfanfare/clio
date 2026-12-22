@@ -663,7 +663,10 @@ For a Mac that can reach Atlas over SSH, set `CLIO_PULL_ATLAS=1` on the
 Mac instead of granting Atlas access to the destination. Install the helper
 under `~/.local/bin` on Atlas with Python 3.11 or newer, SQLite
 serialisation support and age. The Mac pins the existing SSH host key and
-supplies the public recipient. Atlas takes the online copy in locked
+supplies the public recipient. If SSH exits with code 255 before any
+snapshot bytes arrive, the Mac retries after 15, 45 and 90 seconds. This
+gives networking time to return after wake. A partial stream fails immediately.
+Atlas takes the online copy in locked
 process memory, validates it and pipes the bytes to age for encryption.
 The SSH account's locked memory limit must allow four times the database
 size plus 128 MiB. The helper checks the limit before copying and during
