@@ -142,17 +142,26 @@ impl Disclosure {
             .map(|group| group[0]);
         // A group can qualify the document ("contractor directory") or
         // the field ("contractor names in a directory"). Ignore bare fields.
-        let subject_before = |i| match &parts[..i] {
-            [.., owner, "s"] => Some(*owner),
-            []
-            | [
-                ..,
-                "|" | "a" | "an" | "the" | "our" | "my" | "your" | "this" | "that" | "any" | "each"
-                | "every" | "all" | "on" | "in" | "of" | "from" | "and" | "or" | "attached"
-                | "enclosed" | "uploaded" | "full" | "first" | "last",
-            ] => None,
-            [.., word] if REDACTION.contains(word) || SHARING.contains(word) => None,
-            [.., qualifier] => Some(*qualifier),
+        // Look past "full" or "first and last" to the owner of the names.
+        let subject_before = |i| {
+            let mut before = &parts[..i];
+            while let [rest @ .., "full" | "first" | "last"]
+            | [rest @ .., "full" | "first" | "last", "and" | "or"] = before
+            {
+                before = rest;
+            }
+            match before {
+                [.., owner, "s"] => Some(*owner),
+                []
+                | [
+                    ..,
+                    "|" | "a" | "an" | "the" | "our" | "my" | "your" | "this" | "that" | "any"
+                    | "each" | "every" | "all" | "on" | "in" | "of" | "from" | "and" | "or"
+                    | "attached" | "enclosed" | "uploaded",
+                ] => None,
+                [.., word] if REDACTION.contains(word) || SHARING.contains(word) => None,
+                [.., qualifier] => Some(*qualifier),
+            }
         };
         let group = group
             .or_else(|| {
@@ -359,6 +368,20 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
             | [rest @ .., "as", "of"] => rest,
             _ => return None,
         };
+        // An earlier month this year must date the deployment itself.
+        let running = matches!(
+            context,
+            [.., "running" | "live" | "released"]
+                | [
+                    ..,
+                    "running" | "live" | "released",
+                    "in" | "on" | "to" | "at",
+                    _
+                ]
+        );
+        if year == current_year && past_month && !event(context) && !running {
+            return None;
+        }
         // In a present-tense question, "rules introduced in 2025" dates
         // the rules. Accept a leading date or one attached to the verb.
         (!present || event(context)).then_some(PastDeployment::Period)
@@ -1401,5 +1424,31 @@ mod tests {
         assert!(dated("which build ran on atlas in march 2026"));
         assert!(!dated("which build ran on atlas in december 2026"));
         assert!(!dated("which build ran on atlas in 2026"));
+        assert!(dated("what version was running on atlas in march 2026"));
+        assert!(dated("which build was released in march 2026"));
+        // The month dates the rules, not the build.
+        assert!(!dated(
+            "which build ran on atlas for the rules introduced in march 2026"
+        ));
+    }
+
+    #[test]
+    fn a_name_modifier_keeps_the_group_before_it() {
+        let group = |rule: &str| {
+            let tokens = rule
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .map(str::to_owned)
+                .collect();
+            super::Disclosure::parse(rule, &tokens).unwrap().group
+        };
+        for names in ["full names", "first and last names", "names"] {
+            let rule = |owner: &str| {
+                format!("Redact {owner}{names} from a directory screenshot before sharing it")
+            };
+            assert_eq!(group(&rule("contractor ")).as_deref(), Some("contractor"));
+            assert_eq!(group(&rule("contractor's ")).as_deref(), Some("contractor"));
+            assert_eq!(group(&rule("")), None);
+        }
     }
 }
