@@ -37,7 +37,8 @@ class Pause(Exception):
 
 
 class Rejected(Exception):
-    """An unusable extraction. Let the queue retry this job within its own limit."""
+    """An unusable extraction. Let the queue retry this job within its own limit.
+    Messages reach the hook log, so they must be static and non-sensitive."""
 
 
 def run(args, data=b"", *, timeout, cwd=None, env=None):
@@ -197,16 +198,16 @@ def extract(root, provider, prompt=None):
         value = json.loads(output)
         items = value["memories"] if isinstance(value, dict) else value
         if not isinstance(items, list) or not all(isinstance(m, dict) for m in items):
-            raise Rejected
+            raise Rejected("the model did not return a list of memories")
         return items
     except (ValueError, TypeError, AttributeError, KeyError):
-        raise Rejected
+        raise Rejected("the model did not return valid JSON")
 
 
 def checkpoint(root, provider, args):
     digest = sys.stdin.buffer.read(MAX_DIGEST_BYTES + 1)
     if not digest.strip() or len(digest) > MAX_DIGEST_BYTES:
-        raise Rejected
+        raise Rejected("the session digest is empty or too large")
     key = hashlib.sha256(json.dumps([str(v) for v in args if v != "--recover-stale"]).encode() + digest)
     pending = root / (key.hexdigest() + ".pending")
     # Keep only unconfirmed extractions, never the transcript or prompt.
@@ -217,8 +218,10 @@ def checkpoint(root, provider, args):
                 if not k.startswith(("OPENAI_", "ANTHROPIC_", "CODEX_", "CLAUDE_")) and k != "CLIO_BIN"}
     code, out, err = run([*args, "--prepare"], digest, timeout=35, env=clio_env)
     if code:
+        if b"A project workspace is required" in err:
+            raise Rejected("the session folder belongs to no project")
         if b"Validation error" in err:
-            raise Rejected
+            raise Rejected("Clio refused the session before extraction")
         raise Pause("Clio preflight failed. Check both CLI versions and the route")
     plan = json.loads(out)
     if "completed" in plan:
@@ -228,7 +231,7 @@ def checkpoint(root, provider, args):
         if not isinstance(namespace, str) or not namespace.startswith("project:") or not namespace[8:]:
             raise Pause("project scope required")
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
-            raise Rejected
+            raise Rejected("the prompt is empty or too long")
         stamped = False
         if pending.exists():
             saved = json.loads(pending.read_bytes())
@@ -258,7 +261,7 @@ def checkpoint(root, provider, args):
         if code:
             if b"Validation error" in err:
                 pending.unlink()
-                raise Rejected
+                raise Rejected("Clio refused the extracted memories")
             raise Pause("Clio storage failed")
         receipt = json.loads(out)
     if (not isinstance(receipt, dict) or not isinstance(receipt.get("checkpoint_id"), str)
@@ -305,8 +308,8 @@ def main(args):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except Rejected:
-        sys.exit("Clio rejected the checkpoint input or extraction")
+    except Rejected as error:
+        sys.exit(f"Clio rejected the checkpoint input or extraction: {error}")
     except Pause as error:
         # The hook recognises this prefix and pauses drains on shared outages.
         sys.exit(f"checkpoint invocation failed: {error}")

@@ -280,6 +280,8 @@ class SubscriptionTests(unittest.TestCase):
     def test_invalid_item_rejected_by_core_can_be_extracted_again(self):
         result = self.invoke(commit_fail="Validation error: private")
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Clio refused the extracted memories", result.stderr)
+        self.assertNotIn("private", result.stderr)
         self.assertFalse(list(self.state.glob("*.pending")))
         self.assertEqual(self.invoke().returncode, 0)
         self.assertEqual(len(self.calls("claude")), 4)
