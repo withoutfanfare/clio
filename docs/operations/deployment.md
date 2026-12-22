@@ -666,6 +666,7 @@ serialisation support and age. The Mac pins the existing SSH host key and
 supplies the public recipient. If SSH exits with code 255 before any
 snapshot bytes arrive, the Mac retries after 15, 45 and 90 seconds. This
 gives networking time to return after wake. A partial stream fails immediately.
+All attempts share one 30-minute limit.
 Atlas takes the online copy in locked
 process memory, validates it and pipes the bytes to age for encryption.
 The SSH account's locked memory limit must allow four times the database

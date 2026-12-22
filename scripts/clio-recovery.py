@@ -184,18 +184,22 @@ def pull_snapshot(recipient, output, route=None):
                ".local/bin/clio-recovery.py", "--stream-configured", recipient]
     # A missed timer can fire before networking returns after sleep. Never
     # append a second stream to a partially received encrypted snapshot.
-    delays = (0, 15, 45, 90)
-    for delay in delays:
-        if delay:
-            print(f"Atlas SSH unavailable before transfer. Retrying in {delay}s.", flush=True)
-            time.sleep(delay)
+    # All attempts share one deadline, so a late disconnect cannot restart it.
+    deadline = time.monotonic() + 1800
+    delays = [15, 45, 90]
+    while True:
         try:
             subprocess.run(command, input=db_path.encode(), stdout=output,
-                           stderr=subprocess.DEVNULL, check=True, timeout=1800)
+                           stderr=subprocess.DEVNULL, check=True,
+                           timeout=deadline - time.monotonic())
             return
         except subprocess.CalledProcessError as exc:
-            if exc.returncode != 255 or output.tell() or delay == delays[-1]:
+            if (exc.returncode != 255 or output.tell() or not delays
+                    or time.monotonic() + delays[0] >= deadline):
                 raise
+        delay = delays.pop(0)
+        print(f"Atlas SSH unavailable before transfer. Retrying in {delay}s.", flush=True)
+        time.sleep(delay)
 
 
 def lock_snapshot_memory():

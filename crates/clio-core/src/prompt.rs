@@ -156,7 +156,8 @@ impl Disclosure {
                 | [
                     ..,
                     "|" | "a" | "an" | "the" | "our" | "my" | "your" | "this" | "that" | "any"
-                    | "each" | "every" | "all" | "on" | "in" | "of" | "from" | "and" | "or"
+                    | "each" | "every" | "all" | "both" | "their" | "on" | "in" | "of" | "from"
+                    | "and" | "or"
                     | "attached" | "enclosed" | "uploaded",
                 ] => None,
                 [.., word] if REDACTION.contains(word) || SHARING.contains(word) => None,
@@ -1449,6 +1450,8 @@ mod tests {
             assert_eq!(group(&rule("contractor ")).as_deref(), Some("contractor"));
             assert_eq!(group(&rule("contractor's ")).as_deref(), Some("contractor"));
             assert_eq!(group(&rule("")), None);
+            assert_eq!(group(&rule("both ")), None);
+            assert_eq!(group(&rule("their ")), None);
         }
     }
 }
