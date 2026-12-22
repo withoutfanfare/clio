@@ -143,16 +143,27 @@ impl Disclosure {
         // A group can qualify the document ("contractor directory") or
         // the field ("contractor names in a directory"). Ignore bare fields.
         // Look past "full", "visible" or "first and last" to the owner of the names.
-        let subject_before = |i| {
-            const DESCRIPTORS: &[&str] = &[
-                "full", "first", "last", "visible", "legible", "readable", "real", "legal",
-                "personal",
-            ];
+        let subject_before = |i: usize| {
+            // "Legal names" are a kind of name, but a "Legal directory" or
+            // "Legal emails" belong to the Legal team.
+            let descriptor = |word: &str| match word {
+                "full" | "first" | "last" | "visible" | "legible" | "readable" => true,
+                "real" | "personal" => !matches!(parts[i], "manifest" | "directory"),
+                "legal" => FIELDS[0].contains(&parts[i]),
+                _ => false,
+            };
             let mut before = &parts[..i];
             loop {
                 before = match before {
-                    [rest @ .., word] if DESCRIPTORS.contains(word) => rest,
-                    [rest @ .., word, "and" | "or"] if DESCRIPTORS.contains(word) => rest,
+                    // "Clearly visible" is one descriptor; "family visible" is not.
+                    [
+                        rest @ ..,
+                        "clearly" | "plainly" | "publicly" | "easily" | "readily" | "directly"
+                        | "partially" | "partly" | "fully" | "barely",
+                        "visible" | "legible" | "readable",
+                    ] => rest,
+                    [rest @ .., word] if descriptor(word) => rest,
+                    [rest @ .., word, "and" | "or"] if descriptor(word) => &before[..=rest.len()],
                     _ => break,
                 };
             }
@@ -292,19 +303,47 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
     // A date can follow the deployment itself or its destination.
     // Do not attach a feature's introduction date to the deployment.
     // An adverb may sit between them: "ran successfully on Atlas".
+    // List the adverbs, because "Italy" and "Grammarly" also end in "ly".
+    let adverb = |word: &str| {
+        matches!(
+            word,
+            "successfully"
+                | "briefly"
+                | "initially"
+                | "originally"
+                | "previously"
+                | "recently"
+                | "finally"
+                | "temporarily"
+                | "partially"
+                | "fully"
+                | "correctly"
+                | "properly"
+                | "safely"
+                | "reliably"
+                | "smoothly"
+                | "cleanly"
+                | "automatically"
+                | "manually"
+                | "quietly"
+                | "publicly"
+                | "internally"
+                | "officially"
+                | "only"
+                | "daily"
+        )
+    };
     let follows = |context: &[&str], verbs: &[&str]| {
-        let plain: Vec<&str> = context
-            .iter()
-            .copied()
-            .filter(|word| !word.ends_with("ly"))
-            .collect();
-        [context, plain.as_slice()]
-            .iter()
-            .any(|context| match context {
-                [.., verb] if verbs.contains(verb) => true,
-                [.., verb, "in" | "on" | "to" | "at", _] => verbs.contains(verb),
-                _ => false,
-            })
+        let context = match context {
+            [rest @ .., last] if adverb(last) => rest,
+            _ => context,
+        };
+        match context {
+            [.., verb] if verbs.contains(verb) => true,
+            [.., verb, word, "in" | "on" | "to" | "at", _] if adverb(word) => verbs.contains(verb),
+            [.., verb, "in" | "on" | "to" | "at", _] => verbs.contains(verb),
+            _ => false,
+        }
     };
     let event = |context: &[&str]| {
         context.is_empty() || follows(context, &["ran", "deployed", "installed", "shipped"])
@@ -1432,6 +1471,12 @@ mod tests {
         assert!(dated("which build ran successfully on atlas in march 2026"));
         assert!(dated("which build was deployed successfully in march 2026"));
         assert!(dated("what was running on atlas briefly in march 2026"));
+        // A destination or product ending in "ly" is not an adverb.
+        assert!(dated("which build ran successfully in italy in march 2026"));
+        assert!(dated("which build ran in italy in march 2026"));
+        assert!(!dated(
+            "which build is deployed on atlas for customers who installed grammarly in march 2025"
+        ));
         // The month dates the rules, not the build.
         assert!(!dated(
             "which build ran on atlas for the rules introduced in march 2026"
@@ -1467,6 +1512,47 @@ mod tests {
             for word in ["both ", "their ", "only ", "all "] {
                 assert_eq!(group(&rule(word)), None, "{word}{names}");
             }
+        }
+        for (rule, expected) in [
+            (
+                "Redact all publicly visible full names from a directory screenshot",
+                None,
+            ),
+            (
+                "Redact clearly visible full names from a directory screenshot",
+                None,
+            ),
+            (
+                "Redact contractor clearly visible names from a directory screenshot",
+                Some("contractor"),
+            ),
+            (
+                "Redact clearly visible and legible names from a directory screenshot",
+                None,
+            ),
+            (
+                "Redact family visible names from a directory screenshot",
+                Some("family"),
+            ),
+            (
+                "Redact names from the Legal directory screenshot",
+                Some("legal"),
+            ),
+            (
+                "Redact full legal names from the Legal directory screenshot",
+                Some("legal"),
+            ),
+            (
+                "Redact Legal emails from a directory screenshot",
+                Some("legal"),
+            ),
+            (
+                "Redact contractor names from the full directory screenshot",
+                Some("contractor"),
+            ),
+        ] {
+            let rule = format!("{rule} before sharing it");
+            assert_eq!(group(&rule).as_deref(), expected, "{rule}");
         }
     }
 }
