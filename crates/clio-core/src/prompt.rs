@@ -142,13 +142,19 @@ impl Disclosure {
             .map(|group| group[0]);
         // A group can qualify the document ("contractor directory") or
         // the field ("contractor names in a directory"). Ignore bare fields.
-        // Look past "full" or "first and last" to the owner of the names.
+        // Look past "full", "visible" or "first and last" to the owner of the names.
         let subject_before = |i| {
+            const DESCRIPTORS: &[&str] = &[
+                "full", "first", "last", "visible", "legible", "readable", "real", "legal",
+                "personal",
+            ];
             let mut before = &parts[..i];
-            while let [rest @ .., "full" | "first" | "last"]
-            | [rest @ .., "full" | "first" | "last", "and" | "or"] = before
-            {
-                before = rest;
+            loop {
+                before = match before {
+                    [rest @ .., word] if DESCRIPTORS.contains(word) => rest,
+                    [rest @ .., word, "and" | "or"] if DESCRIPTORS.contains(word) => rest,
+                    _ => break,
+                };
             }
             match before {
                 [.., owner, "s"] => Some(*owner),
@@ -156,9 +162,8 @@ impl Disclosure {
                 | [
                     ..,
                     "|" | "a" | "an" | "the" | "our" | "my" | "your" | "this" | "that" | "any"
-                    | "each" | "every" | "all" | "both" | "their" | "on" | "in" | "of" | "from"
-                    | "and" | "or"
-                    | "attached" | "enclosed" | "uploaded",
+                    | "each" | "every" | "all" | "both" | "their" | "only" | "just" | "on" | "in"
+                    | "of" | "from" | "and" | "or" | "attached" | "enclosed" | "uploaded",
                 ] => None,
                 [.., word] if REDACTION.contains(word) || SHARING.contains(word) => None,
                 [.., qualifier] => Some(*qualifier),
@@ -286,17 +291,23 @@ enum PastDeployment {
 fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<PastDeployment> {
     // A date can follow the deployment itself or its destination.
     // Do not attach a feature's introduction date to the deployment.
+    // An adverb may sit between them: "ran successfully on Atlas".
+    let follows = |context: &[&str], verbs: &[&str]| {
+        let plain: Vec<&str> = context
+            .iter()
+            .copied()
+            .filter(|word| !word.ends_with("ly"))
+            .collect();
+        [context, plain.as_slice()]
+            .iter()
+            .any(|context| match context {
+                [.., verb] if verbs.contains(verb) => true,
+                [.., verb, "in" | "on" | "to" | "at", _] => verbs.contains(verb),
+                _ => false,
+            })
+    };
     let event = |context: &[&str]| {
-        matches!(
-            context,
-            [] | [.., "ran" | "deployed" | "installed" | "shipped"]
-                | [
-                    ..,
-                    "ran" | "deployed" | "installed" | "shipped",
-                    "in" | "on" | "to" | "at",
-                    _
-                ]
-        )
+        context.is_empty() || follows(context, &["ran", "deployed", "installed", "shipped"])
     };
     // Preserve the separators to validate a calendar date before treating
     // "deployed on 2025-11-15" as history, including earlier this year.
@@ -370,16 +381,7 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
             _ => return None,
         };
         // An earlier month this year must date the deployment itself.
-        let running = matches!(
-            context,
-            [.., "running" | "live" | "released"]
-                | [
-                    ..,
-                    "running" | "live" | "released",
-                    "in" | "on" | "to" | "at",
-                    _
-                ]
-        );
+        let running = follows(context, &["running", "live", "released"]);
         if year == current_year && past_month && !event(context) && !running {
             return None;
         }
@@ -1427,9 +1429,15 @@ mod tests {
         assert!(!dated("which build ran on atlas in 2026"));
         assert!(dated("what version was running on atlas in march 2026"));
         assert!(dated("which build was released in march 2026"));
+        assert!(dated("which build ran successfully on atlas in march 2026"));
+        assert!(dated("which build was deployed successfully in march 2026"));
+        assert!(dated("what was running on atlas briefly in march 2026"));
         // The month dates the rules, not the build.
         assert!(!dated(
             "which build ran on atlas for the rules introduced in march 2026"
+        ));
+        assert!(!dated(
+            "which build ran on atlas for the rules introduced quietly in march 2026"
         ));
     }
 
@@ -1443,15 +1451,22 @@ mod tests {
                 .collect();
             super::Disclosure::parse(rule, &tokens).unwrap().group
         };
-        for names in ["full names", "first and last names", "names"] {
+        for names in [
+            "full names",
+            "first and last names",
+            "visible full names",
+            "legal names",
+            "names",
+        ] {
             let rule = |owner: &str| {
                 format!("Redact {owner}{names} from a directory screenshot before sharing it")
             };
             assert_eq!(group(&rule("contractor ")).as_deref(), Some("contractor"));
             assert_eq!(group(&rule("contractor's ")).as_deref(), Some("contractor"));
             assert_eq!(group(&rule("")), None);
-            assert_eq!(group(&rule("both ")), None);
-            assert_eq!(group(&rule("their ")), None);
+            for word in ["both ", "their ", "only ", "all "] {
+                assert_eq!(group(&rule(word)), None, "{word}{names}");
+            }
         }
     }
 }
