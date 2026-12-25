@@ -68,9 +68,11 @@ impl Disclosure {
         {
             return None;
         }
+        // A comma leaves one "|"; the end of a sentence leaves two.
         let lower = text
             .to_lowercase()
-            .replace([',', ';', '.', '!', '?', '\n'], " | ");
+            .replace(',', " | ")
+            .replace([';', '.', '!', '?', '\n'], " | | ");
         let parts: Vec<&str> = lower
             .split(|c: char| !c.is_alphanumeric() && c != '|')
             .filter(|s| !s.is_empty())
@@ -191,22 +193,35 @@ impl Disclosure {
                     }
                     _ => {}
                 }
-                let field_owner = || {
-                    parts
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, word)| FIELDS.iter().any(|aliases| aliases.contains(word)))
-                        .find_map(|(i, _)| subject_before(i))
+                let is_field =
+                    |i: &usize| FIELDS.iter().any(|aliases| aliases.contains(&parts[*i]));
+                let field_owner =
+                    |range: std::ops::Range<usize>| range.filter(is_field).find_map(subject_before);
+                let sentence = |i: usize| {
+                    let ends = |pair: &[&str]| pair == ["|", "|"];
+                    let start = parts[..i].windows(2).rposition(ends).map_or(0, |n| n + 2);
+                    let end = parts[i..].windows(2).position(ends);
+                    start..end.map_or(parts.len(), |n| i + n)
                 };
-                // "Personal" names the document only when no owner does.
+                // The first sentence that says which fields to redact.
+                let redacted_owner = || {
+                    (0..parts.len())
+                        .filter(|i| REDACTION.contains(&parts[*i]))
+                        .map(sentence)
+                        .find(|range| range.clone().any(|i| is_field(&i)))
+                        .and_then(field_owner)
+                };
+                // "Personal" names the document only when the redaction names
+                // no owner. Names mentioned elsewhere are weaker evidence.
                 subject_before(i)
-                    .or_else(field_owner)
+                    .or_else(redacted_owner)
                     .or_else(|| {
                         parts[..i]
                             .last()
                             .copied()
                             .filter(|word| *word == "personal")
                     })
+                    .or_else(|| field_owner(0..parts.len()))
                     .or((parts[i] == "manifest").then_some("passenger"))
             })
             .map(|group| {
@@ -345,6 +360,32 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
                 | "daily"
         )
     };
+    // In "deployed on Atlas for customers whose client was installed on
+    // Windows", the second verb describes the customers. "Deployed for
+    // customers and ran" returns to the build.
+    let describes_customers = |before: &[&str]| {
+        let main = before.iter().enumerate().position(|(i, word)| {
+            matches!(
+                *word,
+                "ran" | "deployed" | "installed" | "shipped" | "running" | "live" | "released"
+            ) && !matches!(
+                before.get(i + 1),
+                Some(&("build" | "version" | "release" | "revision"))
+            )
+        });
+        main.is_some_and(|main| {
+            before[main + 1..]
+                .iter()
+                .rev()
+                .take_while(|word| {
+                    !matches!(
+                        **word,
+                        "and" | "or" | "but" | "then" | "when" | "while" | "before" | "after"
+                    )
+                })
+                .any(|word| matches!(*word, "who" | "whose" | "for" | "with"))
+        })
+    };
     let follows = |context: &[&str], verbs: &[&str]| {
         // Length of the context without its trailing adverbs.
         let trimmed = |context: &[&str]| {
@@ -354,9 +395,10 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
                 .map_or(0, |i| i + 1)
         };
         let ends_with_verb = |context: &[&str]| {
-            context[..trimmed(context)]
-                .last()
-                .is_some_and(|verb| verbs.contains(verb))
+            matches!(
+                &context[..trimmed(context)],
+                [before @ .., verb] if verbs.contains(verb) && !describes_customers(before)
+            )
         };
         // "Deployed on Atlas" or "deployed on only Atlas".
         let ends_with_destination = |context: &[&str]| {
@@ -1523,6 +1565,29 @@ mod tests {
         assert!(!dated(
             "which build is deployed on atlas for customers who installed grammarly in march 2025"
         ));
+        // The month dates the customers' own installation, not the build.
+        for customers in [
+            "whose client was installed on only windows",
+            "whose client was installed on windows",
+            "with clients installed on windows",
+        ] {
+            for main in ["is deployed", "is running", "ran"] {
+                let query =
+                    format!("which build {main} on atlas for customers {customers} in march 2026");
+                assert!(!dated(&query), "{query}");
+            }
+        }
+        assert!(!dated(
+            "which build is deployed on atlas for customers whose client was installed on only windows in march 2025"
+        ));
+        // These verbs still belong to the deployment being asked about.
+        for query in [
+            "which build was deployed for customers and ran on atlas in march 2026",
+            "which deployed build for customers ran on atlas in march 2026",
+            "which build was deployed for customers on atlas when it shipped in march 2026",
+        ] {
+            assert!(dated(query), "{query}");
+        }
         // The month dates the rules, not the build.
         assert!(!dated(
             "which build ran on atlas for the rules introduced in march 2026"
@@ -1610,6 +1675,18 @@ mod tests {
             ),
             ("Redact names from the real directory screenshot", None),
             (
+                "Project names are already public. Redact names from the personal directory screenshot",
+                Some("personal"),
+            ),
+            (
+                "Do not post the personal directory screenshot as it is. Redact contractor names",
+                Some("contractor"),
+            ),
+            (
+                "For the personal directory screenshot, redact emails, contractor names",
+                Some("contractor"),
+            ),
+            (
                 "Redact names from a contractor's personal directory screenshot",
                 Some("contractor"),
             ),
@@ -1620,6 +1697,16 @@ mod tests {
         ] {
             let rule = format!("{rule} before sharing it");
             assert_eq!(group(&rule).as_deref(), expected, "{rule}");
+        }
+        // Another sentence about names does not change whose directory it is.
+        for other in [
+            "Project names are already public.",
+            "Do not redact project names.",
+        ] {
+            let rule = format!(
+                "Redact names from the personal directory screenshot before sharing it. {other}"
+            );
+            assert_eq!(group(&rule).as_deref(), Some("personal"), "{rule}");
         }
     }
 }
