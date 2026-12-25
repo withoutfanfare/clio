@@ -191,15 +191,20 @@ impl Disclosure {
                     }
                     _ => {}
                 }
-                subject_before(i)
-                    .or_else(|| {
-                        parts
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, word)| FIELDS.iter().any(|aliases| aliases.contains(word)))
-                            .find_map(|(i, _)| subject_before(i))
-                    })
-                    .or((parts[i] == "manifest").then_some("passenger"))
+                let field_owner = || {
+                    parts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, word)| FIELDS.iter().any(|aliases| aliases.contains(word)))
+                        .find_map(|(i, _)| subject_before(i))
+                };
+                // "Real" or "personal" may only describe the document, so an
+                // owner named beside the field wins.
+                match subject_before(i) {
+                    Some(word @ ("real" | "personal")) => field_owner().or(Some(word)),
+                    owner => owner.or_else(field_owner),
+                }
+                .or((parts[i] == "manifest").then_some("passenger"))
             })
             .map(|group| {
                 // Treat "contractors' directory" and "directory of contractors"
@@ -321,6 +326,10 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
                 | "properly"
                 | "safely"
                 | "reliably"
+                | "continuously"
+                | "constantly"
+                | "consistently"
+                | "intermittently"
                 | "smoothly"
                 | "cleanly"
                 | "automatically"
@@ -334,16 +343,14 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
         )
     };
     let follows = |context: &[&str], verbs: &[&str]| {
-        let context = match context {
-            [rest @ .., last] if adverb(last) => rest,
-            _ => context,
-        };
-        match context {
+        let attached = |context: &[&str]| match context {
             [.., verb] if verbs.contains(verb) => true,
             [.., verb, word, "in" | "on" | "to" | "at", _] if adverb(word) => verbs.contains(verb),
             [.., verb, "in" | "on" | "to" | "at", _] => verbs.contains(verb),
             _ => false,
-        }
+        };
+        // Try the full context first: a destination can be called "Daily".
+        attached(context) || matches!(context, [rest @ .., last] if adverb(last) && attached(rest))
     };
     let event = |context: &[&str]| {
         context.is_empty() || follows(context, &["ran", "deployed", "installed", "shipped"])
@@ -1474,6 +1481,10 @@ mod tests {
         // A destination or product ending in "ly" is not an adverb.
         assert!(dated("which build ran successfully in italy in march 2026"));
         assert!(dated("which build ran in italy in march 2026"));
+        // A destination can share its name with a listed adverb.
+        assert!(dated("which build ran on daily in march 2026"));
+        assert!(dated("which build ran on daily briefly in march 2026"));
+        assert!(dated("which build ran continuously on atlas in march 2026"));
         assert!(!dated(
             "which build is deployed on atlas for customers who installed grammarly in march 2025"
         ));
@@ -1549,6 +1560,18 @@ mod tests {
             (
                 "Redact contractor names from the full directory screenshot",
                 Some("contractor"),
+            ),
+            (
+                "Redact contractor names from the real directory screenshot",
+                Some("contractor"),
+            ),
+            (
+                "Redact contractor names from the personal directory screenshot",
+                Some("contractor"),
+            ),
+            (
+                "Redact names from the personal directory screenshot",
+                Some("personal"),
             ),
         ] {
             let rule = format!("{rule} before sharing it");
