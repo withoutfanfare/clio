@@ -198,14 +198,14 @@ impl Disclosure {
                         .filter(|(_, word)| FIELDS.iter().any(|aliases| aliases.contains(word)))
                         .find_map(|(i, _)| subject_before(i))
                 };
-                // "Real" or "personal" names the document only when no owner does.
+                // "Personal" names the document only when no owner does.
                 subject_before(i)
                     .or_else(field_owner)
                     .or_else(|| {
                         parts[..i]
                             .last()
                             .copied()
-                            .filter(|word| matches!(*word, "real" | "personal"))
+                            .filter(|word| *word == "personal")
                     })
                     .or((parts[i] == "manifest").then_some("passenger"))
             })
@@ -346,21 +346,31 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
         )
     };
     let follows = |context: &[&str], verbs: &[&str]| {
-        let ends_with_verb = |mut context: &[&str]| {
-            while let [rest @ .., last] = context
-                && adverb(last)
-            {
-                context = rest;
-            }
-            context.last().is_some_and(|verb| verbs.contains(verb))
+        // Length of the context without its trailing adverbs.
+        let trimmed = |context: &[&str]| {
+            context
+                .iter()
+                .rposition(|word| !adverb(word))
+                .map_or(0, |i| i + 1)
+        };
+        let ends_with_verb = |context: &[&str]| {
+            context[..trimmed(context)]
+                .last()
+                .is_some_and(|verb| verbs.contains(verb))
+        };
+        // "Deployed on Atlas" or "deployed on only Atlas".
+        let ends_with_destination = |context: &[&str]| {
+            let before = &context[..context.len().saturating_sub(1)];
+            matches!(
+                &before[..trimmed(before)],
+                [rest @ .., "in" | "on" | "to" | "at"] if ends_with_verb(rest)
+            )
         };
         // Try the full context before dropping a trailing adverb: a
         // destination can be called "Daily".
         let mut context = context;
         loop {
-            if ends_with_verb(context)
-                || matches!(context, [rest @ .., "in" | "on" | "to" | "at", _] if ends_with_verb(rest))
-            {
+            if ends_with_verb(context) || ends_with_destination(context) {
                 return true;
             }
             match context {
@@ -1506,6 +1516,10 @@ mod tests {
             "which build was deployed automatically only on atlas in march 2026"
         ));
         assert!(dated("which build ran on atlas briefly only in march 2026"));
+        assert!(dated(
+            "which build was deployed to only atlas in march 2026"
+        ));
+        assert!(dated("which build ran on only daily in march 2026"));
         assert!(!dated(
             "which build is deployed on atlas for customers who installed grammarly in march 2025"
         ));
@@ -1594,6 +1608,7 @@ mod tests {
                 "Redact names from the personal directory screenshot",
                 Some("personal"),
             ),
+            ("Redact names from the real directory screenshot", None),
             (
                 "Redact names from a contractor's personal directory screenshot",
                 Some("contractor"),
