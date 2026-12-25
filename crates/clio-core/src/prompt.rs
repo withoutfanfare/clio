@@ -147,8 +147,8 @@ impl Disclosure {
             // "Legal names" are a kind of name, but a "Legal directory" or
             // "Legal emails" belong to the Legal team.
             let descriptor = |word: &str| match word {
-                "full" | "first" | "last" | "visible" | "legible" | "readable" => true,
-                "real" | "personal" => !matches!(parts[i], "manifest" | "directory"),
+                "full" | "first" | "last" | "visible" | "legible" | "readable" | "real"
+                | "personal" => true,
                 "legal" => FIELDS[0].contains(&parts[i]),
                 _ => false,
             };
@@ -198,13 +198,16 @@ impl Disclosure {
                         .filter(|(_, word)| FIELDS.iter().any(|aliases| aliases.contains(word)))
                         .find_map(|(i, _)| subject_before(i))
                 };
-                // "Real" or "personal" may only describe the document, so an
-                // owner named beside the field wins.
-                match subject_before(i) {
-                    Some(word @ ("real" | "personal")) => field_owner().or(Some(word)),
-                    owner => owner.or_else(field_owner),
-                }
-                .or((parts[i] == "manifest").then_some("passenger"))
+                // "Real" or "personal" names the document only when no owner does.
+                subject_before(i)
+                    .or_else(field_owner)
+                    .or_else(|| {
+                        parts[..i]
+                            .last()
+                            .copied()
+                            .filter(|word| matches!(*word, "real" | "personal"))
+                    })
+                    .or((parts[i] == "manifest").then_some("passenger"))
             })
             .map(|group| {
                 // Treat "contractors' directory" and "directory of contractors"
@@ -343,14 +346,28 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
         )
     };
     let follows = |context: &[&str], verbs: &[&str]| {
-        let attached = |context: &[&str]| match context {
-            [.., verb] if verbs.contains(verb) => true,
-            [.., verb, word, "in" | "on" | "to" | "at", _] if adverb(word) => verbs.contains(verb),
-            [.., verb, "in" | "on" | "to" | "at", _] => verbs.contains(verb),
-            _ => false,
+        let ends_with_verb = |mut context: &[&str]| {
+            while let [rest @ .., last] = context
+                && adverb(last)
+            {
+                context = rest;
+            }
+            context.last().is_some_and(|verb| verbs.contains(verb))
         };
-        // Try the full context first: a destination can be called "Daily".
-        attached(context) || matches!(context, [rest @ .., last] if adverb(last) && attached(rest))
+        // Try the full context before dropping a trailing adverb: a
+        // destination can be called "Daily".
+        let mut context = context;
+        loop {
+            if ends_with_verb(context)
+                || matches!(context, [rest @ .., "in" | "on" | "to" | "at", _] if ends_with_verb(rest))
+            {
+                return true;
+            }
+            match context {
+                [rest @ .., last] if adverb(last) => context = rest,
+                _ => return false,
+            }
+        }
     };
     let event = |context: &[&str]| {
         context.is_empty() || follows(context, &["ran", "deployed", "installed", "shipped"])
@@ -1485,6 +1502,10 @@ mod tests {
         assert!(dated("which build ran on daily in march 2026"));
         assert!(dated("which build ran on daily briefly in march 2026"));
         assert!(dated("which build ran continuously on atlas in march 2026"));
+        assert!(dated(
+            "which build was deployed automatically only on atlas in march 2026"
+        ));
+        assert!(dated("which build ran on atlas briefly only in march 2026"));
         assert!(!dated(
             "which build is deployed on atlas for customers who installed grammarly in march 2025"
         ));
@@ -1572,6 +1593,14 @@ mod tests {
             (
                 "Redact names from the personal directory screenshot",
                 Some("personal"),
+            ),
+            (
+                "Redact names from a contractor's personal directory screenshot",
+                Some("contractor"),
+            ),
+            (
+                "Redact names from the contractor real directory screenshot",
+                Some("contractor"),
             ),
         ] {
             let rule = format!("{rule} before sharing it");
