@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --test src/composables/*.test.mjs src/utils/*.test.mjs"
+    "test": "PATH=/opt/homebrew/bin:$PATH node --experimental-strip-types --test src/composables/*.test.mjs src/utils/*.test.mjs"
   },
   "dependencies": {
     "@stuntrocket/ui": "^0.6.0",

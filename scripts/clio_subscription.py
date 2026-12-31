@@ -196,12 +196,14 @@ def extract(root, provider, prompt=None):
                 raise Pause("Claude returned an error")
             output = result["result"]
         value = json.loads(output)
-        items = value["memories"] if isinstance(value, dict) else value
+        items = value.get("memories") if isinstance(value, dict) else value
         if not isinstance(items, list) or not all(isinstance(m, dict) for m in items):
             raise Rejected("the model did not return a list of memories")
         return items
-    except (ValueError, TypeError, AttributeError, KeyError):
+    except ValueError:
         raise Rejected("the model did not return valid JSON")
+    except (TypeError, AttributeError, KeyError):
+        raise Rejected("the model response had an unexpected shape")
 
 
 def checkpoint(root, provider, args):

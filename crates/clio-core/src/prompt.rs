@@ -68,11 +68,15 @@ impl Disclosure {
         {
             return None;
         }
+        // A comma leaves one "|" and a semicolon "| ; |"; the end of a
+        // sentence leaves two "|" together.
         let lower = text
             .to_lowercase()
-            .replace([',', ';', '.', '!', '?', '\n'], " | ");
+            .replace(',', " | ")
+            .replace(';', " | ; | ")
+            .replace(['.', '!', '?', '\n'], " | | ");
         let parts: Vec<&str> = lower
-            .split(|c: char| !c.is_alphanumeric() && c != '|')
+            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '|' | ';'))
             .filter(|s| !s.is_empty())
             .collect();
         let noun = |word: &str| {
@@ -142,17 +146,43 @@ impl Disclosure {
             .map(|group| group[0]);
         // A group can qualify the document ("contractor directory") or
         // the field ("contractor names in a directory"). Ignore bare fields.
-        let subject_before = |i| match &parts[..i] {
-            [.., owner, "s"] => Some(*owner),
-            []
-            | [
-                ..,
-                "|" | "a" | "an" | "the" | "our" | "my" | "your" | "this" | "that" | "any" | "each"
-                | "every" | "all" | "on" | "in" | "of" | "from" | "and" | "or" | "attached"
-                | "enclosed" | "uploaded" | "full" | "first" | "last",
-            ] => None,
-            [.., word] if REDACTION.contains(word) || SHARING.contains(word) => None,
-            [.., qualifier] => Some(*qualifier),
+        // Look past "full", "visible" or "first and last" to the owner of the names.
+        let subject_before = |i: usize| {
+            // "Legal names" are a kind of name, but a "Legal directory" or
+            // "Legal emails" belong to the Legal team.
+            let descriptor = |word: &str| match word {
+                "full" | "first" | "last" | "visible" | "legible" | "readable" | "real"
+                | "personal" => true,
+                "legal" => FIELDS[0].contains(&parts[i]),
+                _ => false,
+            };
+            let mut before = &parts[..i];
+            loop {
+                before = match before {
+                    // "Clearly visible" is one descriptor; "family visible" is not.
+                    [
+                        rest @ ..,
+                        "clearly" | "plainly" | "publicly" | "easily" | "readily" | "directly"
+                        | "partially" | "partly" | "fully" | "barely",
+                        "visible" | "legible" | "readable",
+                    ] => rest,
+                    [rest @ .., word] if descriptor(word) => rest,
+                    [rest @ .., word, "and" | "or"] if descriptor(word) => &before[..=rest.len()],
+                    _ => break,
+                };
+            }
+            match before {
+                [.., owner, "s"] => Some(*owner),
+                []
+                | [
+                    ..,
+                    "|" | "a" | "an" | "the" | "our" | "my" | "your" | "this" | "that" | "any"
+                    | "each" | "every" | "all" | "both" | "their" | "only" | "just" | "on" | "in"
+                    | "of" | "from" | "and" | "or" | "attached" | "enclosed" | "uploaded",
+                ] => None,
+                [.., word] if REDACTION.contains(word) || SHARING.contains(word) => None,
+                [.., qualifier] => Some(*qualifier),
+            }
         };
         let group = group
             .or_else(|| {
@@ -165,14 +195,47 @@ impl Disclosure {
                     }
                     _ => {}
                 }
-                subject_before(i)
-                    .or_else(|| {
-                        parts
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, word)| FIELDS.iter().any(|aliases| aliases.contains(word)))
-                            .find_map(|(i, _)| subject_before(i))
+                let is_field =
+                    |i: &usize| FIELDS.iter().any(|aliases| aliases.contains(&parts[*i]));
+                let field_owner =
+                    |range: std::ops::Range<usize>| range.filter(is_field).find_map(subject_before);
+                let sentence = |i: usize| {
+                    let ends = |pair: &[&str]| pair == ["|", "|"];
+                    let start = parts[..i].windows(2).rposition(ends).map_or(0, |n| n + 2);
+                    let end = parts[i..].windows(2).position(ends);
+                    start..end.map_or(parts.len(), |n| i + n)
+                };
+                // The first sentence that says which fields to redact. Only its
+                // clauses that ask for redaction can name the owner.
+                let redacted_owner = || {
+                    let range = (0..parts.len())
+                        .filter(|i| REDACTION.contains(&parts[*i]))
+                        .map(sentence)
+                        .find(|range| range.clone().any(|i| is_field(&i)))?;
+                    let mut start = range.start;
+                    parts[range].split(|word| *word == ";").find_map(|clause| {
+                        let clause_start = start;
+                        start += clause.len() + 1;
+                        let redacts = clause.iter().enumerate().any(|(i, word)| {
+                            REDACTION.contains(word)
+                                && !matches!(clause[..i].last(), Some(&("not" | "never" | "t")))
+                        });
+                        redacts
+                            .then(|| field_owner(clause_start..clause_start + clause.len()))
+                            .flatten()
                     })
+                };
+                // "Personal" names the document only when the redaction names
+                // no owner. Names mentioned elsewhere are weaker evidence.
+                subject_before(i)
+                    .or_else(redacted_owner)
+                    .or_else(|| {
+                        parts[..i]
+                            .last()
+                            .copied()
+                            .filter(|word| *word == "personal")
+                    })
+                    .or_else(|| field_owner(0..parts.len()))
                     .or((parts[i] == "manifest").then_some("passenger"))
             })
             .map(|group| {
@@ -276,17 +339,109 @@ enum PastDeployment {
 fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<PastDeployment> {
     // A date can follow the deployment itself or its destination.
     // Do not attach a feature's introduction date to the deployment.
-    let event = |context: &[&str]| {
+    // An adverb may sit between them: "ran successfully on Atlas".
+    // List the adverbs, because "Italy" and "Grammarly" also end in "ly".
+    let adverb = |word: &str| {
         matches!(
-            context,
-            [] | [.., "ran" | "deployed" | "installed" | "shipped"]
-                | [
-                    ..,
-                    "ran" | "deployed" | "installed" | "shipped",
-                    "in" | "on" | "to" | "at",
-                    _
-                ]
+            word,
+            "successfully"
+                | "briefly"
+                | "initially"
+                | "originally"
+                | "previously"
+                | "recently"
+                | "finally"
+                | "temporarily"
+                | "partially"
+                | "fully"
+                | "correctly"
+                | "properly"
+                | "safely"
+                | "reliably"
+                | "continuously"
+                | "constantly"
+                | "consistently"
+                | "intermittently"
+                | "smoothly"
+                | "cleanly"
+                | "automatically"
+                | "manually"
+                | "quietly"
+                | "publicly"
+                | "internally"
+                | "officially"
+                | "only"
+                | "daily"
         )
+    };
+    // In "deployed on Atlas for customers whose client was installed on
+    // Windows", the second verb describes the customers. "Deployed for
+    // customers and ran" returns to the build.
+    let describes_customers = |before: &[&str]| {
+        let main = before.iter().enumerate().position(|(i, word)| {
+            matches!(
+                *word,
+                "ran" | "deployed" | "installed" | "shipped" | "running" | "live" | "released"
+            ) && !matches!(
+                before.get(i + 1),
+                Some(&("build" | "version" | "release" | "revision"))
+            )
+        });
+        main.is_some_and(|main| {
+            let rest = &before[main + 1..];
+            // "Once it ran" returns to the build, unless "it" can be
+            // something of the customers': "whose client broke once it ran".
+            let returns = |i: &usize| match rest[*i] {
+                "and" | "or" | "but" | "then" | "when" | "while" | "before" | "after" => true,
+                "once" | "until" | "since" => {
+                    rest.get(i + 1) == Some(&"it")
+                        && !rest[..*i].iter().any(|w| matches!(*w, "who" | "whose"))
+                }
+                _ => false,
+            };
+            let start = (0..rest.len()).rfind(returns).map_or(0, |i| i + 1);
+            rest[start..]
+                .iter()
+                .any(|word| matches!(*word, "who" | "whose" | "for" | "with"))
+        })
+    };
+    let follows = |context: &[&str], verbs: &[&str]| {
+        // Length of the context without its trailing adverbs.
+        let trimmed = |context: &[&str]| {
+            context
+                .iter()
+                .rposition(|word| !adverb(word))
+                .map_or(0, |i| i + 1)
+        };
+        let ends_with_verb = |context: &[&str]| {
+            matches!(
+                &context[..trimmed(context)],
+                [before @ .., verb] if verbs.contains(verb) && !describes_customers(before)
+            )
+        };
+        // "Deployed on Atlas" or "deployed on only Atlas".
+        let ends_with_destination = |context: &[&str]| {
+            let before = &context[..context.len().saturating_sub(1)];
+            matches!(
+                &before[..trimmed(before)],
+                [rest @ .., "in" | "on" | "to" | "at"] if ends_with_verb(rest)
+            )
+        };
+        // Try the full context before dropping a trailing adverb: a
+        // destination can be called "Daily".
+        let mut context = context;
+        loop {
+            if ends_with_verb(context) || ends_with_destination(context) {
+                return true;
+            }
+            match context {
+                [rest @ .., last] if adverb(last) => context = rest,
+                _ => return false,
+            }
+        }
+    };
+    let event = |context: &[&str]| {
+        context.is_empty() || follows(context, &["ran", "deployed", "installed", "shipped"])
     };
     // Preserve the separators to validate a calendar date before treating
     // "deployed on 2025-11-15" as history, including earlier this year.
@@ -359,6 +514,11 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
             | [rest @ .., "as", "of"] => rest,
             _ => return None,
         };
+        // An earlier month this year must date the deployment itself.
+        let running = follows(context, &["running", "live", "released"]);
+        if year == current_year && past_month && !event(context) && !running {
+            return None;
+        }
         // In a present-tense question, "rules introduced in 2025" dates
         // the rules. Accept a leading date or one attached to the verb.
         (!present || event(context)).then_some(PastDeployment::Period)
@@ -1401,5 +1561,199 @@ mod tests {
         assert!(dated("which build ran on atlas in march 2026"));
         assert!(!dated("which build ran on atlas in december 2026"));
         assert!(!dated("which build ran on atlas in 2026"));
+        assert!(dated("what version was running on atlas in march 2026"));
+        assert!(dated("which build was released in march 2026"));
+        assert!(dated("which build ran successfully on atlas in march 2026"));
+        assert!(dated("which build was deployed successfully in march 2026"));
+        assert!(dated("what was running on atlas briefly in march 2026"));
+        // A destination or product ending in "ly" is not an adverb.
+        assert!(dated("which build ran successfully in italy in march 2026"));
+        assert!(dated("which build ran in italy in march 2026"));
+        // A destination can share its name with a listed adverb.
+        assert!(dated("which build ran on daily in march 2026"));
+        assert!(dated("which build ran on daily briefly in march 2026"));
+        assert!(dated("which build ran continuously on atlas in march 2026"));
+        assert!(dated(
+            "which build was deployed automatically only on atlas in march 2026"
+        ));
+        assert!(dated("which build ran on atlas briefly only in march 2026"));
+        assert!(dated(
+            "which build was deployed to only atlas in march 2026"
+        ));
+        assert!(dated("which build ran on only daily in march 2026"));
+        assert!(!dated(
+            "which build is deployed on atlas for customers who installed grammarly in march 2025"
+        ));
+        // The month dates the customers' own installation, not the build.
+        for customers in [
+            "whose client was installed on only windows",
+            "whose client was installed on windows",
+            "with clients installed on windows",
+        ] {
+            for main in ["is deployed", "is running", "ran"] {
+                let query =
+                    format!("which build {main} on atlas for customers {customers} in march 2026");
+                assert!(!dated(&query), "{query}");
+            }
+        }
+        assert!(!dated(
+            "which build is deployed on atlas for customers whose client was installed on only windows in march 2025"
+        ));
+        // A clause inside the customers' description does not end it.
+        for customers in [
+            "who have been active since their client was installed",
+            "who upgraded once their client was installed",
+            "who waited until their client was installed",
+            "whose client broke once it was installed",
+            "with clients active since they were installed",
+        ] {
+            let query = format!(
+                "which build is deployed on atlas for customers {customers} on windows in march 2026"
+            );
+            assert!(!dated(&query), "{query}");
+        }
+        // These verbs still belong to the deployment being asked about.
+        for query in [
+            "which build was deployed for customers and ran on atlas in march 2026",
+            "which deployed build for customers ran on atlas in march 2026",
+            "which build was deployed for customers on atlas when it shipped in march 2026",
+            "which build was deployed for customers once it ran on atlas in march 2026",
+            "which build was running for customers until it shipped in march 2026",
+            "which build was live for customers since it was deployed in march 2026",
+        ] {
+            assert!(dated(query), "{query}");
+        }
+        // The month dates the rules, not the build.
+        assert!(!dated(
+            "which build ran on atlas for the rules introduced in march 2026"
+        ));
+        assert!(!dated(
+            "which build ran on atlas for the rules introduced quietly in march 2026"
+        ));
+    }
+
+    #[test]
+    fn a_name_modifier_keeps_the_group_before_it() {
+        let group = |rule: &str| {
+            let tokens = rule
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .map(str::to_owned)
+                .collect();
+            super::Disclosure::parse(rule, &tokens).unwrap().group
+        };
+        for names in [
+            "full names",
+            "first and last names",
+            "visible full names",
+            "legal names",
+            "names",
+        ] {
+            let rule = |owner: &str| {
+                format!("Redact {owner}{names} from a directory screenshot before sharing it")
+            };
+            assert_eq!(group(&rule("contractor ")).as_deref(), Some("contractor"));
+            assert_eq!(group(&rule("contractor's ")).as_deref(), Some("contractor"));
+            assert_eq!(group(&rule("")), None);
+            for word in ["both ", "their ", "only ", "all "] {
+                assert_eq!(group(&rule(word)), None, "{word}{names}");
+            }
+        }
+        for (rule, expected) in [
+            (
+                "Redact all publicly visible full names from a directory screenshot",
+                None,
+            ),
+            (
+                "Redact clearly visible full names from a directory screenshot",
+                None,
+            ),
+            (
+                "Redact contractor clearly visible names from a directory screenshot",
+                Some("contractor"),
+            ),
+            (
+                "Redact clearly visible and legible names from a directory screenshot",
+                None,
+            ),
+            (
+                "Redact family visible names from a directory screenshot",
+                Some("family"),
+            ),
+            (
+                "Redact names from the Legal directory screenshot",
+                Some("legal"),
+            ),
+            (
+                "Redact full legal names from the Legal directory screenshot",
+                Some("legal"),
+            ),
+            (
+                "Redact Legal emails from a directory screenshot",
+                Some("legal"),
+            ),
+            (
+                "Redact contractor names from the full directory screenshot",
+                Some("contractor"),
+            ),
+            (
+                "Redact contractor names from the real directory screenshot",
+                Some("contractor"),
+            ),
+            (
+                "Redact contractor names from the personal directory screenshot",
+                Some("contractor"),
+            ),
+            (
+                "Redact names from the personal directory screenshot",
+                Some("personal"),
+            ),
+            ("Redact names from the real directory screenshot", None),
+            (
+                "Project names are already public. Redact names from the personal directory screenshot",
+                Some("personal"),
+            ),
+            (
+                "Do not post the personal directory screenshot as it is. Redact contractor names",
+                Some("contractor"),
+            ),
+            (
+                "For the personal directory screenshot, redact emails, contractor names",
+                Some("contractor"),
+            ),
+            (
+                "For the personal directory screenshot, redact names; specifically, redact contractor names",
+                Some("contractor"),
+            ),
+            (
+                "Redact names from the personal directory screenshot; project names are already public",
+                Some("personal"),
+            ),
+            (
+                "Redact names from the personal directory screenshot; do not redact project names",
+                Some("personal"),
+            ),
+            (
+                "Redact names from a contractor's personal directory screenshot",
+                Some("contractor"),
+            ),
+            (
+                "Redact names from the contractor real directory screenshot",
+                Some("contractor"),
+            ),
+        ] {
+            let rule = format!("{rule} before sharing it");
+            assert_eq!(group(&rule).as_deref(), expected, "{rule}");
+        }
+        // Another sentence about names does not change whose directory it is.
+        for other in [
+            "Project names are already public.",
+            "Do not redact project names.",
+        ] {
+            let rule = format!(
+                "Redact names from the personal directory screenshot before sharing it. {other}"
+            );
+            assert_eq!(group(&rule).as_deref(), Some("personal"), "{rule}");
+        }
     }
 }

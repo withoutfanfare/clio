@@ -273,6 +273,8 @@ class SubscriptionTests(unittest.TestCase):
         for response in ("", "{}", "not JSON", '{"memories":null}', "[false]"):
             result = self.invoke(response=response)
             self.assertNotEqual(result.returncode, 0)
+            reason = "valid JSON" if response in ("", "not JSON") else "a list of memories"
+            self.assertIn(reason, result.stderr)
         self.assert_paused(self.invoke(error=True))
         self.assertTrue(all("--prepare" in r["args"] for r in self.calls("clio")))
         self.assertFalse(list(self.state.glob("*.pending")))
