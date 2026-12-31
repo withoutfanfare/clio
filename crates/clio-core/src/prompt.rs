@@ -388,25 +388,20 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
             )
         });
         main.is_some_and(|main| {
-            before[main + 1..]
+            let rest = &before[main + 1..];
+            // "Once it ran" returns to the build, unless "it" can be
+            // something of the customers': "whose client broke once it ran".
+            let returns = |i: &usize| match rest[*i] {
+                "and" | "or" | "but" | "then" | "when" | "while" | "before" | "after" => true,
+                "once" | "until" | "since" => {
+                    rest.get(i + 1) == Some(&"it")
+                        && !rest[..*i].iter().any(|w| matches!(*w, "who" | "whose"))
+                }
+                _ => false,
+            };
+            let start = (0..rest.len()).rfind(returns).map_or(0, |i| i + 1);
+            rest[start..]
                 .iter()
-                .rev()
-                .take_while(|word| {
-                    !matches!(
-                        **word,
-                        "and"
-                            | "or"
-                            | "but"
-                            | "then"
-                            | "when"
-                            | "while"
-                            | "before"
-                            | "after"
-                            | "once"
-                            | "until"
-                            | "since"
-                    )
-                })
                 .any(|word| matches!(*word, "who" | "whose" | "for" | "with"))
         })
     };
@@ -1604,6 +1599,19 @@ mod tests {
         assert!(!dated(
             "which build is deployed on atlas for customers whose client was installed on only windows in march 2025"
         ));
+        // A clause inside the customers' description does not end it.
+        for customers in [
+            "who have been active since their client was installed",
+            "who upgraded once their client was installed",
+            "who waited until their client was installed",
+            "whose client broke once it was installed",
+            "with clients active since they were installed",
+        ] {
+            let query = format!(
+                "which build is deployed on atlas for customers {customers} on windows in march 2026"
+            );
+            assert!(!dated(&query), "{query}");
+        }
         // These verbs still belong to the deployment being asked about.
         for query in [
             "which build was deployed for customers and ran on atlas in march 2026",
