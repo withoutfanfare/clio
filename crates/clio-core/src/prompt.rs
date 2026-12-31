@@ -68,13 +68,15 @@ impl Disclosure {
         {
             return None;
         }
-        // A comma leaves one "|"; the end of a sentence leaves two.
+        // A comma leaves one "|" and a semicolon "| ; |"; the end of a
+        // sentence leaves two "|" together.
         let lower = text
             .to_lowercase()
             .replace(',', " | ")
-            .replace([';', '.', '!', '?', '\n'], " | | ");
+            .replace(';', " | ; | ")
+            .replace(['.', '!', '?', '\n'], " | | ");
         let parts: Vec<&str> = lower
-            .split(|c: char| !c.is_alphanumeric() && c != '|')
+            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '|' | ';'))
             .filter(|s| !s.is_empty())
             .collect();
         let noun = |word: &str| {
@@ -203,13 +205,25 @@ impl Disclosure {
                     let end = parts[i..].windows(2).position(ends);
                     start..end.map_or(parts.len(), |n| i + n)
                 };
-                // The first sentence that says which fields to redact.
+                // The first sentence that says which fields to redact. Only its
+                // clauses that ask for redaction can name the owner.
                 let redacted_owner = || {
-                    (0..parts.len())
+                    let range = (0..parts.len())
                         .filter(|i| REDACTION.contains(&parts[*i]))
                         .map(sentence)
-                        .find(|range| range.clone().any(|i| is_field(&i)))
-                        .and_then(field_owner)
+                        .find(|range| range.clone().any(|i| is_field(&i)))?;
+                    let mut start = range.start;
+                    parts[range].split(|word| *word == ";").find_map(|clause| {
+                        let clause_start = start;
+                        start += clause.len() + 1;
+                        let redacts = clause.iter().enumerate().any(|(i, word)| {
+                            REDACTION.contains(word)
+                                && !matches!(clause[..i].last(), Some(&("not" | "never" | "t")))
+                        });
+                        redacts
+                            .then(|| field_owner(clause_start..clause_start + clause.len()))
+                            .flatten()
+                    })
                 };
                 // "Personal" names the document only when the redaction names
                 // no owner. Names mentioned elsewhere are weaker evidence.
@@ -380,7 +394,17 @@ fn past_deployment(query: &str, parts: &[&str], today: time::Date) -> Option<Pas
                 .take_while(|word| {
                     !matches!(
                         **word,
-                        "and" | "or" | "but" | "then" | "when" | "while" | "before" | "after"
+                        "and"
+                            | "or"
+                            | "but"
+                            | "then"
+                            | "when"
+                            | "while"
+                            | "before"
+                            | "after"
+                            | "once"
+                            | "until"
+                            | "since"
                     )
                 })
                 .any(|word| matches!(*word, "who" | "whose" | "for" | "with"))
@@ -1585,6 +1609,9 @@ mod tests {
             "which build was deployed for customers and ran on atlas in march 2026",
             "which deployed build for customers ran on atlas in march 2026",
             "which build was deployed for customers on atlas when it shipped in march 2026",
+            "which build was deployed for customers once it ran on atlas in march 2026",
+            "which build was running for customers until it shipped in march 2026",
+            "which build was live for customers since it was deployed in march 2026",
         ] {
             assert!(dated(query), "{query}");
         }
@@ -1685,6 +1712,18 @@ mod tests {
             (
                 "For the personal directory screenshot, redact emails, contractor names",
                 Some("contractor"),
+            ),
+            (
+                "For the personal directory screenshot, redact names; specifically, redact contractor names",
+                Some("contractor"),
+            ),
+            (
+                "Redact names from the personal directory screenshot; project names are already public",
+                Some("personal"),
+            ),
+            (
+                "Redact names from the personal directory screenshot; do not redact project names",
+                Some("personal"),
             ),
             (
                 "Redact names from a contractor's personal directory screenshot",
